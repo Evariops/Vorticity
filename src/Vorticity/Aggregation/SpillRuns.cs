@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -141,6 +140,7 @@ internal sealed class SpillScope : IDisposable
     private int _runs;
     private int _passes = 1;
     private long _firstHeld = -1;
+    private long _places;
 
     internal SpillScope(VortexSessionOptions options, QueryMemory memory)
     {
@@ -219,6 +219,23 @@ internal sealed class SpillScope : IDisposable
         }
     }
 
+    /// <summary>
+    /// <paramref name="bytes"/> more that tell where runs lie in their files, held until the scope ends: past the budget if they
+    /// must, for a lane that writes gives back far more.
+    /// </summary>
+    internal void Placed(long bytes)
+    {
+        Atomic.Add(ref _places, bytes);
+        Memory.HoldOn(bytes);
+    }
+
+    /// <summary><paramref name="bytes"/> of them given back: the runs they told of were written once more, as fewer.</summary>
+    internal void Forgot(long bytes)
+    {
+        Atomic.Add(ref _places, -bytes);
+        Memory.LetGo(bytes);
+    }
+
     /// <summary><paramref name="bytes"/> read back.</summary>
     internal void Read(long bytes)
     {
@@ -251,6 +268,8 @@ internal sealed class SpillScope : IDisposable
 
             _files.Clear();
         }
+
+        Memory.LetGo(Atomic.Exchange(ref _places, 0));
     }
 }
 
@@ -481,6 +500,9 @@ internal sealed class SpillFile : IDisposable
         _scratch = new RunScratch(memoryBudget: 0, directory, scope.SealsScratch, _page);
     }
 
+    /// <summary>The spill it is part of.</summary>
+    internal SpillScope Scope => _scope;
+
     /// <summary>The bytes written.</summary>
     internal long Length => _scratch.Length;
 
@@ -521,12 +543,170 @@ internal sealed class SpillFile : IDisposable
 }
 
 /// <summary>
+/// Where the sections of what was written together lie in their file, a run, or runs gathered: the start of every section of
+/// a large one, of every second, fourth or eighth of a smaller one and so on, so that each place kept in memory stands for
+/// <see cref="LeastStretch"/> bytes of the file at least. Who wants the sections between two places reads those beside them.
+/// </summary>
+/// <remarks>
+/// With a place and a count for each of its 256 sections, 3 KiB, whatever it held, the 586 runs of a group by under a budget
+/// of 500 KB held 1.8 MB in memory, which no budget counted.
+/// </remarks>
+internal sealed class RunPlaces
+{
+    /// <summary>
+    /// The bytes of the file a place stands for at the least: half the least page of a spill, so that the stretch between two
+    /// places fits that page. Twice as long, a part cut in halves for want of memory read the same stretch into the same
+    /// buffer, refused again each time.
+    /// </summary>
+    internal const int LeastStretch = 2_048;
+
+    private readonly long[] _starts;
+
+    // The sections from one place to the next, as a power of two.
+    private readonly int _shift;
+
+    /// <summary>The places kept of <paramref name="starts"/>, where each section starts, then where the last ends.</summary>
+    internal RunPlaces(ReadOnlySpan<long> starts)
+    {
+        int kept = Math.Min(SpillRun.SectionBits, BitOperations.Log2((ulong)Math.Max(1, (starts[SpillRun.Sections] - starts[0]) / LeastStretch)));
+        _shift = SpillRun.SectionBits - kept;
+        _starts = new long[(1 << kept) + 1];
+        for (int place = 0; place < _starts.Length; place++)
+        {
+            _starts[place] = starts[place << _shift];
+        }
+    }
+
+    /// <summary>The places, one more than the stretches between them.</summary>
+    internal int Count => _starts.Length;
+
+    /// <summary>The sections between two of them.</summary>
+    internal int Stride => 1 << _shift;
+
+    /// <summary>The bytes of all the sections.</summary>
+    internal long Bytes => _starts[^1] - _starts[0];
+
+    /// <summary>Where place <paramref name="place"/> lies in the file.</summary>
+    internal long this[int place] => _starts[place];
+
+    /// <summary>The places [first, past] between which sections [<paramref name="first"/>, <paramref name="past"/>) lie, with others beside them (<see cref="Holds"/>).</summary>
+    internal (int First, int Past) Of(int first, int past) => (first >> _shift, ((past - 1) >> _shift) + 1);
+
+    /// <summary>Whether the stretches that hold sections [<paramref name="first"/>, <paramref name="past"/>) hold no other.</summary>
+    internal bool Holds(int first, int past) => ((first | past) & (Stride - 1)) == 0;
+
+    /// <summary>The last of the stretches from <paramref name="place"/> on that one read of <paramref name="bytes"/> takes, one at least, none past <paramref name="past"/>.</summary>
+    internal int Within(int place, int past, int bytes)
+    {
+        int end = place + 1;
+        while (end < past && _starts[end + 1] - _starts[place] <= bytes)
+        {
+            end++;
+        }
+
+        return end;
+    }
+}
+
+/// <summary>What precedes the entries of a section that holds any, where the sections are read apart from the values they hold: which one it is, its entries and their bytes.</summary>
+internal readonly record struct SectionHead(int Section, int Count, int Length)
+{
+    internal const int Bytes = sizeof(byte) + (2 * sizeof(int));
+
+    /// <summary>No section left.</summary>
+    internal static SectionHead None { get; } = new SectionHead(SpillRun.Sections, 0, 0);
+
+    internal static SectionHead Read(ReadOnlySpan<byte> bytes) =>
+        new SectionHead(bytes[0], MemoryMarshal.Read<int>(bytes[sizeof(byte)..]), MemoryMarshal.Read<int>(bytes[(sizeof(byte) + sizeof(int))..]));
+
+    /// <summary>The head of section <paramref name="section"/>, <paramref name="count"/> entries, written to <paramref name="buffer"/>, its length to come (<see cref="End"/>); where it lies there.</summary>
+    internal static int Begin(SpillBuffer buffer, int section, int count)
+    {
+        int at = buffer.Length;
+        buffer.Write((byte)section);
+        buffer.Write(count);
+        buffer.Write(0);
+        return at;
+    }
+
+    /// <summary>The entries of the section whose head lies at <paramref name="at"/> are written: their bytes, noted there.</summary>
+    internal static void End(SpillBuffer buffer, int at) => buffer.Patch(at + sizeof(byte) + sizeof(int), buffer.Length - at - Bytes);
+}
+
+/// <summary>The sections [<paramref name="first"/>, <paramref name="past"/>) among those <paramref name="bytes"/> hold, whole and in their order, each behind its head.</summary>
+internal ref struct RunSections(ReadOnlySpan<byte> bytes, int first, int past)
+{
+    private readonly ReadOnlySpan<byte> _bytes = bytes;
+    private int _at;
+
+    /// <summary>The entries of the section.</summary>
+    internal int Count { get; private set; }
+
+    /// <summary>What they were written as.</summary>
+    internal ReadOnlySpan<byte> Entries { get; private set; }
+
+    /// <summary>
+    /// The bytes of the sections that lie whole at the head of <paramref name="bytes"/>, those the first takes, and whether some
+    /// before <paramref name="past"/> may follow them.
+    /// </summary>
+    internal static (int Whole, int First, bool More) Whole(ReadOnlySpan<byte> bytes, int past)
+    {
+        int whole = 0;
+        int needs = 0;
+        while (bytes.Length - whole >= SectionHead.Bytes)
+        {
+            SectionHead head = SectionHead.Read(bytes[whole..]);
+            if (head.Section >= past)
+            {
+                return (whole, needs, false);
+            }
+
+            int length = SectionHead.Bytes + head.Length;
+            needs = needs == 0 ? length : needs;
+            if (length > bytes.Length - whole)
+            {
+                break;
+            }
+
+            whole += length;
+        }
+
+        return (whole, needs, true);
+    }
+
+    /// <summary>The next section, of the same run or of the next gathered with it; false past the last.</summary>
+    internal bool Next()
+    {
+        while (_at < _bytes.Length)
+        {
+            SectionHead head = SectionHead.Read(_bytes[_at..]);
+            if (head.Section >= past)
+            {
+                return false;
+            }
+
+            int from = _at + SectionHead.Bytes;
+            _at = from + head.Length;
+            if (head.Section >= first)
+            {
+                Count = head.Count;
+                Entries = _bytes.Slice(from, head.Length);
+                return true;
+            }
+        }
+
+        return false;
+    }
+}
+
+/// <summary>
 /// One run: what a lane's table, or a distinct count's set, held when it went to the scratch, in
 /// <see cref="Sections"/> sections one after the other in its file, a section the groups or values whose
 /// hash has its top byte, the cut a merge in parts nests in. A part of 2^b of them is a stretch of
-/// sections, one read.
+/// sections, one read. Or several gathered as one (<see cref="LaneRuns"/>), a section's of the first, then of the second,
+/// then the next section's: a part of them all is one stretch still.
 /// </summary>
-internal sealed class SpillRun(SpillFile file)
+internal sealed class SpillRun
 {
     /// <summary>The sections of a run: the top byte of a hash.</summary>
     internal const int Sections = 256;
@@ -534,28 +714,95 @@ internal sealed class SpillRun(SpillFile file)
     /// <summary>The bits a run's sections take of a hash.</summary>
     internal const int SectionBits = 8;
 
-    /// <summary>What a run holds in memory for as long as the query reads it: where its sections start, and their entries.</summary>
-    internal const int PlacesBytes = ((Sections + 1) * sizeof(long)) + (Sections * sizeof(int));
+    /// <summary>
+    /// The fewest bytes of groups worth a run, which each part of the merge reads its share of. A share of the budget alone let
+    /// the least fall with it: 32 questions short of memory wrote 118,000 runs of 64 rows.
+    /// </summary>
+    internal const int LeastBytes = 48 << 10;
+
+    // What a run holds beside its places and its entries: its objects' heads and fields.
+    private const int ObjectBytes = 160;
+
+    /// <summary>The most a run read by its sections holds in memory: a place for each of them.</summary>
+    internal const int MostHeld = ((Sections + 1) * sizeof(long)) + ObjectBytes;
+
+    // The entries before each place, for one whose readers ask how many a stretch holds.
+    private readonly long[]? _entries;
 
     /// <summary>
-    /// The fewest bytes of groups worth a run: sixteen times its places. A share of the budget alone let the least fall with
-    /// it: 32 questions short of memory wrote runs of 64 rows, 118,000 of them, whose places held 370 MiB of the gibibyte.
+    /// The run of <paramref name="file"/> whose sections start where <paramref name="starts"/> tells, the last ending at its
+    /// last, of <paramref name="entries"/> entries: what it keeps in memory is counted in the query's.
     /// </summary>
-    internal const int LeastBytes = 16 * PlacesBytes;
+    /// <param name="file">The file it lies in.</param>
+    /// <param name="starts">Where each section starts, then where the last ends.</param>
+    /// <param name="entries">The entries.</param>
+    /// <param name="runs">The runs gathered as it.</param>
+    internal SpillRun(SpillFile file, ReadOnlySpan<long> starts, long entries, int runs = 1)
+    {
+        File = file;
+        Places = new RunPlaces(starts);
+        Entries = entries;
+        Runs = runs;
+        Held = (sizeof(long) * (long)Places.Count) + ObjectBytes;
+        file.Scope.Placed(Held);
+    }
 
-    internal SpillFile File { get; } = file;
+    /// <summary>As the first, <paramref name="counts"/> telling the entries of each section, for <see cref="EntriesOf"/>.</summary>
+    internal SpillRun(SpillFile file, ReadOnlySpan<long> starts, ReadOnlySpan<int> counts)
+    {
+        File = file;
+        Places = new RunPlaces(starts);
+        _entries = new long[Places.Count];
+        for (int section = 0; section < Sections; section++)
+        {
+            _entries[(section / Places.Stride) + 1] += counts[section];
+        }
 
-    /// <summary>Where each section starts in the file, then where the last ends.</summary>
-    internal long[] Starts { get; } = new long[Sections + 1];
+        for (int place = 1; place < _entries.Length; place++)
+        {
+            _entries[place] += _entries[place - 1];
+        }
 
-    /// <summary>The entries of each section.</summary>
-    internal int[] Counts { get; } = new int[Sections];
+        Entries = _entries[^1];
+        Runs = 1;
+        Held = (2L * sizeof(long) * _entries.Length) + ObjectBytes;
+        file.Scope.Placed(Held);
+    }
+
+    internal SpillFile File { get; }
+
+    /// <summary>Where its sections lie in the file.</summary>
+    internal RunPlaces Places { get; }
+
+    /// <summary>The runs gathered as it; 1 for one as it was written.</summary>
+    internal int Runs { get; }
+
+    /// <summary>The bytes it holds in the query's memory, until the spill ends or <see cref="Forget"/>.</summary>
+    internal long Held { get; }
 
     /// <summary>Whether a distinct count's set held the value of zero bits, which no section holds.</summary>
-    internal bool Zero { get; set; }
+    internal bool Zero { get; init; }
 
     /// <summary>The bytes of the run.</summary>
-    internal long Bytes => Starts[Sections] - Starts[0];
+    internal long Bytes => Places.Bytes;
+
+    /// <summary>The entries of the run.</summary>
+    internal long Entries { get; }
+
+    /// <summary>Where it lies in its file, read from its start to its end.</summary>
+    internal RunSpan Span => new RunSpan(File, Places[0], Places[^1]);
+
+    /// <summary>The run was gathered with others, and is read no more: what it held goes back.</summary>
+    internal void Forget() => File.Scope.Forgot(Held);
+
+    /// <summary>The entries of sections [<paramref name="first"/>, <paramref name="past"/>): the share they are of those between the nearest places, whose hashes lie evenly.</summary>
+    internal long EntriesOf(int first, int past)
+    {
+        (int from, int to) = Places.Of(first, past);
+        long held = _entries![to] - _entries[from];
+        int sections = (to - from) * Places.Stride;
+        return ((held * (past - first)) + sections - 1) / sections;
+    }
 
     /// <summary>The sections of part <paramref name="part"/> of 2^<paramref name="bits"/>: [first, past).</summary>
     internal static (int First, int Past) Of(int part, int bits) => (part << (SectionBits - bits), (part + 1) << (SectionBits - bits));
@@ -569,37 +816,47 @@ internal sealed class SpillRun(SpillFile file)
     /// <param name="count">The entries.</param>
     /// <param name="sectionsOf">Gives each entry its section.</param>
     /// <param name="write">Writes a section's entries: those of the places given, from a first, so many of them.</param>
+    /// <param name="heads">Whether each section's entries lie behind a head that counts them (<see cref="SectionHead"/>); false for values read one after the other, whatever their section.</param>
     /// <param name="memory">The memory of the query, which what writing takes never waits for (<see cref="QueryMemory.Tool"/>).</param>
     /// <param name="lanes">The lanes that write.</param>
     /// <param name="cancellationToken">Stops the writes.</param>
     internal static async ValueTask<SpillRun> WriteAsync(
-        SpillFile file, int count, Action<byte[]> sectionsOf, Action<int[], int, int, SpillBuffer> write, QueryMemory memory, int lanes, CancellationToken cancellationToken)
+        SpillFile file, int count, Action<byte[]> sectionsOf, Action<int[], int, int, SpillBuffer> write, bool heads, QueryMemory memory, int lanes, CancellationToken cancellationToken)
     {
-        SpillRun run = new SpillRun(file);
         SpillBuffer buffer = SpillBuffer.Writing(memory, lanes);
         long scratch = memory.Tool(count, count);
+        Block<long> starts = Blocks.Rent<long>(Sections + 1);
+        Block<int> counts = Blocks.RentCleared<int>(Sections);
         try
         {
             byte[] sections = new byte[count];
             sectionsOf(sections);
-            foreach (byte section in sections)
-            {
-                run.Counts[section]++;
-            }
-
-            long places = memory.Tool((long)count * sizeof(int), (long)run.Counts.Max() * sizeof(int));
+            Count(sections, counts.AsSpan(0, Sections));
+            long places = memory.Tool((long)count * sizeof(int), (long)Largest(counts.AsSpan(0, Sections)) * sizeof(int));
             scratch += places;
             int[] placed = new int[places / sizeof(int)];
             int past;
             for (int first = 0; first < Sections; first = past)
             {
-                past = Place(sections, run.Counts, first, placed);
+                past = Place(sections, counts.AsSpan(0, Sections), first, placed);
                 int at = 0;
                 for (int section = first; section < past; section++)
                 {
-                    run.Starts[section] = file.Length + buffer.Length;
-                    write(placed, at, run.Counts[section], buffer);
-                    at += run.Counts[section];
+                    starts[section] = file.Length + buffer.Length;
+                    int held = counts[section];
+                    if (held == 0)
+                    {
+                        continue;
+                    }
+
+                    int head = heads ? SectionHead.Begin(buffer, section, held) : 0;
+                    write(placed, at, held, buffer);
+                    if (heads)
+                    {
+                        SectionHead.End(buffer, head);
+                    }
+
+                    at += held;
                     if (buffer.Full)
                     {
                         await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
@@ -608,20 +865,43 @@ internal sealed class SpillRun(SpillFile file)
                 }
             }
 
-            run.Starts[Sections] = file.Length + buffer.Length;
+            starts[Sections] = file.Length + buffer.Length;
             if (buffer.Length > 0)
             {
                 await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
                 buffer.Clear();
             }
 
-            return run;
+            return heads
+                ? new SpillRun(file, starts.AsSpan(0, Sections + 1), count)
+                : new SpillRun(file, starts.AsSpan(0, Sections + 1), counts.AsSpan(0, Sections));
         }
         finally
         {
+            Blocks.Return(starts);
+            Blocks.Return(counts);
             memory.LetGo(scratch);
             buffer.Release();
         }
+    }
+
+    private static void Count(ReadOnlySpan<byte> sections, Span<int> counts)
+    {
+        foreach (byte section in sections)
+        {
+            counts[section]++;
+        }
+    }
+
+    private static int Largest(ReadOnlySpan<int> counts)
+    {
+        int largest = 0;
+        foreach (int count in counts)
+        {
+            largest = Math.Max(largest, count);
+        }
+
+        return largest;
     }
 
     /// <summary>
@@ -648,18 +928,6 @@ internal sealed class SpillRun(SpillFile file)
         }
 
         return past;
-    }
-
-    /// <summary>The entries of sections [<paramref name="first"/>, <paramref name="past"/>).</summary>
-    internal long Entries(int first, int past)
-    {
-        long entries = 0;
-        for (int section = first; section < past; section++)
-        {
-            entries += Counts[section];
-        }
-
-        return entries;
     }
 }
 
@@ -891,7 +1159,7 @@ internal ref struct SpillReader(ReadOnlySpan<byte> bytes) : IWordSource
 /// entries than the part holds groups. The files go once the last part is merged.
 /// </summary>
 internal sealed class RunMerge(
-    RunStream[] streams, GroupKeys kind, AggregationPlan plan, AggregateSlot?[] settled, int[] inputs, ScanSource source, QueryMemory memory, SpillScope spill,
+    SpillRun[] runs, GroupKeys kind, AggregationPlan plan, AggregateSlot?[] settled, int[] inputs, ScanSource source, QueryMemory memory, SpillScope spill,
     int bits, int readBytes, RunsAhead? ahead) : PartSource
 {
     // The hashes of each part: a stretch of the sections each at first, then the halves cut from a part refused, at the end.
@@ -1088,41 +1356,37 @@ internal sealed class RunMerge(
             for (int pass = 0; pass < passes; pass++)
             {
                 PairPass which = new PairPass(pass, passes);
-                for (int r = 0; r < streams.Length; r++)
+                for (int r = 0; r < runs.Length; r++)
                 {
-                    // As many of the stream's sections at a time as a read of readBytes takes, one at least.
-                    RunStream stream = streams[r];
-                    int section = first;
-                    while (section < past)
+                    // As many of the run's stretches at a time as a read of readBytes takes, one at least.
+                    SpillRun run = runs[r];
+                    (int place, int last) = run.Places.Of(first, past);
+                    while (place < last)
                     {
-                        int end = section + 1;
-                        while (end < past && stream.Starts[end + 1] - stream.Starts[section] <= readBytes)
+                        int end = run.Places.Within(place, last, readBytes);
+                        long at = run.Places[place];
+                        int length = checked((int)(run.Places[end] - at));
+                        if (length > readBytes && (run.Runs > 1 || run.Places.Stride > 1))
                         {
-                            end++;
-                        }
-
-                        int length = checked((int)(stream.Starts[end] - stream.Starts[section]));
-                        if (length > readBytes && stream.Runs.Length > 1)
-                        {
-                            // A section past a read, one of every run of the stream: a run's at a time.
-                            await MergeSectionAsync(stream, section, span, buffer, keys, slots, which, attempt, cancellationToken).ConfigureAwait(false);
+                            // Several sections past a read, or those of every run gathered: a run's at a time.
+                            await MergeEachAsync(run, at, at + length, span, buffer, keys, slots, which, attempt, cancellationToken).ConfigureAwait(false);
                         }
                         else if (length > 0)
                         {
                             ReadOnlyMemory<byte> bytes = ahead is null
                                 ? default
-                                : await ahead.ReadAsync(r, stream.Starts[section], length, cancellationToken).ConfigureAwait(false);
+                                : await ahead.ReadAsync(r, at, length, cancellationToken).ConfigureAwait(false);
                             if (bytes.IsEmpty)
                             {
                                 Memory<byte> into = buffer.Ensure(length);
-                                await stream.File.ReadAsync(stream.Starts[section], into, cancellationToken).ConfigureAwait(false);
+                                await run.File.ReadAsync(at, into, cancellationToken).ConfigureAwait(false);
                                 bytes = into;
                             }
 
-                            MergeStretch(stream, section, end, span, bytes.Span, keys, slots, which, attempt);
+                            MergeStretch(bytes.Span, span, keys, slots, which, attempt);
                         }
 
-                        section = end;
+                        place = end;
                     }
                 }
 
@@ -1169,60 +1433,47 @@ internal sealed class RunMerge(
         }
     }
 
-    /// <summary>Section <paramref name="section"/> of a stream, read through <paramref name="buffer"/> and merged a run after the other.</summary>
-    private async ValueTask MergeSectionAsync(
-        RunStream stream, int section, HashSpan span, SpillBuffer buffer, GroupKeys keys, AggregateSlot[] slots, PairPass pass, Attempt attempt, CancellationToken cancellationToken)
+    /// <summary>
+    /// The sections of <paramref name="span"/> between two places of a run that are more than a read, read through
+    /// <paramref name="buffer"/> and merged as many whole ones at a time as a read holds, one alone when it holds none.
+    /// </summary>
+    private async ValueTask MergeEachAsync(
+        SpillRun run, long at, long end, HashSpan span, SpillBuffer buffer, GroupKeys keys, AggregateSlot[] slots, PairPass pass, Attempt attempt, CancellationToken cancellationToken)
     {
-        long at = stream.Starts[section];
-        foreach (SpillRun run in stream.Runs)
+        int past = span.Sections.Past;
+        for (bool more = true; more && at < end;)
         {
-            int length = checked((int)(run.Starts[section + 1] - run.Starts[section]));
-            if (length > 0)
+            int read = (int)Math.Min(readBytes, end - at);
+            await run.File.ReadAsync(at, buffer.Ensure(read), cancellationToken).ConfigureAwait(false);
+            (int whole, int needs, more) = RunSections.Whole(buffer.Span(read), past);
+            if (whole == 0)
             {
-                Memory<byte> into = buffer.Ensure(length);
-                await stream.File.ReadAsync(at, into, cancellationToken).ConfigureAwait(false);
-                MergeSections(run, section, section + 1, span, into.Span, keys, slots, pass, attempt);
-                at += length;
+                whole = needs;
+                await run.File.ReadAsync(at, buffer.Ensure(whole), cancellationToken).ConfigureAwait(false);
             }
-        }
-    }
 
-    /// <summary>Sections [<paramref name="first"/>, <paramref name="past"/>) of a stream, read back into <paramref name="bytes"/>, merged a run after the other, each section's in the runs' order.</summary>
-    private void MergeStretch(RunStream stream, int first, int past, HashSpan span, ReadOnlySpan<byte> bytes, GroupKeys keys, AggregateSlot[] slots, PairPass pass, Attempt attempt)
-    {
-        if (stream.Runs is [SpillRun alone])
-        {
-            MergeSections(alone, first, past, span, bytes, keys, slots, pass, attempt);
-            return;
-        }
-
-        for (int section = first; section < past; section++)
-        {
-            foreach (SpillRun run in stream.Runs)
-            {
-                int length = (int)(run.Starts[section + 1] - run.Starts[section]);
-                if (length > 0)
-                {
-                    MergeSections(run, section, section + 1, span, bytes[..length], keys, slots, pass, attempt);
-                    bytes = bytes[length..];
-                }
-            }
+            MergeStretch(buffer.Span(whole), span, keys, slots, pass, attempt);
+            at += whole;
         }
     }
 
     /// <summary>
-    /// The groups of sections [<paramref name="first"/>, <paramref name="past"/>) of a run, read back into
-    /// <paramref name="bytes"/>, merged into the part's table: in a pass past the first (<paramref name="pass"/>), the
+    /// The groups of <paramref name="span"/>'s sections that <paramref name="bytes"/> hold, read back from a run, merged into
+    /// the part's table, each section's in the runs' order: in a pass past the first (<paramref name="pass"/>), the
     /// distinct pairs of its share alone, the other states merged once already; of a part of a section
     /// (<see cref="HashSpan.Partial"/>), the groups <paramref name="span"/> holds alone.
     /// </summary>
-    private void MergeSections(SpillRun run, int first, int past, HashSpan span, ReadOnlySpan<byte> bytes, GroupKeys keys, AggregateSlot[] slots, PairPass pass, Attempt attempt)
+    private void MergeStretch(ReadOnlySpan<byte> bytes, HashSpan span, GroupKeys keys, AggregateSlot[] slots, PairPass pass, Attempt attempt)
     {
-        SpillReader reader = new SpillReader(bytes);
+        (int first, int past) = span.Sections;
+        RunSections sections = new RunSections(bytes, first, past);
         ScratchBlock<int> map = default;
         try
         {
-            MergeSections(run, first, past, span, ref reader, keys, slots, pass, ref map, attempt);
+            while (sections.Next())
+            {
+                MergeSection(new SpillReader(sections.Entries), sections.Count, span, keys, slots, pass, ref map, attempt);
+            }
         }
         finally
         {
@@ -1230,71 +1481,62 @@ internal sealed class RunMerge(
         }
     }
 
-    private void MergeSections(
-        SpillRun run, int first, int past, HashSpan span, ref SpillReader reader, GroupKeys keys, AggregateSlot[] slots, PairPass pass, ref ScratchBlock<int> map, Attempt attempt)
+    private void MergeSection(
+        SpillReader reader, int count, HashSpan span, GroupKeys keys, AggregateSlot[] slots, PairPass pass, ref ScratchBlock<int> map, Attempt attempt)
     {
-        for (int section = first; section < past; section++)
+        // The section's keys, each to its group in the part; then its states into slots of their own,
+        // groups 0 on, records first, then what each slot keeps apart; then merged.
+        Scratch.Grow(ref map, span.Partial ? 2 * count : count);
+        Span<int> into = map.AsSpan(0, count);
+        ReadOnlySpan<int> chosen = Numbers.Upto(count);
+        if (span.Partial)
         {
-            int count = run.Counts[section];
-            if (count == 0)
-            {
-                continue;
-            }
+            Span<int> places = map.AsSpan(count, count);
+            int held = ReadChosen(ref reader, span, keys, into, places, attempt.Reading);
+            into = into[..held];
+            chosen = places[..held];
+        }
+        else
+        {
+            keys.ReadKeys(ref reader, into);
+        }
 
-            // The section's keys, each to its group in the part; then its states into slots of their own,
-            // groups 0 on, records first, then what each slot keeps apart; then merged.
-            Scratch.Grow(ref map, span.Partial ? 2 * count : count);
-            Span<int> into = map.AsSpan(0, count);
-            ReadOnlySpan<int> chosen = Numbers.Upto(count);
-            if (span.Partial)
+        InjectedRefusals.FailHeap();
+        AggregateSlot[] read = AggregationPartition.NewSlots(plan, settled, source, out GroupRecords? records, attempt.Reading);
+        try
+        {
+            records?.Read(ref reader, count);
+            for (int i = 0; i < read.Length; i++)
             {
-                Span<int> places = map.AsSpan(count, count);
-                int held = ReadChosen(ref reader, span, keys, into, places, attempt.Reading);
-                into = into[..held];
-                chosen = places[..held];
-            }
-            else
-            {
-                keys.ReadKeys(ref reader, into);
-            }
-
-            InjectedRefusals.FailHeap();
-            AggregateSlot[] read = AggregationPartition.NewSlots(plan, settled, source, out GroupRecords? records, attempt.Reading);
-            try
-            {
-                records?.Read(ref reader, count);
-                for (int i = 0; i < read.Length; i++)
+                if (inputs[i] != AggregationPartition.Settled && read[i].StateBytes == 0)
                 {
-                    if (inputs[i] != AggregationPartition.Settled && read[i].StateBytes == 0)
-                    {
-                        read[i].ReadStates(ref reader, count, pass);
-                    }
-                }
-
-                for (int i = 0; i < slots.Length; i++)
-                {
-                    slots[i].EnsureGroups(keys.Count);
-                    if (inputs[i] != AggregationPartition.Settled && (pass.Pass == 0 || slots[i].CountsPairs))
-                    {
-                        slots[i].MergeFrom(read[i], chosen, into);
-                    }
+                    read[i].ReadStates(ref reader, count, pass);
                 }
             }
-            catch (VortexMemoryException)
+
+            for (int i = 0; i < slots.Length; i++)
             {
-                attempt.Refused(read);
-                throw;
-            }
-            finally
-            {
-                // The section's states back to their account, the shared answers of settled slots left alone.
-                records?.Release();
-                for (int i = 0; i < read.Length; i++)
+                slots[i].EnsureGroups(keys.Count);
+                if (inputs[i] != AggregationPartition.Settled && (pass.Pass == 0 || slots[i].CountsPairs))
                 {
-                    if (inputs[i] != AggregationPartition.Settled)
-                    {
-                        read[i].Release();
-                    }
+                    slots[i].MergeFrom(read[i], chosen, into);
+                }
+            }
+        }
+        catch (VortexMemoryException)
+        {
+            attempt.Refused(read);
+            throw;
+        }
+        finally
+        {
+            // The section's states back to their account, the shared answers of settled slots left alone.
+            records?.Release();
+            for (int i = 0; i < read.Length; i++)
+            {
+                if (inputs[i] != AggregationPartition.Settled)
+                {
+                    read[i].Release();
                 }
             }
         }

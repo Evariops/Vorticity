@@ -1239,10 +1239,9 @@ internal sealed class AggregationPartition
         _arrays!.Relieved();
     }
 
-    // The runs the lane wrote its table to, the file they lie in, and what the tables it emptied held:
-    // their key blocks, their groups and their bytes.
-    private List<SpillRun>? _runs;
-    private SpillFile? _file;
+    // The runs the lane wrote its table to, and what the tables it emptied held: their key blocks, their groups and their
+    // bytes.
+    private LaneRuns? _runs;
     private (long ByRange, long ByCode, long Hashed) _evictedBlocks;
     private long _evictedGroups;
     private long _evictedBytes;
@@ -1265,7 +1264,10 @@ internal sealed class AggregationPartition
     }
 
     /// <summary>The runs the lane wrote its table to; null when it wrote none.</summary>
-    internal List<SpillRun>? Runs => _runs;
+    internal IEnumerable<SpillRun>? Runs => _runs?.All;
+
+    /// <summary>Whether the first run's values are told already, a <c>Distinct</c>'s: it is kept apart from the others.</summary>
+    internal bool FirstRunApart { get; init; }
 
     /// <summary>Whether the lane wrote its table to the scratch: the query's groups come back from the runs at the end.</summary>
     internal bool Evicted => _runs is not null;
@@ -1327,7 +1329,7 @@ internal sealed class AggregationPartition
         }
 
         QueryMemory memory = Memory!;
-        SpillFile file = _file ??= _spill!.NewFile();
+        LaneRuns runs = _runs ??= new LaneRuns(_spill!, Lanes) { FirstApart = FirstRunApart };
         int count = keys.Count;
 
         // One lane writes at a time: what writing takes past the budget is one lane's, given back with its table before the
@@ -1349,19 +1351,20 @@ internal sealed class AggregationPartition
                 PairPass of = new PairPass(share, shares);
                 SpillRun run = share == 0
                     ? await SpillRun.WriteAsync(
-                        file, count, sections => keys.Sections(sections), (placed, start, held, buffer) => WriteSection(placed.AsSpan(start, held), buffer, of, most),
-                        memory, Lanes, cancellationToken).ConfigureAwait(false)
+                        runs.File, count, sections => keys.Sections(sections), (placed, start, held, buffer) => WriteSection(placed.AsSpan(start, held), buffer, of, most),
+                        heads: true, memory, Lanes, cancellationToken).ConfigureAwait(false)
                     : await SpillRun.WriteAsync(
-                        file, heavy.Length, sections => SectionsOf(keys, heavy, sections),
+                        runs.File, heavy.Length, sections => SectionsOf(keys, heavy, sections),
                         (placed, start, held, buffer) => WriteSection(Array.ConvertAll(placed[start..(start + held)], at => heavy[at]), buffer, of, most),
-                        memory, Lanes, cancellationToken).ConfigureAwait(false);
-                (_runs ??= []).Add(run);
+                        heads: true, memory, Lanes, cancellationToken).ConfigureAwait(false);
+                runs.Add(run);
                 _spill.Ran(run.Bytes);
             }
 
             _evictedGroups += count;
             _evictedBytes += Footprint;
             Emptied();
+            await runs.GatherAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -5265,7 +5268,7 @@ internal static class AggregationEngine
         long entries = 0;
         foreach (SpillRun run in runs)
         {
-            entries += run.Entries(0, SpillRun.Sections);
+            entries += run.Entries;
         }
 
         AggregationRun gathered = Gathered(partitions, 0, 0, 0) with { MergeEntries = entries };
@@ -5301,16 +5304,16 @@ internal static class AggregationEngine
         int workers = (int)Math.Clamp(((room / 2 / part) - 1) / 2, 0, Math.Max(0, lanes - 1));
         int readBytes = (int)Math.Clamp(room / 16 / ((2 * workers) + 1), SpillBuffer.PageOf(memory, workers + 1), 64L << 20);
 
-        // With no worker, the reader merges the parts in order, and reads each stream a stretch after the other.
-        RunStream[] streams = RunStream.Of(runs);
+        // With no worker, the reader merges the parts in order, and reads each run a stretch after the other.
+        SpillRun[] read = [.. runs];
         RunsAhead? ahead = null;
         if (workers == 0)
         {
-            streams = await RunStream.GatheredAsync(streams, 1 << bits, memory, spill, room, cancellationToken).ConfigureAwait(false);
-            ahead = RunsAhead.TryMake(RunStream.SpansOf(streams), (long)streams.Length << bits, memory, room);
+            read = await LaneRuns.GatheredAsync(read, 1 << bits, memory, spill, room, cancellationToken).ConfigureAwait(false);
+            ahead = RunsAhead.TryMake(Array.ConvertAll(read, static run => run.Span), (long)read.Length << bits, memory, room);
         }
 
-        RunMerge merge = new RunMerge(streams, kind, plan, settled, inputs, source, memory, spill, bits, readBytes, ahead);
+        RunMerge merge = new RunMerge(read, kind, plan, settled, inputs, source, memory, spill, bits, readBytes, ahead);
         plan.LastRun = (gathered with { MergeParts = merge.Parts }).Spilled(spill);
         MergedParts delivery = new MergedParts(merge, builder, Math.Min(workers, merge.Parts), source.Session.Lanes, plan, memory, 0, merging, cancellationToken);
         (GroupKeys none, AggregateSlot[] noSlots) = merge.Empty();

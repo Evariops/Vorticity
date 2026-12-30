@@ -795,7 +795,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
     {
         if (_values.Count > 0)
         {
-            SpillRun run = await SpillRun.WriteAsync(_file ??= scope.NewFile(), _values.Count, Sections, WriteValues, scope.Memory, lanes: 1, cancellationToken).ConfigureAwait(false);
+            SpillRun run = await SpillRun.WriteAsync(_file ??= scope.NewFile(), _values.Count, Sections, WriteValues, heads: false, scope.Memory, lanes: 1, cancellationToken).ConfigureAwait(false);
             (_runs ??= []).Add(run);
             scope.Ran(run.Bytes);
         }
@@ -866,7 +866,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
 
         internal override long Count => _values.Count;
 
-        internal override int Add(ReadOnlySpan<byte> bytes, HashSpan span)
+        internal override int Add(ReadOnlySpan<byte> bytes, HashSpan span, bool others)
         {
             int at = 0;
             while (bytes.Length - at >= sizeof(int))
@@ -879,7 +879,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>, IPairedSlot
 
                 ReadOnlySpan<byte> value = bytes.Slice(at + sizeof(int), length);
                 ulong hash = MergeHash.Of(value, _seed);
-                if (!span.Partial || span.Holds(hash))
+                if (!others || span.Holds(hash))
                 {
                     _ = _values.GetOrAdd(value, hash, out _);
                 }

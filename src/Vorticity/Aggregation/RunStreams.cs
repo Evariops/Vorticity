@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
@@ -14,67 +15,126 @@ internal readonly record struct RunSpan(SpillFile File, long Start, long End)
 }
 
 /// <summary>
-/// Runs whose sections lie together in a file, a section's of the first run, then of the second, then the next section's: a
-/// part of them all is one stretch. A run as it was written is a stream of its own.
+/// The runs a lane wrote its table to, in the order it wrote them. Those that come many and small are gathered as they come:
+/// once what a level of them holds in memory passes <see cref="Most"/>, they are written once more as one run of the next
+/// level, and their file goes. A lane so holds a few places of its runs for each level, however many it writes, and a part
+/// reads few of them.
 /// </summary>
-internal sealed class RunStream(SpillFile file, SpillRun[] runs, long[] starts)
+/// <remarks>
+/// A group by whose groups weigh 200 times its budget of 256 KiB wrote 1,587 runs, whose places alone would hold twice the
+/// budget. Each level writes every byte once more, and holds eight to sixty times what the one below does.
+/// </remarks>
+internal sealed class LaneRuns(SpillScope scope, int lanes)
 {
-    internal SpillFile File { get; } = file;
+    private readonly List<Level> _levels = [new Level()];
+    private SpillRun? _apart;
 
-    internal SpillRun[] Runs { get; } = runs;
+    // Whether the scratch refused to hold the runs twice: they stay as they are from then on.
+    private bool _full;
 
-    /// <summary>Where each section starts in the file, every run's of it, then where the last ends.</summary>
-    internal long[] Starts { get; } = starts;
+    /// <summary>Whether the first run is another kind than the others, its values told already, and never gathered with them.</summary>
+    internal bool FirstApart { get; init; }
 
-    private RunSpan Span => new RunSpan(File, Starts[0], Starts[SpillRun.Sections]);
+    /// <summary>The file the next run goes to.</summary>
+    internal SpillFile File => _levels[0].File ??= scope.NewFile();
 
-    /// <summary>Each of <paramref name="runs"/> as it was written.</summary>
-    internal static RunStream[] Of(List<SpillRun> runs)
+    /// <summary>The runs, the first written first.</summary>
+    internal IEnumerable<SpillRun> All
     {
-        RunStream[] streams = new RunStream[runs.Count];
-        for (int r = 0; r < streams.Length; r++)
+        get
         {
-            streams[r] = new RunStream(runs[r].File, [runs[r]], runs[r].Starts);
-        }
+            if (_apart is { } apart)
+            {
+                yield return apart;
+            }
 
-        return streams;
+            for (int level = _levels.Count - 1; level >= 0; level--)
+            {
+                foreach (SpillRun run in _levels[level].Runs)
+                {
+                    yield return run;
+                }
+            }
+        }
     }
 
-    internal static RunSpan[] SpansOf(RunStream[] streams) => Array.ConvertAll(streams, static stream => stream.Span);
+    // What the runs of a level hold in memory before they are gathered: eight of the largest, or what the lane's page and as
+    // much again come to under a larger budget.
+    private long Most => Math.Max(8L * SpillRun.MostHeld, 2L * SpillBuffer.PageOf(scope.Memory, lanes));
 
-    /// <summary>
-    /// <paramref name="streams"/>, to be merged in <paramref name="parts"/> parts by a merge that has <paramref name="room"/>
-    /// bytes, in as few reads as it takes: as they are, or gathered first (<see cref="RunGather"/>).
-    /// </summary>
-    internal static async ValueTask<RunStream[]> GatheredAsync(
-        RunStream[] streams, int parts, QueryMemory memory, SpillScope spill, long room, CancellationToken cancellationToken)
+    /// <summary>A run written to <see cref="File"/>.</summary>
+    internal void Add(SpillRun run)
     {
-        using RunGather? gather = await RunGather.TryBeginAsync(
-            SpansOf(streams), (long)streams.Length * parts, parts, memory.LineIsEmpty ? RunsAhead.BytesOf(room) : 0, memory, spill, cancellationToken).ConfigureAwait(false);
-        if (gather is null)
+        if (FirstApart && _apart is null)
         {
-            return streams;
+            _apart = run;
+            _levels[0].File = null;
+            return;
         }
 
-        RunStream[] gathered = new RunStream[gather.Groups];
+        _levels[0].Add(run);
+    }
+
+    /// <summary>The runs of each level that holds too much gathered as one of the next: once the lane gave back the table it wrote.</summary>
+    internal async ValueTask GatherAsync(CancellationToken cancellationToken)
+    {
+        for (int l = 0; l < _levels.Count && !_full && _levels[l].Held > Most && _levels[l].Runs.Count > 1; l++)
+        {
+            Level level = _levels[l];
+            if (!scope.HasRoomTwice(level.Runs.Sum(static run => run.Bytes)))
+            {
+                _full = true;
+                return;
+            }
+
+            if (l + 1 == _levels.Count)
+            {
+                _levels.Add(new Level());
+            }
+
+            Level above = _levels[l + 1];
+            SpillRun[] runs = [.. level.Runs];
+            using (RunGather gather = RunGather.Of(Array.ConvertAll(runs, static run => run.Span), scope.Memory, lanes, above.File ??= scope.NewFile()))
+            {
+                try
+                {
+                    SpillRun gathered = await GatherAsync(gather, 0, runs, cancellationToken).ConfigureAwait(false);
+                    await gather.EndAsync(cancellationToken).ConfigureAwait(false);
+                    above.Add(gathered);
+                    Forget(runs);
+                }
+                catch (VortexMemoryException)
+                {
+                    // The scratch does not take them: what was written of them is read by no one.
+                    _full = true;
+                    return;
+                }
+            }
+
+            _levels[l] = new Level();
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="runs"/>, to be merged in <paramref name="parts"/> parts by a merge that has <paramref name="room"/>
+    /// bytes, in as few reads as it takes: as they are, or gathered first.
+    /// </summary>
+    internal static async ValueTask<SpillRun[]> GatheredAsync(
+        SpillRun[] runs, int parts, QueryMemory memory, SpillScope spill, long room, CancellationToken cancellationToken)
+    {
+        using RunGather? gather = await RunGather.TryBeginAsync(
+            Array.ConvertAll(runs, static run => run.Span), (long)runs.Length * parts, parts, memory.LineIsEmpty ? RunsAhead.BytesOf(room) : 0, memory, spill, cancellationToken).ConfigureAwait(false);
+        if (gather is null)
+        {
+            return runs;
+        }
+
+        SpillRun[] gathered = new SpillRun[gather.Groups];
         try
         {
             for (int g = 0; g < gathered.Length; g++)
             {
-                (int first, int past) = gather.Open(g);
-                long[] starts = new long[SpillRun.Sections + 1];
-                for (int section = 0; section < SpillRun.Sections; section++)
-                {
-                    starts[section] = gather.At;
-                    for (int r = first; r < past; r++)
-                    {
-                        long start = streams[r].Starts[section];
-                        await gather.CopyAsync(r, start, streams[r].Starts[section + 1] - start, cancellationToken).ConfigureAwait(false);
-                    }
-                }
-
-                starts[SpillRun.Sections] = gather.At;
-                gathered[g] = new RunStream(gather.File, [.. streams[first..past].SelectMany(static stream => stream.Runs)], starts);
+                gathered[g] = await GatherAsync(gather, g, runs, cancellationToken).ConfigureAwait(false);
             }
 
             await gather.EndAsync(cancellationToken).ConfigureAwait(false);
@@ -83,10 +143,78 @@ internal sealed class RunStream(SpillFile file, SpillRun[] runs, long[] starts)
         {
             // The scratch does not hold the runs twice: they are merged as they are.
             gather.File.Dispose();
-            return streams;
+            return runs;
         }
 
+        Forget(runs);
         return gathered;
+    }
+
+    /// <summary>
+    /// The runs of group <paramref name="group"/> of <paramref name="all"/> written by <paramref name="gather"/> one section
+    /// after the other, a section's in the runs' order: the run they make.
+    /// </summary>
+    /// <exception cref="VortexMemoryException">The scratch does not take them.</exception>
+    private static async ValueTask<SpillRun> GatherAsync(RunGather gather, int group, SpillRun[] all, CancellationToken cancellationToken)
+    {
+        (int first, int past) = gather.Open(group);
+
+        // The next section of each run, and where it lies.
+        (long At, SectionHead Head)[] next = new (long, SectionHead)[past - first];
+        long entries = 0;
+        int runs = 0;
+        for (int r = first; r < past; r++)
+        {
+            long at = all[r].Places[0];
+            next[r - first] = (at, await gather.HeadAsync(r, at, cancellationToken).ConfigureAwait(false));
+            entries += all[r].Entries;
+            runs += all[r].Runs;
+        }
+
+        long[] starts = new long[SpillRun.Sections + 1];
+        for (int section = 0; section < SpillRun.Sections; section++)
+        {
+            starts[section] = gather.At;
+            for (int r = first; r < past; r++)
+            {
+                (long at, SectionHead head) = next[r - first];
+                while (head.Section == section)
+                {
+                    int length = SectionHead.Bytes + head.Length;
+                    await gather.CopyAsync(r, at, length, cancellationToken).ConfigureAwait(false);
+                    at += length;
+                    head = await gather.HeadAsync(r, at, cancellationToken).ConfigureAwait(false);
+                }
+
+                next[r - first] = (at, head);
+            }
+        }
+
+        starts[SpillRun.Sections] = gather.At;
+        return new SpillRun(gather.File, starts, entries, runs);
+    }
+
+    private static void Forget(SpillRun[] runs)
+    {
+        foreach (SpillRun run in runs)
+        {
+            run.Forget();
+        }
+    }
+
+    private sealed class Level
+    {
+        internal SpillFile? File { get; set; }
+
+        internal List<SpillRun> Runs { get; } = [];
+
+        internal long Held { get; private set; }
+
+        internal void Add(SpillRun run)
+        {
+            Runs.Add(run);
+            Held += run.Held;
+        }
     }
 }
 
@@ -104,20 +232,28 @@ internal sealed class RunGather : IDisposable
     /// <summary>The bytes the scratch writes at a time at the least, sealed: a frame.</summary>
     private const int WriteBytes = 64 * 1024;
 
+    /// <summary>The fewest bytes read of a run at a time.</summary>
+    private const int LeastShare = 512;
+
     private readonly RunSpan[] _spans;
     private readonly int _fan;
-    private readonly MemoryStep _step;
+    private readonly QueryMemory _memory;
+    private readonly MemoryStep? _step;
+    private readonly long _tool;
     private readonly Block<byte> _bytes;
     private readonly SpillBuffer _page;
+    private readonly byte[] _head = new byte[SectionHead.Bytes];
     private RunsAhead _ahead;
     private int _first;
 
-    private RunGather(RunSpan[] spans, int fan, MemoryStep step, long bytes, QueryMemory memory, SpillFile file)
+    private RunGather(RunSpan[] spans, int fan, MemoryStep? step, long bytes, QueryMemory memory, int lanes, SpillFile file)
     {
         _spans = spans;
         _fan = fan;
+        _memory = memory;
         _step = step;
-        _page = SpillBuffer.Writing(memory);
+        _tool = step is null ? bytes : 0;
+        _page = SpillBuffer.Writing(memory, lanes);
         _bytes = Blocks.Rent<byte>((int)bytes);
         _ahead = new RunsAhead([], _bytes, memory: null);
         File = file;
@@ -131,6 +267,18 @@ internal sealed class RunGather : IDisposable
 
     /// <summary>Where in <see cref="File"/> the next byte goes.</summary>
     internal long At => File.Length + _page.Length;
+
+    /// <summary>
+    /// What gathers the runs of <paramref name="spans"/> as one, at the end of <paramref name="file"/>, for a lane that gave
+    /// back the table it wrote: what it reads them through never waits for memory (<see cref="QueryMemory.Tool"/>).
+    /// </summary>
+    internal static RunGather Of(RunSpan[] spans, QueryMemory memory, int lanes, SpillFile file)
+    {
+        long least = (long)BitOperations.RoundUpToPowerOf2((ulong)spans.Length * LeastShare);
+        long most = Math.Clamp((long)spans.Length * SpillBuffer.PageOf(memory, lanes), least, Math.Max(least, RunsAhead.BytesOf(memory.Ceiling) / Math.Max(1, lanes)));
+        long bytes = memory.Tool((long)BitOperations.RoundUpToPowerOf2((ulong)most), least);
+        return new RunGather(spans, spans.Length, step: null, bytes, memory, lanes, file);
+    }
 
     /// <summary>
     /// What gathers the runs of <paramref name="spans"/>, <paramref name="stretches"/> stretches of them read by
@@ -166,7 +314,7 @@ internal sealed class RunGather : IDisposable
 
                 if (await step.RoomAsync(bytes, cancellationToken).ConfigureAwait(false))
                 {
-                    RunGather gather = new RunGather(spans, fan, step, bytes, memory, spill.NewFile());
+                    RunGather gather = new RunGather(spans, fan, step, bytes, memory, lanes: 1, spill.NewFile());
                     step = null!;
                     return gather;
                 }
@@ -189,6 +337,25 @@ internal sealed class RunGather : IDisposable
         int past = Math.Min(_first + _fan, _spans.Length);
         _ahead = new RunsAhead(_spans[_first..past], _bytes, memory: null);
         return (_first, past);
+    }
+
+    /// <summary>The head of the section at <paramref name="offset"/> of run <paramref name="run"/>, one of the group opened; <see cref="SectionHead.None"/> at its end.</summary>
+    internal async ValueTask<SectionHead> HeadAsync(int run, long offset, CancellationToken cancellationToken)
+    {
+        if (offset == _spans[run].End)
+        {
+            return SectionHead.None;
+        }
+
+        for (int read = 0; read < _head.Length;)
+        {
+            int piece = Math.Min(_ahead.Share, _head.Length - read);
+            ReadOnlyMemory<byte> bytes = await _ahead.ReadAsync(run - _first, offset + read, piece, cancellationToken).ConfigureAwait(false);
+            bytes.CopyTo(_head.AsMemory(read));
+            read += piece;
+        }
+
+        return SectionHead.Read(_head);
     }
 
     /// <summary>The <paramref name="length"/> bytes at <paramref name="offset"/> of run <paramref name="run"/>, one of the group opened, written next.</summary>
@@ -239,8 +406,9 @@ internal sealed class RunGather : IDisposable
     public void Dispose()
     {
         Blocks.Return(_bytes);
+        _memory.LetGo(_tool);
         _page.Release();
-        _step.Dispose();
+        _step?.Dispose();
     }
 }
 
