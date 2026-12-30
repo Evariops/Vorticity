@@ -746,13 +746,17 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         _free = decoders >= 0 ? decoders : Math.Max(0, degree - 1);
         _lanes = new Lane?[window];
         _lanes[0] = NewLane(file, live, metrics, keepEncodings);
+        if (_extras is { } extras)
+        {
+            (extras.Bound.File, extras.Bound.KeepEncodings) = (file, keepEncodings);
+        }
+
         if (_extras is LaneWindow lanes)
         {
             lanes.SessionLanes = file.Session.Lanes;
             lanes.ReadSlots = Math.Max(Math.Max(1, degree), further);
             lanes.Decoded = decoded;
             lanes.ReadAhead = further;
-            lanes.Template = _lanes[0];
             lanes.Return(lanes.Add(_lanes[0]!));
             if (handover is not null)
             {
@@ -760,6 +764,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
                 lanes.Handed = [];
                 handover.Scan = this;
                 _lanes[0]!.Context.TakenVariants = handover.Taken;
+                lanes.Bound.TakenVariants = handover.Taken;
                 if (handover.Ahead is { } shared)
                 {
                     handover.Own = Math.Max(1, window - shared.PerInput);
@@ -769,6 +774,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
                 if (handover.Reserve is { } reserve)
                 {
                     _lanes[0]!.Context.Reserve = reserve;
+                    lanes.Bound.Reserve = reserve;
                 }
             }
         }
@@ -821,35 +827,35 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         return new Lane(context);
     }
 
-    /// <summary>Another lane, bound as the first one is.</summary>
+    /// <summary>Another lane, bound as the scan is (<see cref="LaneExtras.Bound"/>).</summary>
     private Lane NextLane()
     {
-        // The scan's first lane, which the window keeps for as long as the scan lives: the ring's first slot may name a lane
-        // a consumer that takes batches over gave back past the window, its context back with the pool.
-        ScanContext first = (_extras is LaneWindow { Template: { } template } ? template : _lanes[0]!).Context;
-        Lane lane = NewLane(first.File, first.LiveBlocks, first.Metrics, first.KeepEncodings);
-        lane.Context.Reserve = first.Reserve;
-        lane.Context.VariantKeys = first.VariantKeys;
-        lane.Context.VariantsApart = first.VariantsApart;
-        if (first.ApartKeys is { } apartKeys)
+        LaneBinding bound = _extras!.Bound;
+        Lane lane = NewLane(bound.File, _live, _metrics, bound.KeepEncodings);
+        ScanContext context = lane.Context;
+        context.Reserve = bound.Reserve;
+        context.VariantKeys = bound.VariantKeys;
+        context.VariantsApart = bound.VariantsApart;
+        if (bound.ApartKeys is { } apartKeys)
         {
-            lane.Context.ApartKeys = apartKeys;
+            context.ApartKeys = apartKeys;
         }
 
-        if (first.FewRowsOfChunks)
+        if (bound.FewRowsOfChunks)
         {
-            lane.Context.FewRowsOfChunks = true;
+            context.FewRowsOfChunks = true;
         }
 
-        if (first.TakenVariants is { } taken)
+        if (bound.TakenVariants is { } taken)
         {
-            lane.Context.TakenVariants = taken;
+            context.TakenVariants = taken;
         }
 
-        lane.Context.ZoneKeys = first.ZoneKeys;
-        lane.Context.Granules = _granules is { } geometry
-            ? new Indexes.GranulePlans(geometry, first.File, _take, _live, Scanned, lane.Context.GranuleScratch)
+        context.ZoneKeys = bound.ZoneKeys;
+        context.Granules = _granules is { } geometry
+            ? new Indexes.GranulePlans(geometry, bound.File, _take, _live, Scanned, context.GranuleScratch)
             : null;
+        LaneMade?.Invoke();
         return lane;
     }
 
@@ -888,6 +894,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     {
         set
         {
+            _extras?.Bound.VariantsApart = value;
             foreach (Lane? lane in _lanes)
             {
                 if (lane is not null)
@@ -903,6 +910,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     {
         set
         {
+            _extras?.Bound.FewRowsOfChunks = value;
             foreach (Lane? lane in _lanes)
             {
                 if (lane is not null)
@@ -918,6 +926,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     {
         set
         {
+            _extras?.Bound.ApartKeys = value;
             foreach (Lane? lane in _lanes)
             {
                 if (lane is not null)
@@ -933,6 +942,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     {
         set
         {
+            _extras?.Bound.VariantKeys = value;
             foreach (Lane? lane in _lanes)
             {
                 if (lane is not null)
@@ -948,6 +958,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     {
         set
         {
+            _extras?.Bound.ZoneKeys = value;
             foreach (Lane? lane in _lanes)
             {
                 if (lane is not null)
@@ -1269,7 +1280,36 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
     }
 
     /// <summary>What a scan keeps beside its first lane: <see cref="AheadReads"/> or <see cref="LaneWindow"/>, never both.</summary>
-    private abstract class LaneExtras;
+    private abstract class LaneExtras
+    {
+        // A field, whose own fields the scan sets one by one before its first batch.
+        internal LaneBinding Bound;
+    }
+
+    /// <summary>
+    /// What each lane of the scan is bound to as it is made: the scan's own, never a lane's. The context of a lane at work says
+    /// something else for a while: its filter's pass reads a variant's keys alone, and a layout's reader hides the live blocks
+    /// from those under it. Taken from the first lane in the middle of such a pass, a lane made beside it decoded the rows'
+    /// variants as their keys, and its question failed.
+    /// </summary>
+    private struct LaneBinding
+    {
+        internal VortexFile File;
+        internal bool KeepEncodings;
+        internal MemoryReserve? Reserve;
+        internal Indexes.VariantKeyReads? VariantKeys;
+        internal ApartVariants VariantsApart;
+        internal Types.Variants.ApartKeys? ApartKeys;
+        internal bool FewRowsOfChunks;
+        internal Types.Variants.TakenVariants? TakenVariants;
+        internal ZoneKeyReads? ZoneKeys;
+    }
+
+    /// <summary>What a test runs in the middle of a filter's pass, its lane's context reading a variant's keys alone.</summary>
+    internal static Action? FilterPassHeld;
+
+    /// <summary>What a test runs each time a scan makes another lane.</summary>
+    internal static Action? LaneMade;
 
     /// <summary>
     /// The lanes of a scan of several: every lane made so far, and those holding no split, the one
@@ -1316,9 +1356,6 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
 
         /// <summary>The splits assigned and waiting for a read slot, the last ones started; under the lock of the splits in flight.</summary>
         internal int Queued;
-
-        /// <summary>The scan's first lane, which the others are made like, kept for as long as the scan lives.</summary>
-        internal Lane? Template;
 
         /// <summary>The lanes whose batches the consumer took and has not given back, oldest first.</summary>
         internal List<Lane>? Handed;
@@ -2330,6 +2367,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         // together cost a filter on a user's id over a week of log records 2 µs a row; the projection decodes the rows kept.
         Indexes.VariantKeyReads? projected = context.VariantKeys;
         context.VariantKeys = projected?.FilterPass ?? projected;
+        FilterPassHeld?.Invoke();
         try
         {
             FilterWindow(context, split);
@@ -2651,6 +2689,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
             context.ExchangePushedPredicate(name, pushable.Predicate);
         Compute.PushedVariantKey? savedKey = context.ExchangePushedKey(pushable.Key);
         context.VariantKeys = keyed;
+        FilterPassHeld?.Invoke();
         int answer;
         FilterWindow(context, split);
         try
@@ -4103,7 +4142,7 @@ internal sealed class BatchAsyncEnumerator : Buffers.WorkAccount, IAsyncEnumerat
         // A lane made past the window, for the batches the consumer held, goes back to the pool with its blocks rather than
         // stay idle holding them: the window's lanes are what the scan keeps.
         LaneWindow lanes = (LaneWindow)_extras;
-        if (lanes.Count > _lanes.Length && !ReferenceEquals(lane, lanes.Template))
+        if (lanes.Count > _lanes.Length)
         {
             lanes.Remove(lane);
             LetLaneGo(lane);

@@ -4,9 +4,11 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Dataset;
 using Vorticity.Indexes;
+using Vorticity.Scanning;
 using Xunit;
 
 namespace Vorticity.Tests.Dataset;
@@ -198,5 +200,45 @@ public sealed partial class DatasetVariantGranulesTests
 
         static Scan<Call> Asked(VortexDataset dataset) =>
             dataset.Scan<Call>().With(new ScanOptions { UseSynopses = false }).Where(c => c.Attributes["code"].AsInt64() >= 500);
+    }
+
+    /// <summary>
+    /// A lane made while another's filter reads a variant's keys alone reads the rows' variants whole. It was made like that
+    /// lane as it stood, and decoded their keys in their stead: its question failed, now and then.
+    /// </summary>
+    [Fact]
+    public async Task ALaneMadeDuringAFiltersPassReadsTheVariantsWhole()
+    {
+        await using MemoryObjectStore memory = new MemoryObjectStore();
+        await using CountingObjectStore store = new CountingObjectStore(memory);
+        Call[] calls = await WrittenAsync(store);
+        Call[] expected = [.. calls.Where(static c => c.Code >= 500)];
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(store, new DatasetOptions { ContentsObjectBytes = 0, SheetObjectBytes = 0 }, Ct);
+
+        // Each pass goes on once a lane is made, or after a while: no lane is made after the last.
+        int beside = 0;
+        TaskCompletionSource made = new TaskCompletionSource();
+        BatchAsyncEnumerator.LaneMade = () => Interlocked.Exchange(ref made, new TaskCompletionSource()).SetResult();
+        BatchAsyncEnumerator.FilterPassHeld = () =>
+        {
+            if (Volatile.Read(ref made).Task.Wait(20, Ct))
+            {
+                Interlocked.Increment(ref beside);
+            }
+        };
+        try
+        {
+            Scan<Call> scan = dataset.Scan<Call>().With(new ScanOptions { UseSynopses = false, DegreeOfParallelism = 8 }).Where(c => c.Attributes["code"].AsInt64() >= 500);
+            List<Call> read = await scan.ToRecordsAsync(Ct).ToListAsync(Ct);
+            Assert.Equal(expected.Length, read.Count);
+            Assert.All(read, static c => Assert.Equal((c.Code, c.Tenant), (c.Attributes["code"]!.Value.AsInt64(), c.Attributes["tenant"]!.Value.AsString())));
+        }
+        finally
+        {
+            BatchAsyncEnumerator.FilterPassHeld = null;
+            BatchAsyncEnumerator.LaneMade = null;
+        }
+
+        Assert.True(beside > 0, "no lane was made as a filter read a variant by its keys");
     }
 }
