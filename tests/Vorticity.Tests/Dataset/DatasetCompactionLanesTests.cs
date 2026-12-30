@@ -634,7 +634,7 @@ public sealed partial class DatasetCompactionLanesTests
     [Fact]
     public async Task AJobAdmitsItsUnitsAheadWhileItsRoomHoldsThemTheWriterFirst()
     {
-        Vorticity.QueryMemoryBudget jobs = new Vorticity.QueryMemoryBudget(64L << 20);
+        Vorticity.QueryMemoryBudget jobs = new Vorticity.QueryMemoryBudget(64L << 20, Vorticity.QueryMemoryBudget.Process);
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexSession session = VortexSession.Create(options => options.JobMemoryBudget = jobs);
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Doc.Schema, OptionsOf(session), Ct);

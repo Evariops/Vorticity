@@ -55,6 +55,10 @@ public sealed class ShapeTests
         // or empty the place before the rent.
         (GivenThenRented, "src", 0),
 
+        // Memory a question takes without being granted it, out of what a budget keeps aside of its ceiling: to end a batch
+        // begun, or to give back what it holds. Work that asks waits for its turn (MemoryStep.HoldAsync), and is told no.
+        (Unasked, "src", 45),
+
         // The filter that counted a failure let go before the body ran, which the body does now (VortexTelemetry.LetGo).
         (LetsGo, "src", 0),
         (LetsGo, "tests", 0),
@@ -143,6 +147,7 @@ public sealed class ShapeTests
     private const string LetsGo = "VortexTelemetry.LetsGo";
     private const string TestDelay = "a delay in a test";
     private const string KeptTasks = "a collection of kept tasks";
+    private const string Unasked = "memory taken without being granted";
     private const string GivenThenRented = "a block given back then rented into the place that named it";
 
     private static readonly Regex CatchLine = new Regex(@"^[ \t]*(?:\}[ \t]*)?catch\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
@@ -152,6 +157,7 @@ public sealed class ShapeTests
     private static readonly Regex LetsGoCall = new Regex(@"\bLetsGo\b", RegexOptions.CultureInvariant);
     private static readonly Regex Delay = new Regex(@"\bTask\.Delay\(|\bThread\.Sleep\(|\bSpinWait\b", RegexOptions.CultureInvariant);
     private static readonly Regex TaskCollection = new Regex(@"\b(?:List|Queue|Stack)<\(?[^>;\n]*\bTask\b|\bTask(?:<[^;\n]*>)?\??\[\]", RegexOptions.CultureInvariant);
+    private static readonly Regex TakenUnasked = new Regex(@"^(?![ \t]*///).*(?:\.(?:TryForce|TryPass|HoldOn|HoldBeside|Overdraw)\(|\bOverdraws = (?!false\b))", RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex TreatWarningsFalse = new Regex(@"<TreatWarningsAsErrors>\s*false\s*<", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex NoWarn = new Regex(@"<NoWarn>([^<]*)</NoWarn>", RegexOptions.CultureInvariant);
     private static readonly Regex GiveLine = new Regex(@"^[ \t]*(?:[\w.]+\.)?(?:Return|ReturnBytes|Give)\((?:[\w.]+,[ \t]*)?(?<place>[\w.]+?)(?:\.Bytes)?\);[ \t]*\r?$", RegexOptions.Multiline | RegexOptions.CultureInvariant);
@@ -178,6 +184,7 @@ public sealed class ShapeTests
                     Add(found, GivenThenRented, area, GivenThenRentedIn(text));
                     Add(sites, DroppedTask, relative, Dropped.Count(text));
                     Add(found, KeptTasks, area, TaskCollection.Count(text));
+                    Add(found, Unasked, area, TakenUnasked.Count(text));
                 }
 
                 if (area == "tests")

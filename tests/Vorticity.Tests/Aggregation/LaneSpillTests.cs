@@ -58,7 +58,7 @@ public sealed partial class LaneSpillTests
             long count = await file.Scan<Row>().CountDistinctAsync(r => r.User, Ct);
             Assert.Equal(rows.Where(r => r.User is not null).Select(r => r.User).Distinct().LongCount(), count);
             Assert.Equal(0, budget.ReservedBytes);
-            Assert.True(budget.PeakBytes <= budget.CeilingBytes * 106 / 100, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
+            Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
         }
         finally

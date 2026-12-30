@@ -47,7 +47,7 @@ public sealed partial class DatasetJobBudgetTests
         QueryMemoryBudget jobs = new QueryMemoryBudget(8L << 20);
         if (held)
         {
-            Assert.True(jobs.TryReserve(jobs.CeilingBytes));
+            Assert.True(jobs.TryReserve(jobs.GrantedBytes));
         }
 
         await using MemoryObjectStore store = new MemoryObjectStore();
@@ -80,10 +80,10 @@ public sealed partial class DatasetJobBudgetTests
         }
 
         long past = jobs.PeakBytes - jobs.CeilingBytes;
-        Assert.Equal((held ? jobs.CeilingBytes : 0), jobs.ReservedBytes);
+        Assert.Equal(held ? jobs.GrantedBytes : 0, jobs.ReservedBytes);
         Assert.True(await dataset.ScanBuilder().ObjectsAsync(Ct).CountAsync(Ct) > 6);
         Assert.Equal((Rows, Rows * (Rows - 1L) / 2), (await dataset.Scan<Row>().CountAsync(Ct), await dataset.Scan<Row>().SumAsync(r => r.Sequence, Ct)));
-        long most = held ? 6L << 20 : 1L << 20;
+        long most = held ? 6L << 20 : 0;
         Assert.True(past <= most, $"{past >> 10} KiB held past a budget of {jobs.CeilingBytes >> 10}{(held ? ", held whole by another" : "")}, under {most >> 10}");
     }
 
@@ -135,7 +135,7 @@ public sealed partial class DatasetJobBudgetTests
         }
 
         // Another work holds all but a mebibyte, which measures an input but holds no job.
-        long held = jobs.CeilingBytes - (1L << 20);
+        long held = jobs.GrantedBytes - (1L << 20);
         Assert.True(jobs.TryReserve(held));
         Task<IReadOnlyList<CompactionResult>> consolidating = dataset.ConsolidateAsync(Ct).AsTask();
         await Task.Delay(500, Ct);

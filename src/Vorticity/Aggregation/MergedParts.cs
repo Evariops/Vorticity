@@ -279,7 +279,7 @@ internal sealed class PartMerge : PartSource
             built = keys.Footprint + AggregateSlot.FootprintOf(slots);
             _memory.Measure(built);
             long more = (2 * built) - ahead;
-            if (more > 0 && !_memory.TryGrowNeeded(more))
+            if (more > 0 && !_memory.TryGrow(more))
             {
                 _memory.Count(more);
             }

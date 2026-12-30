@@ -237,7 +237,7 @@ public sealed partial class DistinctPairsTests
                 {
                     // A fifth holds them in one pass when the lanes happen to have written the rest: under the budget, but for
                     // the pages of the scratch and those each lane has begun.
-                    long most = budget.CeilingBytes + (512L << 10) + (degree * (128L << 10));
+                    long most = budget.CeilingBytes;
                     Assert.True(
                         query.Plan.LastRun?.MergePasses > 1 || (share == 5 && budget.PeakBytes <= most),
                         $"one pass under {budget.CeilingBytes:N0} bytes of {peak:N0}, {budget.PeakBytes:N0} held at once");

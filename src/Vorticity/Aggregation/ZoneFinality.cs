@@ -90,7 +90,7 @@ internal sealed class ZoneFinality
     /// <summary>Whether the query's budget is short of what a blocking pass's tables may hold: <see cref="BlockingRowBytes"/> a row of the source.</summary>
     private static bool Pressed(AggregationQuery query) =>
         query.Host.Source.Session.Options.MemoryBudget is { } budget && query.Host.Source.Statistics?.RowBound is long rows and > 0
-        && budget.CeilingBytes < rows * BlockingRowBytes;
+        && budget.GrantedBytes < rows * BlockingRowBytes;
 
     /// <summary>
     /// The floors of a candidate's key, its zone maps read as a filter on it would read them, or null:

@@ -463,26 +463,6 @@ internal sealed class QueryMemory : IDisposable
     }
 
     /// <summary>
-    /// <see cref="TryGrow"/> for a step that fails without <paramref name="bytes"/>: refused, they are taken past the ceiling
-    /// while the query holds no more than its part of the eighth the budget keeps for the queries within their share
-    /// (<see cref="QueryMemoryBudget.PartOfTheLastEighth"/>). A query of a thousand groups, 32 KiB held, failed on 4 KiB more
-    /// beside one of a hundred thousand whose lanes had passed the ceiling.
-    /// </summary>
-    internal bool TryGrowNeeded(long bytes) => TryGrow(bytes) || TryGrowPart(bytes);
-
-    /// <summary>The second half of <see cref="TryGrowNeeded"/>, for a step whose <see cref="TryGrow"/> was refused.</summary>
-    internal bool TryGrowPart(long bytes)
-    {
-        if (Held + bytes > _budget.PartOfTheLastEighth || !_budget.Force(bytes))
-        {
-            return false;
-        }
-
-        Raise(Atomic.Add(ref _held, bytes));
-        return true;
-    }
-
-    /// <summary>
     /// <see cref="TryGrow"/>, but false at once when the room is not there, or other work goes on by it (<see cref="TrySee"/>):
     /// no memory kept let go, nor a collection, to make it.
     /// </summary>
@@ -732,7 +712,7 @@ internal sealed class QueryMemory : IDisposable
     /// <summary>Reserves and measures the little that work goes on with to its end beside what it holds: past the budget rather than fail (<see cref="Count"/>).</summary>
     internal void HoldOn(long bytes)
     {
-        if (!TryGrowNeeded(bytes) && !TryForce(bytes))
+        if (!TryGrow(bytes) && !TryForce(bytes))
         {
             Count(bytes);
         }
@@ -763,19 +743,6 @@ internal sealed class QueryMemory : IDisposable
     {
         Shrink(bytes);
         Measure(-bytes);
-    }
-
-    /// <summary>
-    /// Reserves <paramref name="bytes"/> past its budget's ceiling, a lane's overdraft before it turns to
-    /// the core; past what the process may hold, the query fails instead.
-    /// </summary>
-    /// <exception cref="VortexMemoryException">The process cannot take the overdraft.</exception>
-    internal void Force(long bytes)
-    {
-        if (!TryForce(bytes))
-        {
-            throw Exceeded("group by", -1, bytes);
-        }
     }
 
     /// <summary>
@@ -861,12 +828,7 @@ internal sealed class QueryMemory : IDisposable
     /// </summary>
     internal void HoldBeside(long bytes)
     {
-        if (!TryGrow(bytes))
-        {
-            Force(bytes);
-        }
-
-        Measure(bytes);
+        HoldOn(bytes);
         Atomic.Add(ref _beside, bytes);
     }
 

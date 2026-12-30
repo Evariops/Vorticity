@@ -20,9 +20,11 @@ namespace Vorticity;
 /// A query reserves in its budget, and the budget in the process's: the sum of the ceilings the host
 /// sets may pass its limits, the process's ceiling stays the last guard. A query that needs more than
 /// its budget has left writes what it can to the scratch and waits for what the others give back, the
-/// first to begin first; once none of them goes on, it goes past the budget, within the process's
-/// limit. What can do neither fails with a <see cref="VortexMemoryException"/>, everything it held
-/// given back.
+/// first to begin first; once none of them goes on, it goes on by what the budget keeps aside of its
+/// ceiling for that, an eighth of a megabyte for each core and half of one more, a quarter of the
+/// ceiling at most. Only what no work can cut goes past the ceiling, one text larger than it, within
+/// the process's limit. What can do neither fails with a <see cref="VortexMemoryException"/>, everything
+/// it held given back.
 /// </para>
 /// <para>
 /// The budget belongs to the host: a session disposed leaves it to the sessions that share it. What a
@@ -70,9 +72,10 @@ public sealed class QueryMemoryBudget
     // The budget this one reserves in too: the process's, or a parent's of a fixed ceiling; null for the process's own.
     private readonly QueryMemoryBudget? _process;
 
-    // The host's ceiling; the process's limit, less a margin, for the process's own. What its queries
-    // hold, the most they held at once, and the queries that hold memory under it now.
+    // The host's ceiling, less what is kept aside of it (AsideOf); the process's limit, less a margin, for the process's
+    // own. What its queries hold, the most they held at once, and the queries that hold memory under it now.
     private readonly long _ceiling;
+    private readonly long _aside;
     private long _reserved;
     private long _peak;
     private int _active;
@@ -150,10 +153,23 @@ public sealed class QueryMemoryBudget
     /// <param name="ceilingBytes">The bytes they may hold at once.</param>
     /// <exception cref="ArgumentOutOfRangeException">The ceiling is not positive.</exception>
     public QueryMemoryBudget(long ceilingBytes)
-        : this(ceilingBytes, Process)
+        : this(ceilingBytes - AsideOf(ceilingBytes), Process)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(ceilingBytes);
+        _aside = AsideOf(ceilingBytes);
     }
+
+    /// <summary>
+    /// What a host's budget of <paramref name="ceilingBytes"/> keeps aside of them, granted to no work that asks: what the work
+    /// that goes on takes without asking, to end a batch begun or to write its groups to the scratch (<see cref="Force"/>,
+    /// <see cref="Count"/>). A page of 128 KiB for each core, whose lane has one batch begun, and 512 KiB for the scratch's; a
+    /// quarter of a small budget at most.
+    /// </summary>
+    /// <remarks>
+    /// Taken past the ceiling, those pages had eight lanes under a budget of 4 MiB hold 4.6: a budget is what the process gives
+    /// its questions, and what they hold stays within it.
+    /// </remarks>
+    private static long AsideOf(long ceilingBytes) => Math.Min(ceilingBytes / 4, (512L << 10) + (Environment.ProcessorCount * (128L << 10)));
 
     /// <summary>
     /// A budget under <paramref name="process"/> rather than the process's own, or the process's own when
@@ -239,22 +255,25 @@ public sealed class QueryMemoryBudget
     /// The bytes the queries under the budget may hold at once: the host's ceiling; for the process's
     /// own, what its limit leaves past the rest of its memory, which moves as the process does.
     /// </summary>
-    public long CeilingBytes => _process is null ? Available() : OwnCeiling;
+    public long CeilingBytes => _process is null ? Available() : OwnCeiling + _aside;
 
-    /// <summary>What the queries under the budget may hold at once as things stand: its ceiling, or the process's when that is less.</summary>
-    internal long LeastCeiling => _process is null ? CeilingBytes : Math.Min(CeilingBytes, _process.LeastCeiling);
+    /// <summary>What the budget grants the work that asks: its ceiling less what it keeps aside of it (<see cref="AsideOf"/>).</summary>
+    internal long GrantedBytes => _process is null ? Available() : OwnCeiling;
+
+    /// <summary>What the queries under the budget may be granted as things stand: by it, or by the process's when that is less.</summary>
+    internal long LeastCeiling => _process is null ? GrantedBytes : Math.Min(GrantedBytes, _process.LeastCeiling);
 
     /// <summary>What each query under the budget may count on: as much as each of the others that hold memory under it, or under the process's when that is less.</summary>
     internal long LeastShare
     {
         get
         {
-            long share = CeilingBytes / Math.Max(1, ActiveQueries);
+            long share = GrantedBytes / Math.Max(1, ActiveQueries);
             return _process is null ? share : Math.Min(share, _process.LeastShare);
         }
     }
 
-    /// <summary>A child's own ceiling: its share of the process's limit as it stands, or the one it was given.</summary>
+    /// <summary>What a child grants at most: its share of the process's limit as it stands, or the ceiling it was given less what it keeps aside.</summary>
     private long OwnCeiling => _share > 0 ? ProcessLimit() / _share : _ceiling;
 
     /// <summary>
@@ -1384,7 +1403,7 @@ public sealed class QueryMemoryBudget
         }
 
         BlockPool pool = MemoryAccount.Pool;
-        long over = soft.ReservedBytes + pool.ParkedBytes - soft.CeilingBytes - PoolSlackBytes;
+        long over = soft.ReservedBytes + pool.ParkedBytes - soft.GrantedBytes - PoolSlackBytes;
         if (over > 0)
         {
             Process.LetGoKept(pool.GiveBack(KeptKind.Blocks, over));
@@ -1424,21 +1443,6 @@ public sealed class QueryMemoryBudget
         return active <= 1
             || (ReservedBytes + bytes <= ceiling - (ceiling / 8) && !(yields && Volatile.Read(ref _waiting) > 0))
             || held + bytes <= ceiling / active;
-    }
-
-    /// <summary>
-    /// What each query holds without fail beside others: its part of the last eighth of the ceiling, the one the threshold
-    /// keeps for the queries within their share (<see cref="Fair"/>). The lanes of the others may have taken it past the
-    /// ceiling (<see cref="Force"/>); a query within its part takes it past the ceiling then, by an eighth for them all. Zero
-    /// for a query alone, whose memory no other took.
-    /// </summary>
-    internal long PartOfTheLastEighth
-    {
-        get
-        {
-            int active = Volatile.Read(ref _active);
-            return active <= 1 ? 0 : Math.Max(0, CeilingBytes) / 8 / active;
-        }
     }
 
     /// <summary>
@@ -1620,7 +1624,7 @@ public sealed class QueryMemoryBudget
     }
 
     /// <summary>The bytes from which rows, or chunks, that wait to be written are worth writing early (<see cref="Lacks"/>).</summary>
-    internal long WorthWriting => Math.Min(1L << 20, CeilingBytes / 16);
+    internal long WorthWriting => Math.Min(1L << 20, GrantedBytes / 16);
 
     /// <summary>
     /// Whether what holds <paramref name="bytes"/> of rows had better write them than gather more: they are worth it, and the

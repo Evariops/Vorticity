@@ -50,7 +50,7 @@ public sealed partial class WriterWallTests
         await WriteAllAsync(few, degree, writers, Few);
         QueryMemoryBudget many = new QueryMemoryBudget((long)mib << 20);
         await WriteAllAsync(many, degree, writers, Many);
-        long most = Math.Max(few.CeilingBytes, Floor(writers)) + Encoding(degree);
+        long most = Math.Max(few.CeilingBytes, Floor(writers) + Encoding(degree));
         Assert.True(
             few.PeakBytes <= most && many.PeakBytes <= most,
             $"{writers} at {degree}: {few.PeakBytes >> 10} KiB held at the peak of {Few} rows, {many.PeakBytes >> 10} of {Many}, under {most >> 10}");
@@ -82,11 +82,11 @@ public sealed partial class WriterWallTests
     {
         QueryMemoryBudget budget = new QueryMemoryBudget(8L << 20);
         using QueryMemory other = new QueryMemory(budget);
-        Assert.True(other.TryGrow(budget.CeilingBytes));
+        Assert.True(other.TryGrow(budget.GrantedBytes));
         await WriteAllAsync(budget, degree, writers, Few);
         long past = budget.PeakBytes - budget.CeilingBytes;
         Assert.True(past <= Floor(writers) + Encoding(degree), $"{writers} at {degree}: {past >> 10} KiB held past a budget another holds whole, under {(Floor(writers) + Encoding(degree)) >> 10}");
-        Assert.Equal(budget.CeilingBytes, budget.ReservedBytes);
+        Assert.Equal(budget.GrantedBytes, budget.ReservedBytes);
     }
 
     /// <summary>
@@ -151,7 +151,7 @@ public sealed partial class WriterWallTests
         QueryMemoryBudget budget = new QueryMemoryBudget(8L << 20);
         if (held)
         {
-            Assert.True(budget.TryReserve(budget.CeilingBytes));
+            Assert.True(budget.TryReserve(budget.GrantedBytes));
         }
 
         string directory = TestScratch.Create("vorticity-writes-");
@@ -180,11 +180,11 @@ public sealed partial class WriterWallTests
             }
 
             long past = budget.PeakBytes - budget.CeilingBytes;
-            Assert.Equal(held ? budget.CeilingBytes : 0, budget.ReservedBytes);
+            Assert.Equal(held ? budget.GrantedBytes : 0, budget.ReservedBytes);
             await using VortexSession reading = VortexSession.Create(static _ => { });
             await using ParquetFile file = await reading.OpenParquetAsync(path, cancellationToken: Ct);
             Assert.Equal((Many, Enumerable.Range(0, Many).Sum(static i => Of(i).Number)), (await file.Scan<Line>().CountAsync(Ct), await file.Scan<Line>().SumAsync(l => l.Number, Ct)));
-            long most = held ? Floor(1) + Encoding(degree) : Encoding(degree);
+            long most = held ? Floor(1) + Encoding(degree) : 0;
             Assert.True(past <= most, $"{past >> 10} KiB held past a budget of {budget.CeilingBytes >> 10}, under {most >> 10}");
         }
         finally

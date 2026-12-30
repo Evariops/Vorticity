@@ -263,31 +263,14 @@ internal static class Blocks
     }
 
     /// <summary>
-    /// A block of <paramref name="length"/> elements for <paramref name="what"/>, reserved first under
-    /// <paramref name="memory"/> at the bytes it holds, when they reach a page.
-    /// </summary>
-    /// <exception cref="VortexMemoryException">The query's budget does not grant the block, or the heap has no room for it.</exception>
-    internal static Block<T> Rent<T>(QueryMemory? memory, int length, string what)
-        where T : unmanaged
-    {
-        try
-        {
-            return TryRent(memory, length, needed: true, out Block<T> block) ? block : throw memory!.Exceeded(what, -1, BytesFor<T>(length));
-        }
-        catch (OutOfMemoryException failure) when (memory is not null)
-        {
-            throw memory.HeapExceeded(what, BytesFor<T>(length), again: false, failure);
-        }
-    }
-
-    /// <summary>
-    /// <see cref="Rent{T}(QueryMemory?, int, string)"/> for the little a result is put in order with beside the groups it holds
-    /// already: past the budget rather than fail the question that holds them (<see cref="QueryMemory.HoldOn"/>).
+    /// A block of <paramref name="length"/> elements for the little a result is put in order with beside the groups it holds
+    /// already, counted under <paramref name="memory"/> when its bytes reach a page: past what the budget grants rather than
+    /// fail the question that holds them (<see cref="QueryMemory.HoldOn"/>).
     /// </summary>
     internal static Block<T> RentOn<T>(QueryMemory? memory, int length)
         where T : unmanaged
     {
-        if (TryRent(memory, length, needed: true, out Block<T> block))
+        if (TryRent(memory, length, out Block<T> block))
         {
             return block;
         }
@@ -320,15 +303,11 @@ internal static class Blocks
     }
 
     /// <summary>
-    /// <see cref="Rent{T}(QueryMemory?, int, string)"/> for a caller that has a way of its own when the
-    /// budget does not grant the block: false then, nothing reserved and <paramref name="block"/> empty.
+    /// A block of <paramref name="length"/> elements, reserved first under <paramref name="memory"/> at the bytes it holds, when
+    /// they reach a page. For a caller that has a way of its own when the budget does not grant the block, or the heap has no
+    /// room for it: false then, nothing reserved and <paramref name="block"/> empty.
     /// </summary>
     internal static bool TryRent<T>(QueryMemory? memory, int length, out Block<T> block)
-        where T : unmanaged =>
-        TryRent(memory, length, needed: false, out block);
-
-    /// <summary><see cref="TryRent{T}(QueryMemory?, int, out Block{T})"/>, whose caller fails without the block when <paramref name="needed"/>.</summary>
-    private static bool TryRent<T>(QueryMemory? memory, int length, bool needed, out Block<T> block)
         where T : unmanaged
     {
         long bytes = BytesFor<T>(length);
@@ -338,7 +317,7 @@ internal static class Blocks
             return true;
         }
 
-        if (!(needed ? memory.TryGrowNeeded(bytes) : memory.TryGrow(bytes)))
+        if (!memory.TryGrow(bytes))
         {
             block = default;
             return false;
@@ -349,7 +328,7 @@ internal static class Blocks
         {
             block = Rent<T>(length);
         }
-        catch (OutOfMemoryException) when (!needed)
+        catch (OutOfMemoryException)
         {
             // The heap refused what the budget granted: a refusal as the budget's own, for a caller that has a way of its own.
             memory.Shrink(bytes);
@@ -368,7 +347,7 @@ internal static class Blocks
         return true;
     }
 
-    /// <summary>A block <see cref="Rent{T}(QueryMemory?, int, string)"/> handed out, given back, its bytes given back to <paramref name="memory"/>.</summary>
+    /// <summary>A block <see cref="TryRent{T}(QueryMemory?, int, out Block{T})"/> handed out, given back, its bytes given back to <paramref name="memory"/>.</summary>
     internal static void Return<T>(QueryMemory? memory, Block<T> block)
         where T : unmanaged
     {

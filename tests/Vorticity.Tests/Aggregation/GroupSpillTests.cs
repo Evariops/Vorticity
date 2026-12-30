@@ -379,7 +379,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             Assert.Equal(expected, await AnswersAsync(session, path));
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
-            Assert.True(budget.PeakBytes <= budget.CeilingBytes * 106 / 100, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
+            Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
         }
         finally
         {
@@ -441,7 +441,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         string scratch = TestScratch.Create("vorticity-group-spill-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 20);
+            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 20, QueryMemoryBudget.Process);
             await using VortexSession session = Session(1, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation grouped = file.Scan<Row>().GroupBy(r => r.Text).Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
@@ -635,7 +635,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             Assert.Equal(150_000, window.Distinct().Count());
             Assert.True(window.All(expected.Contains));
             Assert.Equal(0, budget.ReservedBytes);
-            Assert.True(budget.PeakBytes <= budget.CeilingBytes * 106 / 100, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
+            Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
         }
         finally
@@ -1186,7 +1186,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             // stack asks more, and gives everything back (CorePressureTests).
             if (run.Core is null)
             {
-                Assert.True(budget.PeakBytes <= budget.CeilingBytes * 106 / 100, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
+                Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
             }
 
             Assert.Equal(0, budget.ReservedBytes);

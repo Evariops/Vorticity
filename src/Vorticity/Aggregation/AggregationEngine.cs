@@ -3913,7 +3913,7 @@ internal sealed class AggregationPartition
         if (!memory.TryGrow(grow))
         {
             // The megabyte ahead may be what does not fit: the need alone, before failing.
-            if (!(grow == need ? memory.TryGrowPart(need) : memory.TryGrowNeeded(need)))
+            if (grow == need || !memory.TryGrow(need))
             {
                 // A lane on the core folds a batch into its cache before it measures it: a batch of new
                 // groups past the cache's capacity, at most, which the next flush empties. It is counted

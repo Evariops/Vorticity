@@ -51,14 +51,14 @@ internal sealed class MemoryStep : IDisposable
 
     /// <summary>
     /// Reserves <paramref name="bytes"/> for a block about to be taken, from what the piece holds ahead first, then as
-    /// <see cref="QueryMemory.TryGrowNeeded"/>; false, and nothing reserved, when the budget does not grant the rest.
+    /// <see cref="QueryMemory.TryGrow"/>; false, and nothing reserved, when the budget does not grant the rest.
     /// </summary>
     /// <param name="bytes">The bytes to reserve.</param>
     /// <param name="needed">Whether the block cannot do without them; false for what it would only reserve ahead (<see cref="QueryMemory.TryGrow"/>).</param>
     internal bool TryGrow(long bytes, bool needed = true)
     {
         long rest = bytes - Math.Min(_ahead, bytes);
-        if (rest > 0 && !(needed ? _memory.TryGrowNeeded(rest) || (_alone && _memory.TryForce(rest, first: true)) : _memory.TryGrow(rest)))
+        if (rest > 0 && !_memory.TryGrow(rest) && !(needed && _alone && _memory.TryForce(rest, first: true)))
         {
             return false;
         }
