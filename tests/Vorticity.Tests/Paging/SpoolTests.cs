@@ -117,7 +117,7 @@ public sealed class SpoolTests : IDisposable
     }
 
     [Fact]
-    public async Task Only_whole_pages_of_the_same_work_are_set_aside()
+    public async Task Only_the_blocks_of_the_same_work_are_set_aside()
     {
         MemoryEngine engine = new MemoryEngine(16 * Page, Page);
         using Work work = engine.Begin();
@@ -129,8 +129,12 @@ public sealed class SpoolTests : IDisposable
         Assert.True(step.TryRent(100, out Block small));
         Assert.True(step.TryRentPage(out Block page));
 
-        Assert.Equal((true, true), (Refuses(step, spool, small), Refuses(step, elsewhere, page)));
-        Assert.Equal(0, spool.Count + elsewhere.Count);
+        Assert.True(Refuses(step, elsewhere, page));
+        Assert.Equal(0, elsewhere.Count);
+
+        // One smaller than a page goes as well: what a page hardly filled is copied to.
+        spool.Add(in step, ref small, 60);
+        Assert.Equal((1, 60), (spool.Count, spool.Used));
     }
 
     [Fact]

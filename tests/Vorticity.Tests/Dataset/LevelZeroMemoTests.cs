@@ -92,7 +92,7 @@ public sealed partial class LevelZeroMemoTests
     public async Task ACopyTheBudgetRefusesIsNeverMade()
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
-        await using VortexSession session = VortexSession.Create(static options => options.MemoryBudget = new QueryMemoryBudget(1_024));
+        await using VortexSession session = VortexSession.Create(static options => options.MemoryBudget = Budgets.Of(1_024));
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Doc.Schema, new DatasetOptions { Layout = new DatasetLayout { SortKey = [LayoutValue.Column(nameof(Doc.Id))] }, Session = session }, Ct);
         List<Doc> rows = await AppendAsync(dataset);
 

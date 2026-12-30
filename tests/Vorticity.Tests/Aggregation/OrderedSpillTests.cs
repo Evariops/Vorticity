@@ -33,7 +33,7 @@ public sealed class OrderedSpillTests
     public async Task EveryEntryComesBackOnceInOrder(int lanes, int count, long bytes, bool spills)
     {
         string scratch = TestScratch.Create("vorticity-ordered-");
-        QueryMemoryBudget budget = new QueryMemoryBudget(bytes);
+        QueryMemoryBudget budget = Budgets.Of(bytes);
         try
         {
             await using VortexSession session = VortexSession.Create(options =>

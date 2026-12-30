@@ -18,7 +18,7 @@ public sealed class MemoryTurnTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     /// <summary>A budget of its own ceiling under the process's, as a host's is.</summary>
-    private static QueryMemoryBudget Budget(long ceiling) => new QueryMemoryBudget(ceiling, QueryMemoryBudget.Process);
+    private static QueryMemoryBudget Budget(long ceiling) => Budgets.Of(ceiling, QueryMemoryBudget.Process);
 
     [Fact]
     public async Task TheLineIsServedInItsOrderAsMemoryIsGivenBack()
@@ -112,7 +112,7 @@ public sealed class MemoryTurnTests
     [Fact]
     public async Task HalfOfTheMarginPastTheProcessIsLeftToTheFirstOfTheLine()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
+        QueryMemoryBudget budget = Budgets.Of(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
         using QueryMemory question = new QueryMemory(budget);
         Assert.True(question.TryGrow(Mib));
         Assert.True(question.TryForce(Mib / 32));
@@ -131,7 +131,7 @@ public sealed class MemoryTurnTests
     [Fact]
     public async Task TheYoungestThatWaitsGivesBackWhatItHoldsToTheOldest()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
+        QueryMemoryBudget budget = Budgets.Of(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
         using QueryMemory oldest = new QueryMemory(budget);
         using QueryMemory middle = new QueryMemory(budget);
         using QueryMemory youngest = new QueryMemory(budget);
@@ -163,7 +163,7 @@ public sealed class MemoryTurnTests
     [Fact]
     public async Task AYoungerThatWaitsGivesBackWhileOthersGoOn()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
+        QueryMemoryBudget budget = Budgets.Of(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
         using QueryMemory goingOn = new QueryMemory(budget);
         using QueryMemory older = new QueryMemory(budget);
         using QueryMemory asking = new QueryMemory(budget);
@@ -210,7 +210,7 @@ public sealed class MemoryTurnTests
     [Fact]
     public async Task ThoseThatHoldLittleAreLeftAlone()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
+        QueryMemoryBudget budget = Budgets.Of(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
         using QueryMemory oldest = new QueryMemory(budget);
         using QueryMemory large = new QueryMemory(budget);
         using QueryMemory little = new QueryMemory(budget);
@@ -238,10 +238,10 @@ public sealed class MemoryTurnTests
     [Fact]
     public async Task AQuestionUnderAnotherLimitIsNotToldToGiveBack()
     {
-        QueryMemoryBudget limit = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
-        QueryMemoryBudget under = new QueryMemoryBudget(8 * Mib, limit);
-        QueryMemoryBudget beside = new QueryMemoryBudget(8 * Mib, limit);
-        QueryMemoryBudget apart = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process);
+        QueryMemoryBudget limit = Budgets.Of(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
+        QueryMemoryBudget under = Budgets.Of(8 * Mib, limit);
+        QueryMemoryBudget beside = Budgets.Of(8 * Mib, limit);
+        QueryMemoryBudget apart = Budgets.Of(Mib, QueryMemoryBudget.Process);
         using QueryMemory oldest = new QueryMemory(under);
         using QueryMemory younger = new QueryMemory(beside);
         using QueryMemory goingOn = new QueryMemory(apart);
@@ -271,7 +271,7 @@ public sealed class MemoryTurnTests
     [Fact]
     public async Task TheOneThatGoesOnIsNotRefusedForWhatAReaderHasInHand()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
+        QueryMemoryBudget budget = Budgets.Of(Mib, QueryMemoryBudget.Process) { BoundsAsProcess = true };
         using QueryMemory read = new QueryMemory(budget);
         Assert.True(read.TryGrow(Mib));
         using QueryMemory asking = new QueryMemory(budget);

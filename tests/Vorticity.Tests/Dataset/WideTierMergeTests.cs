@@ -45,7 +45,7 @@ public sealed partial class WideTierMergeTests
     [Fact]
     public async Task AMergeTakesNeighboursWithinItsBudget()
     {
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(12 * DatasetCompactor.InputFloorBytes));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(12 * DatasetCompactor.InputFloorBytes));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session), Ct);
         List<Row> all = await AppendAsync(dataset, appends: 40);

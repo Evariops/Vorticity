@@ -88,7 +88,7 @@ public sealed partial class ZoneFinalityTests
                     options.MaxDegreeOfParallelism = degree;
                     if (budget is long ceiling)
                     {
-                        options.MemoryBudget = new QueryMemoryBudget(ceiling);
+                        options.MemoryBudget = Budgets.Of(ceiling);
                     }
                 });
 

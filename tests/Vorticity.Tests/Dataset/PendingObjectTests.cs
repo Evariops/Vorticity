@@ -76,7 +76,7 @@ public sealed class PendingObjectTests
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using MemoryObjectStore store = new MemoryObjectStore();
-        QueryMemoryBudget budget = new QueryMemoryBudget(8 << 20, QueryMemoryBudget.Process);
+        QueryMemoryBudget budget = Budgets.Of(8 << 20, QueryMemoryBudget.Process);
         await using PendingObject pending = new PendingObject(store, "data/large.vortex", budget, streamedFrom: 1 << 10, bound: -1);
         byte[] data = new byte[32 << 20];
         new Random(5).NextBytes(data);
@@ -101,7 +101,7 @@ public sealed class PendingObjectTests
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using MemoryObjectStore store = new MemoryObjectStore();
-        QueryMemoryBudget budget = new QueryMemoryBudget(8 << 20, QueryMemoryBudget.Process) { Hard = true };
+        QueryMemoryBudget budget = Budgets.Of(8 << 20, QueryMemoryBudget.Process) { Hard = true };
         await using PendingObject pending = new PendingObject(store, "data/tail.vortex", budget, streamedFrom: 1 << 10, bound: -1);
         await pending.WriteAsync(new byte[2 << 10], ct);
         Assert.True(pending.IsStreamed);

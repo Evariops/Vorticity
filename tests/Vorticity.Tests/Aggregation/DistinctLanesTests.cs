@@ -141,7 +141,7 @@ public sealed partial class DistinctLanesTests
     {
         Row[] rows = Rows();
         string scratch = TestScratch.Create("vorticity-distinct-lanes-");
-        QueryMemoryBudget budget = new QueryMemoryBudget(bytes);
+        QueryMemoryBudget budget = Budgets.Of(bytes);
         try
         {
             await using Files files = await Files.WriteAsync(rows, parquet: false, degree: 4, budget, scratch);
@@ -176,7 +176,7 @@ public sealed partial class DistinctLanesTests
     {
         Row[] rows = Rows();
         string scratch = TestScratch.Create("vorticity-distinct-lanes-");
-        QueryMemoryBudget budget = new QueryMemoryBudget(bytes);
+        QueryMemoryBudget budget = Budgets.Of(bytes);
         try
         {
             await using Files files = await Files.WriteAsync(rows, parquet: false, degree: 4, budget, scratch);
@@ -204,7 +204,7 @@ public sealed partial class DistinctLanesTests
     [InlineData(2_000)]
     public async Task AReaderThatStopsStopsTheLanes(int after)
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget budget = Budgets.Of(1L << 30);
         await using Files files = await Files.WriteAsync(Rows(), parquet: false, degree: 4, budget);
         Aggregation<string> urls = files.Scan().Select(r => r.Url).Distinct();
         ((DistinctQuery)urls.Query).Plan.DistinctLanesFrom = LanesFrom;

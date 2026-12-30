@@ -56,7 +56,7 @@ public sealed partial class JobReserveTests
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Line.Schema, Options(session), Ct);
         ObjectEntry entry = await AppendHeavyAsync(dataset, rows: 40_000);
 
-        QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget budget = Budgets.Of(1L << 30);
         MemoryReserve reserve = new MemoryReserve(budget);
         (long rows, BatchHandover handover, long peak) = await ScanAsync(dataset, entry, budget, reserve);
 
@@ -87,7 +87,7 @@ public sealed partial class JobReserveTests
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Line.Schema, Options(session), Ct);
         ObjectEntry entry = await AppendHeavyAsync(dataset, rows: 40_000);
 
-        QueryMemoryBudget budget = new QueryMemoryBudget(64L << 20);
+        QueryMemoryBudget budget = Budgets.Of(64L << 20);
         long held = budget.GrantedBytes - (1L << 20);
         Assert.True(budget.TryReserve(held));
         int asked = 0;
@@ -131,7 +131,7 @@ public sealed partial class JobReserveTests
         ObjectEntry entry = await AppendHeavyAsync(dataset, rows: 40_000);
 
         // A mebibyte: the dictionary's two do not fit, and no level gives anything back.
-        QueryMemoryBudget budget = new QueryMemoryBudget(1L << 20);
+        QueryMemoryBudget budget = Budgets.Of(1L << 20);
         MemoryReserve reserve = new MemoryReserve(budget) { MakeRoom = static _ => new ValueTask<bool>(false) };
 
         ReserveExhaustedException stop = await Assert.ThrowsAsync<ReserveExhaustedException>(
@@ -161,9 +161,9 @@ public sealed partial class JobReserveTests
         // A budget that holds the first two objects open and the writer of a small object, 11 MiB whatever it writes, and
         // not the third's dictionary, 32 MB of values in a block of the next power of two.
         const long Small = 32L << 20;
-        QueryMemoryBudget budget = new QueryMemoryBudget(Small);
+        QueryMemoryBudget budget = Budgets.Of(Small);
         await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = budget);
-        await using VortexSession large = VortexSession.Create(static o => o.JobMemoryBudget = new QueryMemoryBudget(4L << 30));
+        await using VortexSession large = VortexSession.Create(static o => o.JobMemoryBudget = Budgets.Of(4L << 30));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Line.Schema, Options(session), Ct);
 
@@ -352,8 +352,8 @@ public sealed partial class JobReserveTests
         long small, bool sharedKey, bool heavyFirst = false, int each = 30)
     {
         const int Light = 8_192;
-        VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(small));
-        VortexSession large = VortexSession.Create(static o => o.JobMemoryBudget = new QueryMemoryBudget(4L << 30));
+        VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(small));
+        VortexSession large = VortexSession.Create(static o => o.JobMemoryBudget = Budgets.Of(4L << 30));
         MemoryObjectStore store = new MemoryObjectStore();
         VortexDataset dataset = await VortexDataset.CreateAsync(store, Line.Schema, Grouped(session, sharedKey), Ct);
         List<Line> all = [];
@@ -404,7 +404,7 @@ public sealed partial class JobReserveTests
     [Fact]
     public void AWritersAccountTakesFirstFromWhatItReserved()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(64L << 20);
+        QueryMemoryBudget budget = Budgets.Of(64L << 20);
         MemoryReserve reserve = new MemoryReserve(budget);
         using ReservingAccount account = new ReservingAccount(budget, "writer", reserve);
         Assert.Same(reserve, account.Reserve);
@@ -450,9 +450,9 @@ public sealed partial class JobReserveTests
     public async Task TheConsolidationAfterAStopLeavesTheObjectsItWroteAtTheirSize()
     {
         const long Small = 32L << 20;
-        QueryMemoryBudget budget = new QueryMemoryBudget(Small);
+        QueryMemoryBudget budget = Budgets.Of(Small);
         await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = budget);
-        await using VortexSession large = VortexSession.Create(static o => o.JobMemoryBudget = new QueryMemoryBudget(4L << 30));
+        await using VortexSession large = VortexSession.Create(static o => o.JobMemoryBudget = Budgets.Of(4L << 30));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Line.Schema, Options(session, indexed: true), Ct);
         List<Line> all = [];

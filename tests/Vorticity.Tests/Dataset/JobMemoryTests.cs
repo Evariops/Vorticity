@@ -57,7 +57,7 @@ public sealed partial class JobMemoryTests
     [Fact]
     public async Task AMergeMeasuresItsRowsAndReservesWhatItPriced()
     {
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(256L << 20));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(256L << 20));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session, fanout: 4), Ct);
         Random random = new Random(7);
@@ -89,7 +89,7 @@ public sealed partial class JobMemoryTests
     public async Task AWriterThatWouldGatherTenTimesItsShareWritesEarlyAndIsRefusedNothing()
     {
         const long Budget = 24L << 20;
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(Budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(Budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         DatasetOptions options = Options(session, fanout: 4);
         options = options with { Layout = options.Layout! with { ObjectBytes = 64 << 20 }, Write = options.Write with { BlockRows = 1_024 }, StreamedObjectBytes = 1 << 20 };
@@ -136,7 +136,7 @@ public sealed partial class JobMemoryTests
     {
         const int Objects = 35;
         long budget = (14 * DatasetCompactor.InputFloorBytes) + (256 << 10);
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session, fanout: 64), Ct);
         Random random = new Random(23);
@@ -186,7 +186,7 @@ public sealed partial class JobMemoryTests
     {
         const int Services = 18;
         long budget = (14 * DatasetCompactor.InputFloorBytes) + (256 << 10);
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session, fanout: 64), Ct);
         List<Row> all = [];
@@ -247,7 +247,7 @@ public sealed partial class JobMemoryTests
 
         // A budget whose inputs' part, three fifths, holds two appends open and not three.
         long budget = (window * 21) / 5;
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(budget, QueryMemoryBudget.Process));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(budget, QueryMemoryBudget.Process));
         await using VortexDataset dataset = await VortexDataset.OpenAsync(store, options with { Session = session }, Ct);
         IReadOnlyList<CompactionResult> results = await dataset.ConsolidateAsync(Ct);
 
@@ -274,7 +274,7 @@ public sealed partial class JobMemoryTests
         const int Objects = 72;
         const int RowsEach = 20;
         long budget = (2 * DatasetCompactor.InputFloorBytes) + (256 << 10);
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session, fanout: 64), Ct);
         Random random = new Random(29);
@@ -310,7 +310,7 @@ public sealed partial class JobMemoryTests
     {
         const int Objects = 120;
         long budget = 40 * DatasetCompactor.InputFloorBytes;
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session, fanout: 4), Ct);
         Random random = new Random(11);

@@ -76,7 +76,7 @@ public sealed partial class DistinctCoreTests
         try
         {
             long peak = await PeakAsync(path, degree);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 5);
+            QueryMemoryBudget budget = Budgets.Of(peak / 5);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -131,7 +131,7 @@ public sealed partial class DistinctCoreTests
             HashSet<long?> expected = [.. rows.Select(r => r.Key)];
             for (int pass = 0; pass < 3; pass++)
             {
-                QueryMemoryBudget budget = new QueryMemoryBudget(peak / 5);
+                QueryMemoryBudget budget = Budgets.Of(peak / 5);
                 await using VortexSession session = VortexSession.Create(options =>
                 {
                     options.MaxDegreeOfParallelism = degree;
@@ -161,7 +161,7 @@ public sealed partial class DistinctCoreTests
         (_, string path) = await WriteAsync();
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 14;
@@ -194,7 +194,7 @@ public sealed partial class DistinctCoreTests
         (Row[] rows, string path) = await WriteAsync();
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -237,7 +237,7 @@ public sealed partial class DistinctCoreTests
         (_, string path) = await WriteAsync();
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 14;
@@ -267,7 +267,7 @@ public sealed partial class DistinctCoreTests
     /// <summary>What the values reserve at most on the reader's thread alone, its budget large.</summary>
     private static async Task<long> PeakAsync(string path, int degree)
     {
-        QueryMemoryBudget large = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget large = Budgets.Of(1L << 30);
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = degree;

@@ -95,7 +95,7 @@ public sealed partial class JobInputChunkTests
     /// </summary>
     private static async Task<(long Rows, long Decoded, long Met)> ScanAsync(VortexDataset dataset, ObjectEntry entry, int ahead, bool reserves)
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget budget = Budgets.Of(1L << 30);
         MemoryReserve? reserve = reserves ? new MemoryReserve(budget) : null;
         BatchHandover handover = new BatchHandover { Reserve = reserve };
         using WorkAccount work = new WorkAccount(budget, "the scan of one input");

@@ -130,7 +130,7 @@ internal sealed class PacketParts : ResultParts
             _lanes.Add(new Lane(this, new PartLane(builder, _work, whole: false)));
         }
 
-        Task[] running = Lanes.Start(budget, beside, lane => new ValueTask(PublishAsync(_lanes[lane], built.Writer)));
+        Task[] running = Lanes.Start(budget, beside, lane => new ValueTask(PublishAsync(_lanes[lane - 1], built.Writer)));
         _running.Keep(CompleteAsync(running, built.Writer));
     }
 

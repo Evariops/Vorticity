@@ -190,7 +190,7 @@ public sealed partial class DirectGroupKeysTests
         string path = await WriteAsync(rows);
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             Dictionary<string, List<DenseTotal>> expected = [];
             foreach ((int degree, int taken) in ((int, int)[])[(1, 0), (2, 0), (4, 0), (4, 1), (4, 2), (4, 3), (7, 0)])
             {

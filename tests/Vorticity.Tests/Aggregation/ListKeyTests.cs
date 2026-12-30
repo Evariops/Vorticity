@@ -249,7 +249,7 @@ public sealed partial class ListKeyTests
         {
             Dictionary<string, (long Rows, long Total)> expected = rows.GroupBy(r => Name(r.Stack))
                 .ToDictionary(g => g.Key, g => ((long)g.Count(), g.Sum(r => r.Value)), StringComparer.Ordinal);
-            QueryMemoryBudget large = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget large = Budgets.Of(1L << 30);
             await using (VortexSession measured = VortexSession.Create(o => { o.MaxDegreeOfParallelism = 1; o.MemoryBudget = large; }))
             {
                 await using VortexFile file = await measured.OpenAsync(path, cancellationToken: Ct);
@@ -261,7 +261,7 @@ public sealed partial class ListKeyTests
             string scratch = TestScratch.Create("vorticity-list-keys-");
             try
             {
-                QueryMemoryBudget budget = new QueryMemoryBudget(large.PeakBytes / 10);
+                QueryMemoryBudget budget = Budgets.Of(large.PeakBytes / 10);
                 await using VortexSession session = VortexSession.Create(o =>
                 {
                     o.MaxDegreeOfParallelism = degree;

@@ -73,7 +73,7 @@ public sealed partial class PrefixSpillTests(PrefixSpillTests.Files files) : ICl
             $"{question} at {degree}, {together} together: {few >> 10} KiB held at its peak over {Few} rows, {many >> 10} over {Many}, under {Budget >> 10}");
     }
 
-    /// <summary>Takes refused at random, within the budget and past it: every one answers, and leaves nothing behind.</summary>
+    /// <summary>Takes refused at random: every one answers, and leaves nothing behind.</summary>
     [Theory]
     [InlineData("every path", 1)]
     [InlineData("every path", 4)]
@@ -82,13 +82,13 @@ public sealed partial class PrefixSpillTests(PrefixSpillTests.Files files) : ICl
     [InlineData("of two lists", 4)]
     public async Task EveryQuestionAnswersWhateverItIsRefused(string question, int degree)
     {
-        long expected = (await AskAsync(question, 4, 1, new QueryMemoryBudget(2L << 30), files.FewPath, scratch: null))[0];
-        (int OneIn, bool Past, long Budget)[] draws = [(2, false, 1L << 30), (7, true, 1L << 30), (3, true, Budget), (50, false, Budget)];
+        long expected = (await AskAsync(question, 4, 1, Budgets.Of(2L << 30), files.FewPath, scratch: null))[0];
+        (int OneIn, long Budget)[] draws = [(2, 1L << 30), (7, 1L << 30), (3, Budget), (50, Budget)];
         for (int seed = 0; seed < draws.Length; seed++)
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(draws[seed].Budget);
+            QueryMemoryBudget budget = Budgets.Of(draws[seed].Budget);
             string scratch = TestScratch.Create("vorticity-prefixes-");
-            using (InjectedRefusals.Arm(draws[seed].OneIn, seed, draws[seed].Past))
+            using (InjectedRefusals.Arm(draws[seed].OneIn, seed))
             {
                 Assert.Equal(expected, (await AskAsync(question, degree, 1, budget, files.FewPath, scratch))[0]);
             }
@@ -101,9 +101,9 @@ public sealed partial class PrefixSpillTests(PrefixSpillTests.Files files) : ICl
 
     private static async Task<(long Held, long Unbounded)> PeakAsync(string question, int degree, int together, string path)
     {
-        QueryMemoryBudget large = new QueryMemoryBudget(2L << 30);
+        QueryMemoryBudget large = Budgets.Of(2L << 30);
         long expected = (await AskAsync(question, 4, 1, large, path, scratch: null))[0];
-        QueryMemoryBudget budget = new QueryMemoryBudget(Budget);
+        QueryMemoryBudget budget = Budgets.Of(Budget);
         Assert.All(await AskAsync(question, degree, together, budget, path, scratch: null), answer => Assert.Equal(expected, answer));
         Assert.Equal(0, budget.ReservedBytes);
         return (budget.PeakBytes, large.PeakBytes);

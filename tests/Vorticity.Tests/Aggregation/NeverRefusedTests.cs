@@ -53,14 +53,14 @@ public sealed class NeverRefusedTests(MemoryWallTests.Files files) : IClassFixtu
     public async Task EveryQuestionAnswersWhateverItIsRefused(string question, int degree)
     {
         Func<VortexFile, Task<long>> ask = s_rows.GetValueOrDefault(question) ?? MemoryWallTests.s_questions[question];
-        long expected = await AskAsync(ask, 4, new QueryMemoryBudget(2L << 30), scratch: null);
+        long expected = await AskAsync(ask, 4, Budgets.Of(2L << 30), scratch: null);
         List<string> wrong = [];
         long refused = 0;
         for (int seed = 0; seed < s_draws.Length; seed++)
         {
             (int oneIn, bool past, long bytes) = s_draws[seed];
             string draw = $"one in {oneIn}{(past ? ", past the ceiling too" : "")}, seed {seed}, under {bytes >> 20} MiB";
-            QueryMemoryBudget budget = new QueryMemoryBudget(bytes);
+            QueryMemoryBudget budget = Budgets.Of(bytes);
             string scratch = TestScratch.Create("vorticity-never-refused-");
             try
             {
@@ -99,10 +99,10 @@ public sealed class NeverRefusedTests(MemoryWallTests.Files files) : IClassFixtu
         const int Together = 4;
         const int Lanes = 4;
         Func<VortexFile, Task<long>> ask = MemoryWallTests.s_questions["filtered once taken"];
-        long expected = await AskAsync(ask, Lanes, new QueryMemoryBudget(2L << 30), scratch: null);
+        long expected = await AskAsync(ask, Lanes, Budgets.Of(2L << 30), scratch: null);
         for (int seed = 0; seed < 3; seed++)
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(MemoryWallTests.Budget);
+            QueryMemoryBudget budget = Budgets.Of(MemoryWallTests.Budget);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = Lanes;

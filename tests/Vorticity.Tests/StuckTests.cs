@@ -20,10 +20,11 @@ namespace Vorticity.Tests;
 [AttributeUsage(AttributeTargets.Assembly)]
 internal sealed class StuckTestsAttribute : BeforeAfterTestAttribute
 {
-    private static readonly TimeSpan s_long = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan s_long =
+        int.TryParse(Environment.GetEnvironmentVariable("VORTICITY_TESTS_LONG_SECONDS"), CultureInfo.InvariantCulture, out int seconds) ? TimeSpan.FromSeconds(seconds) : TimeSpan.FromMinutes(2);
     private static readonly TimeSpan s_stuck = TimeSpan.FromMinutes(10);
     private static readonly ConcurrentDictionary<string, (string Name, long Began)> s_running = new ConcurrentDictionary<string, (string, long)>(StringComparer.Ordinal);
-    private static readonly Timer s_teller = new Timer(static _ => Tell(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+    private static readonly Timer s_teller = new Timer(static _ => Tell(), null, s_long / 2, s_long / 2);
 
     public override void Before(MethodInfo methodUnderTest, IXunitTest test)
     {

@@ -20,7 +20,7 @@ public sealed class MemoryReservationTests
     /// A budget of its own ceiling under one with room, as a host's is under the process's: the process's own leaves what
     /// the tests beside this one do not hold, and refuses in its turn.
     /// </summary>
-    private static QueryMemoryBudget Budget(long ceiling) => new QueryMemoryBudget(ceiling, new QueryMemoryBudget(64L << 30, process: null));
+    private static QueryMemoryBudget Budget(long ceiling) => Budgets.Of(ceiling, Budgets.Of(64L << 30, process: null));
 
     [Fact]
     public async Task AReservationThatFitsIsGrantedAtOnce()
@@ -164,7 +164,7 @@ public sealed class MemoryReservationTests
     {
         // More than any process has, of a budget that would hold one such reservation, and not two.
         const long Bytes = 1L << 60;
-        QueryMemoryBudget budget = new QueryMemoryBudget(Bytes + (Bytes / 2), new QueryMemoryBudget(1, process: null));
+        QueryMemoryBudget budget = Budgets.Of(Bytes + (Bytes / 2), Budgets.Of(1, process: null));
         Task<MemoryGrant?>? waiting = null;
 
         // The memory kept is asked for room while the first reservation is counted under the budget and not refused yet.

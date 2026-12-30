@@ -149,7 +149,7 @@ public sealed partial class MemoryLimitTests
             await using VortexSession spilling = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
-                options.MemoryBudget = new QueryMemoryBudget(4L << 20);
+                options.MemoryBudget = Budgets.Of(4L << 20);
                 options.ScratchDirectory = scratch;
             });
             await using VortexDataset read = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = spilling }, Ct);

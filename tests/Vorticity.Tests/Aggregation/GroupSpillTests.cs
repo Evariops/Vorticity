@@ -364,7 +364,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
 
         Dictionary<int, KeyCount> expected = await SharedAsync("approximate distinct values by key, unspilled", async () =>
         {
-            await using VortexSession whole = VortexSession.Create(options => options.MemoryBudget = new QueryMemoryBudget(1L << 30));
+            await using VortexSession whole = VortexSession.Create(options => options.MemoryBudget = Budgets.Of(1L << 30));
             return await AnswersAsync(whole, path);
         });
 
@@ -374,7 +374,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         string scratch = TestScratch.Create("vorticity-group-spill-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 100 * percent);
+            QueryMemoryBudget budget = Budgets.Of(peak / 100 * percent);
             await using VortexSession session = Session(degree, budget, scratch);
             Assert.Equal(expected, await AnswersAsync(session, path));
             Assert.Equal(0, budget.ReservedBytes);
@@ -441,7 +441,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         string scratch = TestScratch.Create("vorticity-group-spill-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 20, QueryMemoryBudget.Process);
+            QueryMemoryBudget budget = Budgets.Of(1L << 20, QueryMemoryBudget.Process);
             await using VortexSession session = Session(1, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation grouped = file.Scan<Row>().GroupBy(r => r.Text).Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)));
@@ -480,7 +480,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         string scratch = TestScratch.Create("vorticity-group-spill-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(2L << 20);
+            QueryMemoryBudget budget = Budgets.Of(2L << 20);
             await using VortexSession session = Session(1, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             using QueryMemory another = new QueryMemory(budget);
@@ -532,7 +532,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             string scratch = TestScratch.Create("vorticity-group-spill-");
             try
             {
-                QueryMemoryBudget budget = new QueryMemoryBudget(result / 10 * tenths);
+                QueryMemoryBudget budget = Budgets.Of(result / 10 * tenths);
                 await using VortexSession session = Session(14, budget, scratch);
                 await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
                 Vorticity.Aggregation grouped = query(file);
@@ -574,7 +574,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         {
             foreach (int tenths in (int[])[5, 10, 20])
             {
-                QueryMemoryBudget budget = new QueryMemoryBudget(result / 10 * tenths);
+                QueryMemoryBudget budget = Budgets.Of(result / 10 * tenths);
                 await using VortexSession session = Session(14, budget, scratch);
                 await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
                 List<long> held = [];
@@ -614,7 +614,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         // takes its stretch of them.
         (string path, Row[] rows) = await Fixture.Async;
         HashSet<string> expected = [.. rows.Select(r => r.Name)];
-        QueryMemoryBudget large = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget large = Budgets.Of(1L << 30);
         await using (VortexSession measure = Session(4, large, ScratchDirectories.Of(null)))
         await using (VortexFile file = await measure.OpenAsync(path, cancellationToken: Ct))
         {
@@ -624,7 +624,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         string scratch = TestScratch.Create("vorticity-group-spill-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(large.PeakBytes / 100 * percent);
+            QueryMemoryBudget budget = Budgets.Of(large.PeakBytes / 100 * percent);
             await using VortexSession session = Session(4, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             List<string> read = await file.Scan<Row>().Select(r => r.Name).Distinct().ToListAsync(Ct);
@@ -670,7 +670,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
                 await writer.CompleteAsync(Ct);
             }
 
-            QueryMemoryBudget budget = new QueryMemoryBudget(3L << 20);
+            QueryMemoryBudget budget = Budgets.Of(3L << 20);
             await using VortexSession session = Session(1, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Aggregation<string?> names = file.Scan<Named>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Name).Distinct();
@@ -708,12 +708,12 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         // Each answer as text, the same whether the lanes spill or not: every state the catalogue makes
         // goes to the scratch and comes back.
         (string path, _) = await Fixture.Async;
-        Dictionary<string, string> expected = await AnswersAsync(path, aggregate, 1, new QueryMemoryBudget(1L << 30), ScratchDirectories.Of(null));
+        Dictionary<string, string> expected = await AnswersAsync(path, aggregate, 1, Budgets.Of(1L << 30), ScratchDirectories.Of(null));
         long result = await CountPeakAsync(path);
         string scratch = TestScratch.Create("vorticity-group-spill-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10);
+            QueryMemoryBudget budget = Budgets.Of(result / 10);
             Assert.Equal(expected, await AnswersAsync(path, aggregate, 4, budget, scratch));
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
@@ -734,7 +734,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         string scratch = TestScratch.Create("vorticity-group-spill-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10) { BoundsAsProcess = true };
+            QueryMemoryBudget budget = Budgets.Of(result / 10) { BoundsAsProcess = true };
             await using VortexSession session = Session(4, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             await Assert.ThrowsAsync<VortexMemoryException>(async () =>
@@ -861,12 +861,12 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         // come together in another order than the lanes' merge, the same bits.
         (string path, _) = await Fixture.Async;
         Func<VortexFile, Vorticity.Aggregation> query = file => file.Scan<Row>().GroupBy(r => r.Name).Select(g => (g.Key, g.Sum(x => x.Price), g.Average(x => x.Price)));
-        Dictionary<string, (long, long)> expected = await SharedAsync("price sums by name", () => BitsAsync(path, query, 1, new QueryMemoryBudget(1L << 30)));
+        Dictionary<string, (long, long)> expected = await SharedAsync("price sums by name", () => BitsAsync(path, query, 1, Budgets.Of(1L << 30)));
         long result = await SharedAsync("peak of price sums by name", () => PeakAsync<NamePrice>(path, query));
         string scratch = TestScratch.Create("vorticity-group-spill-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10);
+            QueryMemoryBudget budget = Budgets.Of(result / 10);
             Assert.Equal(expected, await BitsAsync(path, query, degree, budget, scratch));
             Assert.Equal(0, budget.ReservedBytes);
         }
@@ -904,7 +904,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         try
         {
             long result = await NamesPeakAsync(path);
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10);
+            QueryMemoryBudget budget = Budgets.Of(result / 10);
             await using VortexSession session = Session(degree, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation ordered = file.Scan<Row>().GroupBy(r => r.Name)
@@ -943,7 +943,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         try
         {
             long result = await NamesPeakAsync(path);
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10);
+            QueryMemoryBudget budget = Budgets.Of(result / 10);
             await using VortexSession session = Session(degree, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation ordered = file.Scan<Row>().GroupBy(r => r.Name)
@@ -977,7 +977,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         try
         {
             long result = await NamesPeakAsync(path);
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10);
+            QueryMemoryBudget budget = Budgets.Of(result / 10);
             await using VortexSession session = Session(degree, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation grouped = Names(file);
@@ -1004,7 +1004,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         try
         {
             long result = await NamesPeakAsync(path);
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10);
+            QueryMemoryBudget budget = Budgets.Of(result / 10);
             await using VortexSession session = Session(4, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             for (int after = 1; after <= 256; after *= 4)
@@ -1039,8 +1039,8 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         try
         {
             long result = await NamesPeakAsync(path);
-            QueryMemoryBudget first = new QueryMemoryBudget(result / 5);
-            QueryMemoryBudget second = new QueryMemoryBudget(result / 5);
+            QueryMemoryBudget first = Budgets.Of(result / 5);
+            QueryMemoryBudget second = Budgets.Of(result / 5);
             await Task.WhenAll(ReadAsync(first), ReadAsync(second));
             Assert.Equal(0, first.ReservedBytes);
             Assert.Equal(0, second.ReservedBytes);
@@ -1072,7 +1072,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
     {
         (string path, _) = await Fixture.Async;
         long result = await NamesPeakAsync(path);
-        QueryMemoryBudget budget = new QueryMemoryBudget(result / 10);
+        QueryMemoryBudget budget = Budgets.Of(result / 10);
         await using VortexSession session = Session(4, budget, Path.Combine(ScratchDirectories.Of(null), $"vorticity-absent-{Guid.NewGuid():N}", "scratch"));
         await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
         await Assert.ThrowsAnyAsync<IOException>(async () =>
@@ -1092,7 +1092,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         try
         {
             long result = await NamesPeakAsync(path);
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10);
+            QueryMemoryBudget budget = Budgets.Of(result / 10);
             ScratchBudget room = new ScratchBudget(64 * 1024);
             await using VortexSession session = VortexSession.Create(options =>
             {
@@ -1150,7 +1150,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         try
         {
             long result = await SharedAsync($"peak of {name}", () => PeakAsync<TResult>(path, query));
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 100 * percent);
+            QueryMemoryBudget budget = Budgets.Of(result / 100 * percent);
             await using VortexSession session = Session(degree, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation grouped = query(file);
@@ -1210,7 +1210,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
     private static async Task<long> PeakAsync<TResult>(string path, Func<VortexFile, Vorticity.Aggregation> query)
         where TResult : IVortexRecord<TResult>
     {
-        QueryMemoryBudget large = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget large = Budgets.Of(1L << 30);
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = 1;

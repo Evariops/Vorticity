@@ -59,7 +59,7 @@ public sealed class TextRanksTests
     public void ABudgetTooSmallForTheRanksLeavesTheOrderToComparisons()
     {
         byte[]?[] texts = [.. Enumerable.Range(0, 100_000).Select(static i => Encoding.UTF8.GetBytes($"text {i}"))];
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1 << 20));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(1 << 20));
         Assert.False(TextRanks.TryRank(new Texts(texts), new ulong[texts.Length], descending: false, memory, CancellationToken.None));
         Assert.Throws<OperationCanceledException>(() =>
             TextRanks.TryRank(new Texts(texts), new ulong[texts.Length], descending: false, memory: null, new CancellationToken(canceled: true)));

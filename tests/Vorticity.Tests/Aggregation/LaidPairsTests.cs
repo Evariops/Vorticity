@@ -85,7 +85,7 @@ public sealed partial class LaidPairsTests
         }
 
         Block<long> got = Blocks.Allocate<long>(Groups);
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1L << 30));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(1L << 30));
         await PairedParts.CountAsync(all, null, 0, maps, Groups, 16, new Vorticity.Execution.Spread(session.Lanes, degree), memory, got, Ct);
         Assert.Equal(want, got.AsSpan(0, Groups).ToArray());
     }
@@ -140,7 +140,7 @@ public sealed partial class LaidPairsTests
     [Fact]
     public void PairsLaidAreWalkedByGroupWithNothingTaken()
     {
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1L << 30));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(1L << 30));
         TableArrays account = new TableArrays(memory);
         (DistinctPairs<long> pairs, _, HashSet<(int Group, long Value)> met) = Laid(200_000, 1_000_000, account);
         (long held, long handed) = (memory.Held, account.Handed);
@@ -172,7 +172,7 @@ public sealed partial class LaidPairsTests
     {
         const int Values = 400_000;
         await using VortexSession session = VortexSession.Create(static options => options.MaxDegreeOfParallelism = 2);
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1L << 30));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(1L << 30));
         int[] map = [.. Enumerable.Range(0, Groups).Select(static g => (g + 11) % Groups)];
         int[] numbers = [.. Enumerable.Range(0, Values).Select(static v => Values - 1 - v)];
         HashSet<(int Group, int Value)> met = [];
@@ -271,7 +271,7 @@ public sealed partial class LaidPairsTests
     [InlineData(1_000_000, 1L << 30, 500_000, 4, false)]
     public void TheFirstRowsChooseWhetherPairsAreLaid(long expected, long budget, long groups, int lanes, bool laid)
     {
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(budget));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(budget));
         DistinctPairs<long> pairs = new DistinctPairs<long>();
         pairs.EnsureGroups(Groups);
         long[] counts = new long[Groups];
@@ -315,7 +315,7 @@ public sealed partial class LaidPairsTests
                 options.MaxDegreeOfParallelism = degree;
                 if (budgetMegabytes > 0)
                 {
-                    options.MemoryBudget = new QueryMemoryBudget((long)budgetMegabytes << 20);
+                    options.MemoryBudget = Budgets.Of((long)budgetMegabytes << 20);
                 }
             });
             await using (VortexFileWriter writer = session.CreateWriter<Row>(path))

@@ -73,7 +73,7 @@ public sealed partial class PackedKeysTests
         string scratch = TestScratch.Create("vorticity-packed-spill-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget((long)kib << 10);
+            QueryMemoryBudget budget = Budgets.Of((long)kib << 10);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;

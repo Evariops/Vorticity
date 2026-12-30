@@ -28,9 +28,9 @@ public sealed partial class SharedBudgetTests
         // the process's budget runs before it refuses gave back more than a quarter of it, and the
         // second budget's reservation passed (2026-10-09).
         long ceiling = 64L << 20;
-        QueryMemoryBudget process = new QueryMemoryBudget(ceiling);
-        QueryMemoryBudget first = new QueryMemoryBudget(ceiling, process);
-        QueryMemoryBudget second = new QueryMemoryBudget(ceiling, process);
+        QueryMemoryBudget process = Budgets.Of(ceiling);
+        QueryMemoryBudget first = Budgets.Of(ceiling, process);
+        QueryMemoryBudget second = Budgets.Of(ceiling, process);
         QueryMemory one = new QueryMemory(first);
         QueryMemory other = new QueryMemory(second);
         try
@@ -57,7 +57,7 @@ public sealed partial class SharedBudgetTests
         string path = await WriteAsync(100_000, 400_000);
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(256L << 20);
+            QueryMemoryBudget budget = Budgets.Of(256L << 20);
             await using VortexSession staying = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
@@ -107,9 +107,9 @@ public sealed partial class SharedBudgetTests
         string small = await WriteAsync(1_000, 50_000);
         try
         {
-            (List<long> expected, long peak) = await SumsAsync(big, new QueryMemoryBudget(1L << 30));
-            (List<long> few, _) = await SumsAsync(small, new QueryMemoryBudget(1L << 30));
-            QueryMemoryBudget shared = new QueryMemoryBudget(peak / 10 * 7);
+            (List<long> expected, long peak) = await SumsAsync(big, Budgets.Of(1L << 30));
+            (List<long> few, _) = await SumsAsync(small, Budgets.Of(1L << 30));
+            QueryMemoryBudget shared = Budgets.Of(peak / 10 * 7);
             Task<(List<long> Sums, long Peak)> bigger = SumsAsync(big, shared);
             Task<(List<long> Sums, long Peak)> smaller = SumsAsync(small, shared);
             Assert.Equal(few, (await smaller).Sums);
@@ -162,7 +162,7 @@ public sealed partial class SharedBudgetTests
     [Fact]
     public void WhatWasLetGoNeverCountsPastWhatTheHeapHolds()
     {
-        QueryMemoryBudget process = new QueryMemoryBudget(64L << 30, process: null);
+        QueryMemoryBudget process = Budgets.Of(64L << 30, process: null);
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
         Assert.True(process.CanReserve(1));
         long before = process.CeilingBytes;
@@ -185,7 +185,7 @@ public sealed partial class SharedBudgetTests
             held[i] = new object();
         }
 
-        QueryMemoryBudget process = new QueryMemoryBudget(64L << 30, process: null);
+        QueryMemoryBudget process = Budgets.Of(64L << 30, process: null);
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
         Assert.True(process.CanReserve(1));
         long before = process.CeilingBytes;

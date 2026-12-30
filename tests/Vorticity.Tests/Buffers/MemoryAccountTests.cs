@@ -48,7 +48,7 @@ public sealed class MemoryAccountTests
     {
         // A ceiling of its own under the process's budget: a stand-in for the process, made with no parent, would read the
         // heap the whole suite holds as its own rest.
-        QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget budget = Budgets.Of(1L << 30);
         WorkAccount work = new WorkAccount(budget, "test scan");
         BlockPool pool = new BlockPool(maxPerBucket: 4);
 
@@ -81,7 +81,7 @@ public sealed class MemoryAccountTests
     [Fact]
     public void ABudgetsAccountReservesInItAndCountsPastItsCeiling()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(64 << 10);
+        QueryMemoryBudget budget = Budgets.Of(64 << 10);
         BlockPool pool = new BlockPool(maxPerBucket: 4);
 
         BlockOwner block = pool.Rent(budget.Account, 32 << 10, 64);
@@ -103,7 +103,7 @@ public sealed class MemoryAccountTests
     [Fact]
     public void AQuestionsBlocksDrawOnWhatItReservedFirst()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(1 << 20);
+        QueryMemoryBudget budget = Budgets.Of(1 << 20);
         BlockPool pool = new BlockPool(maxPerBucket: 4);
         using Vorticity.Aggregating.QueryMemory memory = new Vorticity.Aggregating.QueryMemory(budget);
         Assert.True(memory.TryGrow(64 << 10));

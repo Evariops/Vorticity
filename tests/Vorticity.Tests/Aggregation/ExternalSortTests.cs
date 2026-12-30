@@ -32,8 +32,8 @@ public sealed partial class ExternalSortTests
         try
         {
             // What the result holds sorted in memory, under a large budget: the sort reserves it.
-            long whole = await PeakAsync(path, descending, new QueryMemoryBudget(1L << 30), scratch);
-            QueryMemoryBudget budget = new QueryMemoryBudget(whole / 10);
+            long whole = await PeakAsync(path, descending, Budgets.Of(1L << 30), scratch);
+            QueryMemoryBudget budget = Budgets.Of(whole / 10);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
@@ -76,8 +76,8 @@ public sealed partial class ExternalSortTests
         string scratch = TestScratch.Create("vorticity-sort-");
         try
         {
-            long whole = await PeakAsync(path, descending: false, new QueryMemoryBudget(1L << 30), scratch);
-            QueryMemoryBudget budget = new QueryMemoryBudget(whole / 200);
+            long whole = await PeakAsync(path, descending: false, Budgets.Of(1L << 30), scratch);
+            QueryMemoryBudget budget = Budgets.Of(whole / 200);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
@@ -133,7 +133,7 @@ public sealed partial class ExternalSortTests
         string scratch = TestScratch.Create("vorticity-sort-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(budgetBytes);
+            QueryMemoryBudget budget = Budgets.Of(budgetBytes);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 2;
@@ -202,7 +202,7 @@ public sealed partial class ExternalSortTests
         {
             await using VortexSession session = VortexSession.Create(options =>
             {
-                options.MemoryBudget = new QueryMemoryBudget(budgetBytes);
+                options.MemoryBudget = Budgets.Of(budgetBytes);
                 options.ScratchDirectory = scratch;
             });
 
@@ -246,8 +246,8 @@ public sealed partial class ExternalSortTests
         string scratch = TestScratch.Create("vorticity-sort-");
         try
         {
-            long whole = await PeakAsync(path, descending: false, new QueryMemoryBudget(1L << 30), scratch);
-            QueryMemoryBudget budget = new QueryMemoryBudget(whole / 10);
+            long whole = await PeakAsync(path, descending: false, Budgets.Of(1L << 30), scratch);
+            QueryMemoryBudget budget = Budgets.Of(whole / 10);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
@@ -290,12 +290,12 @@ public sealed partial class ExternalSortTests
         using Diagnostics.SwallowedFailuresTests.Counted kept = new Diagnostics.SwallowedFailuresTests.Counted("vortex.files.left_behind", "sort.run");
         try
         {
-            long whole = await PeakAsync(path, descending: false, new QueryMemoryBudget(1L << 30), scratch);
+            long whole = await PeakAsync(path, descending: false, Budgets.Of(1L << 30), scratch);
             ScratchBudget disk = new ScratchBudget(1L << 40);
             await using (VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
-                options.MemoryBudget = new QueryMemoryBudget(whole / 10);
+                options.MemoryBudget = Budgets.Of(whole / 10);
                 options.ScratchDirectory = scratch;
                 options.ScratchBudget = disk;
             }))
@@ -320,7 +320,7 @@ public sealed partial class ExternalSortTests
                 System.IO.File.SetLastWriteTimeUtc(run, DateTime.UtcNow.AddDays(-2));
             }
 
-            await PeakAsync(path, descending: false, new QueryMemoryBudget(whole / 10), scratch);
+            await PeakAsync(path, descending: false, Budgets.Of(whole / 10), scratch);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
         }
         finally
@@ -345,7 +345,7 @@ public sealed partial class ExternalSortTests
         string scratch = TestScratch.Create("vorticity-sort-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(48L << 20);
+            QueryMemoryBudget budget = Budgets.Of(48L << 20);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
@@ -405,7 +405,7 @@ public sealed partial class ExternalSortTests
 
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget((long)budgetOfMegabytesInEighths << 17);
+            QueryMemoryBudget budget = Budgets.Of((long)budgetOfMegabytesInEighths << 17);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;

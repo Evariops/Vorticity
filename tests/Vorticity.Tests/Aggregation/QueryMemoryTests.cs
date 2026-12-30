@@ -27,8 +27,8 @@ public sealed partial class QueryMemoryTests
     [Fact]
     public void AQuestionCutsItsWorkByItsShareOfTheBudget()
     {
-        QueryMemoryBudget process = new QueryMemoryBudget(64L << 20, QueryMemoryBudget.Process) { BoundsAsProcess = true };
-        QueryMemoryBudget budget = new QueryMemoryBudget(32L << 20, process);
+        QueryMemoryBudget process = Budgets.Of(64L << 20, QueryMemoryBudget.Process) { BoundsAsProcess = true };
+        QueryMemoryBudget budget = Budgets.Of(32L << 20, process);
         using QueryMemory one = new QueryMemory(budget);
         Assert.Equal(32L << 20, one.Share);
         Assert.Equal(32L << 20, one.Room);
@@ -55,7 +55,7 @@ public sealed partial class QueryMemoryTests
     {
         // The layout of a group by's tuples is kept this way, the same for each lane of a run, where a weak table keyed by
         // the run made a finalizable container a plan.
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1 << 20));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(1 << 20));
         object first = new object();
         object second = new object();
         object third = new object();
@@ -79,7 +79,7 @@ public sealed partial class QueryMemoryTests
         Assert.Same(third, ((List<object>)ofThird)[0]);
 
         // Each query its own.
-        using QueryMemory other = new QueryMemory(new QueryMemoryBudget(1 << 20));
+        using QueryMemory other = new QueryMemory(Budgets.Of(1 << 20));
         Func<object, QueryMemory, object> makeOther = (owner, kept) =>
         {
             made++;
@@ -97,7 +97,7 @@ public sealed partial class QueryMemoryTests
     [Fact]
     public void AQueryGivesBackNoMoreThanItHolds()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(1 << 20);
+        QueryMemoryBudget budget = Budgets.Of(1 << 20);
         using QueryMemory memory = new QueryMemory(budget);
         Assert.True(memory.TryGrow(10_000));
         memory.Shrink(4_000);
@@ -125,7 +125,7 @@ public sealed partial class QueryMemoryTests
         string path = await WriteAsync();
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(2 << 20);
+            QueryMemoryBudget budget = Budgets.Of(2 << 20);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
@@ -154,7 +154,7 @@ public sealed partial class QueryMemoryTests
         string path = await WriteAsync();
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(2 << 20) { BoundsAsProcess = true };
+            QueryMemoryBudget budget = Budgets.Of(2 << 20) { BoundsAsProcess = true };
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -191,7 +191,7 @@ public sealed partial class QueryMemoryTests
         string path = await WriteAsync();
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1 << 20);
+            QueryMemoryBudget budget = Budgets.Of(1 << 20);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -216,7 +216,7 @@ public sealed partial class QueryMemoryTests
         string path = await WriteAsync();
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -244,7 +244,7 @@ public sealed partial class QueryMemoryTests
         // the core first; the small one may grow within its share. A reservation itself is never refused
         // for the share: without a way to give memory back, the refusal would fail a query that fits.
         const long MiB = 1 << 20;
-        QueryMemoryBudget budget = new QueryMemoryBudget(64 * MiB);
+        QueryMemoryBudget budget = Budgets.Of(64 * MiB);
         QueryMemory big = new QueryMemory(budget);
         QueryMemory small = new QueryMemory(budget);
         Assert.Equal(2, budget.ActiveQueries);
@@ -276,7 +276,7 @@ public sealed partial class QueryMemoryTests
     [InlineData(256, 8704)]
     public void ABudgetKeepsAsideWhatIsTakenWithoutAsking(int mebibytes, int mostKibibytes)
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget((long)mebibytes << 20);
+        QueryMemoryBudget budget = Budgets.Of((long)mebibytes << 20);
         long aside = budget.CeilingBytes - budget.GrantedBytes;
         Assert.Equal((long)mebibytes << 20, budget.CeilingBytes);
         Assert.Equal(Math.Min((long)mostKibibytes << 10, (512L << 10) + (Environment.ProcessorCount * (128L << 10))), aside);
@@ -299,7 +299,7 @@ public sealed partial class QueryMemoryTests
         // went to them, and the merge's doubling went past the budget: 8 % past it on CI, a distinct count
         // at four lanes under a tenth of what one lane holds alone.
         const long MiB = 1 << 20;
-        QueryMemoryBudget budget = new QueryMemoryBudget(8 * MiB);
+        QueryMemoryBudget budget = Budgets.Of(8 * MiB);
         using (QueryMemory memory = new QueryMemory(budget))
         {
             TableArrays shared = new TableArrays(memory);
@@ -339,7 +339,7 @@ public sealed partial class QueryMemoryTests
     public async Task AMergeWaitsForTheRoomALaneFoldsBy()
     {
         const long MiB = 1 << 20;
-        QueryMemoryBudget budget = new QueryMemoryBudget(8 * MiB);
+        QueryMemoryBudget budget = Budgets.Of(8 * MiB);
         using (QueryMemory memory = new QueryMemory(budget))
         {
             using MemoryStep folding = memory.Step();
@@ -380,9 +380,9 @@ public sealed partial class QueryMemoryTests
 
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
-            QueryMemoryBudget tiny = new QueryMemoryBudget(1 << 16);
-            QueryMemoryBudget process = new QueryMemoryBudget(1 << 16) { BoundsAsProcess = true };
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
+            QueryMemoryBudget tiny = Budgets.Of(1 << 16);
+            QueryMemoryBudget process = Budgets.Of(1 << 16) { BoundsAsProcess = true };
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
@@ -469,7 +469,7 @@ public sealed partial class QueryMemoryTests
         string random = await WriteAsync();
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -487,7 +487,7 @@ public sealed partial class QueryMemoryTests
 
             // Past a budget too small for its index, the distinct on the reader's thread writes it to the scratch and reads it
             // back a part at a time; on several lanes, the core spills its parts. Both end exact.
-            QueryMemoryBudget small = new QueryMemoryBudget(2 << 20);
+            QueryMemoryBudget small = Budgets.Of(2 << 20);
             await using VortexSession tight = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -520,7 +520,7 @@ public sealed partial class QueryMemoryTests
         // fit, two lanes three of their eight under 15 MiB, a lane alone its two past a quarter of the
         // ceiling. A source that reads in place reserves none and reads its share.
         const long Split = 256 * 1024;
-        QueryMemoryBudget budget = new QueryMemoryBudget((long)mebibytes << 20, QueryMemoryBudget.Process);
+        QueryMemoryBudget budget = Budgets.Of((long)mebibytes << 20, QueryMemoryBudget.Process);
         using (QueryMemory memory = new QueryMemory(budget))
         {
             int admittedLanes = 4;
@@ -530,7 +530,7 @@ public sealed partial class QueryMemoryTests
             Assert.Equal(lanes * ((1L << 20) + (ahead * Split)), memory.Held);
         }
 
-        using (QueryMemory memory = new QueryMemory(new QueryMemoryBudget(64L << 20)))
+        using (QueryMemory memory = new QueryMemory(Budgets.Of(64L << 20)))
         {
             int admittedLanes = 4;
             Assert.True(AggregationEngine.TryAdmit(memory, ref admittedLanes, 0, 0, splitBytes: 0, roundTrips: false, out int inPlace, out _));
@@ -575,7 +575,7 @@ public sealed partial class QueryMemoryTests
             long alone = 0;
             foreach (int degree in new[] { 1, 14 })
             {
-                QueryMemoryBudget budget = new QueryMemoryBudget(degree == 1 ? 1L << 30 : times * alone);
+                QueryMemoryBudget budget = Budgets.Of(degree == 1 ? 1L << 30 : times * alone);
                 await using VortexSession session = VortexSession.Create(options =>
                 {
                     options.MaxDegreeOfParallelism = degree;
@@ -618,7 +618,7 @@ public sealed partial class QueryMemoryTests
 
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -667,7 +667,7 @@ public sealed partial class QueryMemoryTests
         string path = await WriteAsync();
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -702,7 +702,7 @@ public sealed partial class QueryMemoryTests
         try
         {
             // A lane's working memory is a megabyte: eight grant seven lanes of fourteen, and their few tables.
-            QueryMemoryBudget budget = new QueryMemoryBudget(8 << 20);
+            QueryMemoryBudget budget = Budgets.Of(8 << 20);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 14;
@@ -736,7 +736,7 @@ public sealed partial class QueryMemoryTests
             await using (VortexSession wide = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
-                options.MemoryBudget = new QueryMemoryBudget(1L << 30);
+                options.MemoryBudget = Budgets.Of(1L << 30);
             }))
             {
                 await using VortexFile file = await wide.OpenAsync(path, cancellationToken: Ct);
@@ -747,7 +747,7 @@ public sealed partial class QueryMemoryTests
 
             // Its arrays reserved as they come, the old ones beside the new only for the copy: under the
             // twice its groups hold that a reading after each batch reserved.
-            QueryMemoryBudget budget = new QueryMemoryBudget((state * 7 / 4) + (2 << 20));
+            QueryMemoryBudget budget = Budgets.Of((state * 7 / 4) + (2 << 20));
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
@@ -770,7 +770,7 @@ public sealed partial class QueryMemoryTests
         string path = await WriteAsync();
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
@@ -808,7 +808,7 @@ public sealed partial class QueryMemoryTests
         string path = await WriteAsync(row => (int)(row * 7_919L % Met), 4 * Met);
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
@@ -847,7 +847,7 @@ public sealed partial class QueryMemoryTests
         try
         {
             // Two sessions, one budget: their queries side by side, then a query each, sequentially.
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             await using VortexSession first = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
@@ -870,7 +870,7 @@ public sealed partial class QueryMemoryTests
 
             // As a process too small for either query, the spill switched off: each fails apart, and the budget is
             // whole after both.
-            QueryMemoryBudget small = new QueryMemoryBudget(1 << 20) { BoundsAsProcess = true };
+            QueryMemoryBudget small = Budgets.Of(1 << 20) { BoundsAsProcess = true };
             await using VortexSession third = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
@@ -897,9 +897,9 @@ public sealed partial class QueryMemoryTests
     [Fact]
     public void ABudgetTakesAPositiveCeiling()
     {
-        Assert.Throws<ArgumentOutOfRangeException>(() => new QueryMemoryBudget(0));
-        Assert.Throws<ArgumentOutOfRangeException>(() => new QueryMemoryBudget(-1));
-        Assert.Equal(1L << 20, new QueryMemoryBudget(1 << 20).CeilingBytes);
+        Assert.Throws<ArgumentOutOfRangeException>(() => Budgets.Of(0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Budgets.Of(-1));
+        Assert.Equal(1L << 20, Budgets.Of(1 << 20).CeilingBytes);
     }
 
     /// <summary>The distinct keys of the rows: three hundred thousand, past a megabyte or two of any table.</summary>

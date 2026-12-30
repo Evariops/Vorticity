@@ -35,7 +35,7 @@ public sealed class PrefixOrderTests
                 table.Add(nodes[i], rows: 1, [random.Next(50)], ending: true);
             }
 
-            using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(16 * Mib, QueryMemoryBudget.Process));
+            using QueryMemory memory = new QueryMemory(Budgets.Of(16 * Mib, QueryMemoryBudget.Process));
             int[] whole = Ordered(nodes.Length);
             foreach (int keep in (int[])[0, 1, 2, 63, 100, 624, 625, 626, 4_999])
             {
@@ -73,7 +73,7 @@ public sealed class PrefixOrderTests
                 nodes[i] = table.Child(0, element);
             }
 
-            QueryMemoryBudget budget = new QueryMemoryBudget(5 * Mib / 4, QueryMemoryBudget.Process);
+            QueryMemoryBudget budget = Budgets.Of(5 * Mib / 4, QueryMemoryBudget.Process);
             using QueryMemory memory = new QueryMemory(budget);
             int[] ordered = [.. nodes];
             PrefixQuery.Order(

@@ -505,7 +505,7 @@ public sealed partial class WideKeyTableTests
         try
         {
             long result;
-            QueryMemoryBudget large = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget large = Budgets.Of(1L << 30);
             await using (VortexSession alone = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
@@ -520,7 +520,7 @@ public sealed partial class WideKeyTableTests
                 result = large.PeakBytes;
             }
 
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 100 * percent);
+            QueryMemoryBudget budget = Budgets.Of(result / 100 * percent);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;

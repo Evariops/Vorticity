@@ -20,7 +20,7 @@ public sealed partial class DistributionTests
     [Fact]
     public void ALanesSketchesMoveIntoAPartAsTheyAreWhereNoMemoryCountsTheirArrays()
     {
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(64 << 20));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(64 << 20));
         TableArrays laneAccount = new TableArrays(memory);
         DistributionSlot<double, double?> lane = new DistributionSlot<double, double?>(4, static s => s?.Quantile(0.99), accounted: true);
         lane.Govern(laneAccount);

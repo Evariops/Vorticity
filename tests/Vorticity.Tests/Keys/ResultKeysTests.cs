@@ -35,8 +35,8 @@ public sealed partial class ResultKeysTests(ResultKeysTests.Entries entries) : I
 
     private async Task WalkAsync<TKey>(Func<Scan<Entry>, KeyCursorBuilder<TKey>> keys)
     {
-        await using VortexSession large = Session(new QueryMemoryBudget(1L << 30));
-        QueryMemoryBudget little = new QueryMemoryBudget(512L << 10);
+        await using VortexSession large = Session(Budgets.Of(1L << 30));
+        QueryMemoryBudget little = Budgets.Of(512L << 10);
         await using VortexSession small = Session(little);
         await using VortexFile wide = await large.OpenAsync(entries.Path, cancellationToken: Ct);
         await using VortexFile narrow = await small.OpenAsync(entries.Path, cancellationToken: Ct);

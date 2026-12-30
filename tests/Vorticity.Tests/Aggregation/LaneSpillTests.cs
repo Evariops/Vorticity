@@ -46,7 +46,7 @@ public sealed partial class LaneSpillTests
         try
         {
             long result = await PeakAsync(path, degree: 1);
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 100 * percent);
+            QueryMemoryBudget budget = Budgets.Of(result / 100 * percent);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -77,7 +77,7 @@ public sealed partial class LaneSpillTests
         try
         {
             long result = await PeakAsync(path, degree: 1);
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10);
+            QueryMemoryBudget budget = Budgets.Of(result / 10);
             using VortexKeyring keyring = VortexKeyring.FromKeys(new VortexKey("spill", new byte[32]));
             await using VortexSession session = VortexSession.Create(options =>
             {
@@ -111,7 +111,7 @@ public sealed partial class LaneSpillTests
         try
         {
             long result = await PeakAsync(path, degree: 1);
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 10);
+            QueryMemoryBudget budget = Budgets.Of(result / 10);
             ScratchBudget room = new ScratchBudget(64 * 1024);
             await using VortexSession session = VortexSession.Create(options =>
             {
@@ -138,7 +138,7 @@ public sealed partial class LaneSpillTests
     /// <summary>The most the query holds of a budget that grants it all, at <paramref name="degree"/>.</summary>
     private static async Task<long> PeakAsync(string path, int degree)
     {
-        QueryMemoryBudget large = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget large = Budgets.Of(1L << 30);
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = degree;

@@ -68,7 +68,7 @@ public sealed class FirstValuesTests
     public void GroupsOfAFewValuesMakeNoObjectOfTheirOwn(int each)
     {
         const int Many = 20_000;
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(256 << 20));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(256 << 20));
         List<double>[] rows = [.. Enumerable.Range(0, Many).Select(g => (List<double>)[.. Enumerable.Range(0, each).Select(i => (g * 100.0) + i)])];
         const long Allowed = Many * 32;
         long least = long.MaxValue;
@@ -99,7 +99,7 @@ public sealed class FirstValuesTests
         where TFirst : unmanaged
     {
         Random random = new Random(29);
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(256 << 20));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(256 << 20));
 
         // Two lanes, some groups of one, some of the other, some of both; and a third of none, whose groups come later.
         List<double>[][] rows = [Values(random, 6), Values(random, 140)];

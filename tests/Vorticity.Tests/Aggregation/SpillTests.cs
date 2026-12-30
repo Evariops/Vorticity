@@ -37,7 +37,7 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, degree);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 100 * percent);
+            QueryMemoryBudget budget = Budgets.Of(peak / 100 * percent);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -83,7 +83,7 @@ public sealed partial class SpillTests
         string scratch = TestScratch.Create("vorticity-spill-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget((long)kib << 10);
+            QueryMemoryBudget budget = Budgets.Of((long)kib << 10);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
@@ -122,7 +122,7 @@ public sealed partial class SpillTests
         string scratch = TestScratch.Create("vorticity-spill-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(256L << 10);
+            QueryMemoryBudget budget = Budgets.Of(256L << 10);
             ScratchBudget disk = new ScratchBudget(24L << 20);
             await using VortexSession session = VortexSession.Create(options =>
             {
@@ -190,7 +190,7 @@ public sealed partial class SpillTests
         try
         {
             // A value's page takes its record, its key and a number: 16 bytes.
-            QueryMemoryBudget budget = new QueryMemoryBudget(3L * span * 16);
+            QueryMemoryBudget budget = Budgets.Of(3L * span * 16);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 14;
@@ -228,8 +228,8 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, 4);
-            QueryMemoryBudget first = new QueryMemoryBudget(peak / 5);
-            QueryMemoryBudget second = new QueryMemoryBudget(peak / 5);
+            QueryMemoryBudget first = Budgets.Of(peak / 5);
+            QueryMemoryBudget second = Budgets.Of(peak / 5);
             int[] read = await Task.WhenAll(ReadAsync(first), ReadAsync(second));
             Assert.Equal([Keys, Keys], read);
             Assert.Equal(0, first.ReservedBytes);
@@ -273,7 +273,7 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, 4);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 10);
+            QueryMemoryBudget budget = Budgets.Of(peak / 10);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
@@ -321,7 +321,7 @@ public sealed partial class SpillTests
             long peak = await PeakAsync(path, degree);
             foreach ((long ceiling, bool asked) in ((long, bool)[])[(peak / 10, false), (1L << 30, true)])
             {
-                QueryMemoryBudget budget = new QueryMemoryBudget(ceiling);
+                QueryMemoryBudget budget = Budgets.Of(ceiling);
                 await using VortexSession session = VortexSession.Create(options =>
                 {
                     options.MaxDegreeOfParallelism = degree;
@@ -358,7 +358,7 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, 4);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 10);
+            QueryMemoryBudget budget = Budgets.Of(peak / 10);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
@@ -395,7 +395,7 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, degree);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 5);
+            QueryMemoryBudget budget = Budgets.Of(peak / 5);
             ScratchBudget room = new ScratchBudget(64 * 1024);
             await using VortexSession session = VortexSession.Create(options =>
             {
@@ -438,7 +438,7 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, 4);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 10);
+            QueryMemoryBudget budget = Budgets.Of(peak / 10);
             ScratchBudget room = new ScratchBudget(1L << 30);
             await using VortexSession session = VortexSession.Create(options =>
             {
@@ -483,7 +483,7 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, degree);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 5);
+            QueryMemoryBudget budget = Budgets.Of(peak / 5);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -515,7 +515,7 @@ public sealed partial class SpillTests
     /// <summary>What the query reserves at most at <paramref name="degree"/>, its budget large.</summary>
     private static async Task<long> PeakAsync(string path, int degree)
     {
-        QueryMemoryBudget large = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget large = Budgets.Of(1L << 30);
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = degree;

@@ -43,6 +43,13 @@ internal static class WordSlots
         where TWord : unmanaged
         where THash : struct, IWordHash<TWord>
     {
+        if (keys.IsEmpty)
+        {
+            // Before the first group: every word is new.
+            groups[..words.Length].Fill(-1);
+            return !words.IsEmpty;
+        }
+
         int bits = BitOperations.Log2((uint)slots.Length);
         uint mask = (uint)slots.Length - 1;
         ref uint first = ref slots.GetReference();

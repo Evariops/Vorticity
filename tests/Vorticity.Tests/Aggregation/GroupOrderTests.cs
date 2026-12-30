@@ -370,14 +370,14 @@ public sealed partial class GroupOrderTests
         }
 
         Block<int> positions = Positions(Count);
-        using (QueryMemory tight = new QueryMemory(new QueryMemoryBudget(64 << 10)))
+        using (QueryMemory tight = new QueryMemory(Budgets.Of(64 << 10)))
         {
             Assert.False(GroupSort.TrySortByKeys(positions, Count, [ValuesOrder.Over<long>(Copied(values), Count, false, null)], tight, ct));
             Assert.Equal(Enumerable.Range(0, Count), positions.AsSpan().ToArray());
             Assert.Equal(0, tight.Held);
         }
 
-        using QueryMemory ample = new QueryMemory(new QueryMemoryBudget(64 << 20));
+        using QueryMemory ample = new QueryMemory(Budgets.Of(64 << 20));
         Assert.True(GroupSort.TrySortByKeys(positions, Count, [ValuesOrder.Over<long>(Copied(values), Count, false, null)], ample, ct));
         Assert.Equal(Enumerable.Range(0, Count).OrderBy(i => values[i]), positions.AsSpan().ToArray());
         Assert.Equal(0, ample.Held);

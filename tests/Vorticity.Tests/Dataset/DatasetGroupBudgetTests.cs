@@ -37,14 +37,14 @@ public sealed partial class DatasetGroupBudgetTests
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
         await FillAsync(store);
-        QueryMemoryBudget large = new QueryMemoryBudget(4L << 30);
+        QueryMemoryBudget large = Budgets.Of(4L << 30);
         ((long Groups, long Rows, long Total) expected, _) = await AskAsync(store, large, scratch: null);
         Assert.Equal((Groups, 6_000_000L), (expected.Groups, expected.Rows));
 
         string scratch = TestScratch.Create("vorticity-dataset-groups-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(large.PeakBytes / share);
+            QueryMemoryBudget budget = Budgets.Of(large.PeakBytes / share);
             ((long, long, long) answer, Aggregating.AggregationRun? run) = await AskAsync(store, budget, scratch);
             Assert.Equal(expected, answer);
             Console.WriteLine(

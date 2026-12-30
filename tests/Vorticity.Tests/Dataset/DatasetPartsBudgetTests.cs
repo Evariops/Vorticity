@@ -34,14 +34,14 @@ public sealed partial class DatasetPartsBudgetTests
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
         await FillAsync(store);
-        QueryMemoryBudget large = new QueryMemoryBudget(4L << 30);
+        QueryMemoryBudget large = Budgets.Of(4L << 30);
         List<KeyTotal> expected = await AskAsync(store, large, null, async question => await question.As<KeyTotal>().ToRecordsAsync(Ct).ToListAsync(Ct));
         Assert.True(expected.Count > Keys / 2, $"{expected.Count} groups");
 
         string scratch = TestScratch.Create("vorticity-dataset-parts-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(large.PeakBytes / 6);
+            QueryMemoryBudget budget = Budgets.Of(large.PeakBytes / 6);
             RowRange[] parts = await AskAsync(store, budget, scratch, question => question.PartsAsync(3, Ct).AsTask());
             Assert.Equal(3, parts.Length);
             List<AggregationPartial> partials = [];
@@ -82,7 +82,7 @@ public sealed partial class DatasetPartsBudgetTests
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
         await FillAsync(store);
-        QueryMemoryBudget budget = new QueryMemoryBudget(4L << 30);
+        QueryMemoryBudget budget = Budgets.Of(4L << 30);
         List<KeyTotal> expected = await AskAsync(store, budget, null, async question => await question.As<KeyTotal>().ToRecordsAsync(Ct).ToListAsync(Ct));
         RowRange[] parts = await AskAsync(store, budget, null, question => question.PartsAsync(3, Ct).AsTask());
         List<AggregationPartial> partials = await PartialsAsync(parts);

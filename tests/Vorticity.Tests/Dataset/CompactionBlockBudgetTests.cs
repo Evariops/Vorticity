@@ -26,7 +26,7 @@ public sealed partial class CompactionBlockBudgetTests
     [Fact]
     public async Task ABacklogCompactsToItsEndWithinTheBudget()
     {
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(Budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(Budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session), Ct);
         List<Row> all = await AppendAsync(dataset, appends: 64, rows: 4_096);
@@ -43,7 +43,7 @@ public sealed partial class CompactionBlockBudgetTests
     [Fact]
     public async Task AFewAppendsCompactInOneJobWithinTheBudget()
     {
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(Budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(Budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session), Ct);
         List<Row> all = await AppendAsync(dataset, appends: 8, rows: 4_096);
@@ -76,12 +76,12 @@ public sealed partial class CompactionBlockBudgetTests
     public async Task AJobPlannedTooWideForItsBudgetRunsOrGivesWayAndLeavesTheBudgetWhole()
     {
         const long Small = 18L << 20;
-        QueryMemoryBudget budget = new QueryMemoryBudget(Small);
+        QueryMemoryBudget budget = Budgets.Of(Small);
         await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = budget);
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session), Ct);
         List<Row> all = await AppendAsync(dataset, appends: 64, rows: 4_096);
-        await using VortexSession large = VortexSession.Create(static o => o.JobMemoryBudget = new QueryMemoryBudget(4L << 30));
+        await using VortexSession large = VortexSession.Create(static o => o.JobMemoryBudget = Budgets.Of(4L << 30));
         await using VortexDataset wide = await VortexDataset.OpenAsync(store, Options(large), Ct);
         CompactionJob whole = (await wide.PlanCompactionAsync(cancellationToken: Ct)).Job!;
         int planned = whole.Inputs.Count;
@@ -112,7 +112,7 @@ public sealed partial class CompactionBlockBudgetTests
     [Fact]
     public async Task ManySmallAppendsCostWhatTheyHold()
     {
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(Budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(Budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session), Ct);
         List<Row> all = await AppendAsync(dataset, appends: 1_024, rows: 4);

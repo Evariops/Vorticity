@@ -250,7 +250,7 @@ public sealed partial class GrowthTests
         string path = await WriteAsync(rows);
         try
         {
-            QueryMemoryBudget large = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget large = Budgets.Of(1L << 30);
             await using (VortexSession measure = VortexSession.Create(options => { options.MaxDegreeOfParallelism = 1; options.MemoryBudget = large; }))
             await using (VortexFile file = await measure.OpenAsync(path, cancellationToken: Ct))
             {
@@ -263,7 +263,7 @@ public sealed partial class GrowthTests
                 System.IO.Directory.CreateDirectory(scratch);
                 try
                 {
-                    QueryMemoryBudget budget = new QueryMemoryBudget(large.PeakBytes / 100 * percent);
+                    QueryMemoryBudget budget = Budgets.Of(large.PeakBytes / 100 * percent);
                     await using VortexSession session = VortexSession.Create(options =>
                     {
                         options.MaxDegreeOfParallelism = 4;

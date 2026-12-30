@@ -49,6 +49,9 @@ internal class MemoryCeiling
     /// <summary>The bytes the states being laid out will give back.</summary>
     internal long Promised { get; set; }
 
+    /// <summary>The works that began under it and did not end, those whose caller reads a batch among them. Under the engine's lock.</summary>
+    internal int Works { get; set; }
+
     /// <summary>The works under it whose caller does not read a batch: each is sure of its part.</summary>
     internal int Active { get; set; }
 

@@ -144,6 +144,7 @@ internal sealed class MemoryEngine
             work.Age = ++_ages;
             _works.Add(work);
             Activate(work, 1);
+            Begins(work, 1);
         }
 
         return work;
@@ -198,7 +199,7 @@ internal sealed class MemoryEngine
     internal bool TryTake(Workspace space, long bytes)
     {
         Work work = space.Work;
-        if (!space.IsGiving && IsBusy(work))
+        if (!space.IsGiving && (IsBusy(work) || InjectedRefusals.Refuse()))
         {
             return false;
         }
@@ -222,7 +223,7 @@ internal sealed class MemoryEngine
     internal bool TryTake(Room room, long bytes)
     {
         Work work = room.Work;
-        if (IsBusy(work))
+        if (IsBusy(work) || InjectedRefusals.Refuse())
         {
             return false;
         }
@@ -486,6 +487,7 @@ internal sealed class MemoryEngine
                 work.Ended = true;
                 _works.Remove(work);
                 Activate(work, work.IsAtCaller ? 0 : -1);
+                Begins(work, -1);
                 Serve();
             }
 
@@ -510,6 +512,14 @@ internal sealed class MemoryEngine
         for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
         {
             ceiling.Active += change;
+        }
+    }
+
+    private static void Begins(Work work, int change)
+    {
+        for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
+        {
+            ceiling.Works += change;
         }
     }
 

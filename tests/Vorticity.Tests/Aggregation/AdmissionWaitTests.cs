@@ -16,7 +16,7 @@ public sealed class AdmissionWaitTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     /// <summary>A budget of its own ceiling under the process's, as a host's is.</summary>
-    private static QueryMemoryBudget Budget(long ceiling) => new QueryMemoryBudget(ceiling, QueryMemoryBudget.Process);
+    private static QueryMemoryBudget Budget(long ceiling) => Budgets.Of(ceiling, QueryMemoryBudget.Process);
 
     [Theory]
     [InlineData(0)]

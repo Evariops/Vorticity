@@ -319,7 +319,7 @@ public sealed partial class SegmentsAheadTests
     private static VortexSession Session(IObjectStore store, int degree) => VortexSession.Create(options =>
     {
         options.MaxDegreeOfParallelism = degree;
-        options.MemoryBudget = new QueryMemoryBudget(1L << 30);
+        options.MemoryBudget = Budgets.Of(1L << 30);
         options.ObjectStores.Add("mem://t", store);
     });
 

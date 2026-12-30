@@ -76,7 +76,7 @@ public sealed partial class GroupPlanTests
         string path = await WriteAsync(sorted: false);
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;

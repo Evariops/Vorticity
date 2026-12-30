@@ -177,8 +177,8 @@ public sealed class QueryMemoryBudget
     /// <summary>The most the work under the budget has held at once.</summary>
     internal long PeakBytes => Ceiling.Peak;
 
-    /// <summary>The works that hold memory under the budget now, but for those whose caller reads a batch.</summary>
-    internal int ActiveQueries => Ceiling.Active;
+    /// <summary>The works under the budget now, those whose caller reads a batch among them.</summary>
+    internal int ActiveQueries => Ceiling.Works;
 
     /// <summary>
     /// The process's own budget, which a session given none shares and every other is under: its ceiling is what the

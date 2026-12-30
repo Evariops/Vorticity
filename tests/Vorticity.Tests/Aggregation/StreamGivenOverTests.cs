@@ -108,7 +108,7 @@ public sealed partial class StreamGivenOverTests(StreamGivenOverTests.Written wr
     private static VortexSession Session(int degree, long budget) => VortexSession.Create(options =>
     {
         options.MaxDegreeOfParallelism = degree;
-        options.MemoryBudget = new QueryMemoryBudget(budget);
+        options.MemoryBudget = Budgets.Of(budget);
     });
 
     private async Task<(string[] Rows, long Groups, bool Spilled)> AnswerAsync(Question question, int degree, long budget)

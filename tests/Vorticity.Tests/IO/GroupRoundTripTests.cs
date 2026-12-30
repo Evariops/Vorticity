@@ -165,7 +165,7 @@ public sealed partial class GroupRoundTripTests
                 split = new FileScanSource(file).ReadAheadBytes(new ScanSpec());
             }
 
-            QueryMemoryBudget budget = new QueryMemoryBudget(budgetSplits == 0 ? 1L << 30 : budgetSplits * split);
+            QueryMemoryBudget budget = Budgets.Of(budgetSplits == 0 ? 1L << 30 : budgetSplits * split);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -270,7 +270,7 @@ public sealed partial class GroupRoundTripTests
                 split = new FileScanSource(file).ReadAheadBytes(new ScanSpec());
             }
 
-            QueryMemoryBudget budget = new QueryMemoryBudget(budgetSplits == 0 ? 1L << 30 : budgetSplits * split);
+            QueryMemoryBudget budget = Budgets.Of(budgetSplits == 0 ? 1L << 30 : budgetSplits * split);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -382,7 +382,7 @@ public sealed partial class GroupRoundTripTests
     /// </summary>
     private static async Task<(long Admitted, long Peak)> AdmittedAsync(string path, int degree, bool copying, long ceiling)
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(ceiling);
+        QueryMemoryBudget budget = Budgets.Of(ceiling);
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = degree;

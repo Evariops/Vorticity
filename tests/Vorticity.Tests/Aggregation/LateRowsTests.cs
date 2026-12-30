@@ -73,7 +73,7 @@ public sealed partial class LateRowsTests(LateRowsTests.Trades trades) : IClassF
     public async Task EachGroupReadsItsOwnRow(string question, int degree, long bytes)
     {
         (Func<VortexFile, IAsyncEnumerable<Told>> ask, Func<Trade[], IEnumerable<Told>> expected, bool ordered) = s_questions[question];
-        QueryMemoryBudget budget = new QueryMemoryBudget(bytes);
+        QueryMemoryBudget budget = Budgets.Of(bytes);
         await using VortexSession session = Session(degree, budget);
         await using VortexFile file = await session.OpenAsync(trades.Path, cancellationToken: Ct);
         List<Told> told = [];
@@ -91,7 +91,7 @@ public sealed partial class LateRowsTests(LateRowsTests.Trades trades) : IClassF
     [Fact]
     public async Task APartBuiltBeforeTheResultIsReadTakesItsForm()
     {
-        await using VortexSession session = Session(4, new QueryMemoryBudget(1L << 30));
+        await using VortexSession session = Session(4, Budgets.Of(1L << 30));
         await using VortexFile file = await session.OpenAsync(trades.Path, cancellationToken: Ct);
         Vorticity.Aggregation firsts = file.Scan<Trade>().GroupBy(t => t.Symbol).Select(g => (g.Key, g.First().Note, g.First().Price));
         firsts.Plan.Core = true;
@@ -118,7 +118,7 @@ public sealed partial class LateRowsTests(LateRowsTests.Trades trades) : IClassF
     [InlineData(4)]
     public async Task AWindowWithoutAnOrderReadsTheRowsOfItsGroups(int degree)
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(1L << 20);
+        QueryMemoryBudget budget = Budgets.Of(1L << 20);
         await using VortexSession session = Session(degree, budget);
         await using VortexFile file = await session.OpenAsync(trades.Path, cancellationToken: Ct);
         Dictionary<int, (string? First, string? Last)> expected = trades.All.GroupBy(t => t.Symbol).ToDictionary(g => g.Key, g => (g.First().Note, g.Last().Note));
@@ -140,7 +140,7 @@ public sealed partial class LateRowsTests(LateRowsTests.Trades trades) : IClassF
     [InlineData(4, 1L << 30)]
     public async Task ThePartsReadTheFileOnceAChoice(int degree, long bytes)
     {
-        await using VortexSession session = Session(degree, new QueryMemoryBudget(bytes));
+        await using VortexSession session = Session(degree, Budgets.Of(bytes));
         await using VortexFile file = await session.OpenAsync(trades.Path, cancellationToken: Ct);
         Aggregation<long> counts = file.Scan<Trade>().GroupBy(t => t.Symbol).Select(g => g.Count());
         await counts.ToListAsync(Ct);

@@ -199,8 +199,8 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     {
         const int Degree = 4;
         Func<VortexFile, Task<long>> ask = s_questions[question];
-        long expected = (await AskAsync(ask, Degree, 1, new QueryMemoryBudget(2L << 30), files.FewPath))[0];
-        QueryMemoryBudget budget = new QueryMemoryBudget(Budget);
+        long expected = (await AskAsync(ask, Degree, 1, Budgets.Of(2L << 30), files.FewPath))[0];
+        QueryMemoryBudget budget = Budgets.Of(Budget);
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = Degree;
@@ -274,8 +274,8 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     private static async Task<long> PeakAsync(string question, int degree, int together, long bytes, string path, bool maps = true)
     {
         Func<VortexFile, Task<long>> ask = s_questions[question];
-        long expected = (await AskAsync(ask, 4, 1, new QueryMemoryBudget(2L << 30), path))[0];
-        QueryMemoryBudget budget = new QueryMemoryBudget(bytes);
+        long expected = (await AskAsync(ask, 4, 1, Budgets.Of(2L << 30), path))[0];
+        QueryMemoryBudget budget = Budgets.Of(bytes);
         Assert.All(await AskAsync(ask, degree, together, budget, path, maps), answer => Assert.Equal(expected, answer));
         Assert.Equal(0, budget.ReservedBytes);
         return budget.PeakBytes;

@@ -89,7 +89,7 @@ public sealed partial class DistinctPairsTests
     {
         const int Groups = 100;
         const int First = 65_536;
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(budget));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(budget));
         DistinctPairs<int> pairs = new DistinctPairs<int>();
         pairs.EnsureGroups(Groups);
         HashSet<(int Group, int Value)> met = [];
@@ -215,7 +215,7 @@ public sealed partial class DistinctPairsTests
             long peak = 0;
             foreach (int share in (int[])[1, 5, 10])
             {
-                QueryMemoryBudget budget = new QueryMemoryBudget(share == 1 ? 1L << 30 : peak / share);
+                QueryMemoryBudget budget = Budgets.Of(share == 1 ? 1L << 30 : peak / share);
                 await using VortexSession session = VortexSession.Create(options =>
                 {
                     options.MaxDegreeOfParallelism = degree;
@@ -278,7 +278,7 @@ public sealed partial class DistinctPairsTests
             long peak = 0;
             foreach (int share in (int[])[1, 10])
             {
-                QueryMemoryBudget budget = new QueryMemoryBudget(share == 1 ? 1L << 30 : peak / share);
+                QueryMemoryBudget budget = Budgets.Of(share == 1 ? 1L << 30 : peak / share);
                 await using VortexSession session = VortexSession.Create(options =>
                 {
                     options.MaxDegreeOfParallelism = degree;

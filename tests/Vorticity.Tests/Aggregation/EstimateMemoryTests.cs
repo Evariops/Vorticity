@@ -42,7 +42,7 @@ public sealed partial class EstimateMemoryTests
         EstimateOptions tiers = new EstimateOptions { Shares = [0.5], RangeBytes = 1 << 14, ExactUnder = TimeSpan.Zero, Exact = false, Seed = 5 };
         try
         {
-            QueryMemoryBudget tight = new QueryMemoryBudget(4L << 20);
+            QueryMemoryBudget tight = Budgets.Of(4L << 20);
             await using (VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 2;
@@ -62,7 +62,7 @@ public sealed partial class EstimateMemoryTests
             }
 
             Assert.Equal(0, tight.ReservedBytes);
-            QueryMemoryBudget roomy = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget roomy = Budgets.Of(1L << 30);
             await using (VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 2;
@@ -115,7 +115,7 @@ public sealed partial class EstimateMemoryTests
 
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(128L << 20);
+            QueryMemoryBudget budget = Budgets.Of(128L << 20);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 2;

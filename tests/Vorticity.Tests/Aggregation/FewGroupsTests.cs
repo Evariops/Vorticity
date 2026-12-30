@@ -67,7 +67,7 @@ public sealed partial class FewGroupsTests(FewGroupsTests.Rows rows) : IClassFix
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = degree;
-            options.MemoryBudget = new QueryMemoryBudget((long)kibibytes << 10);
+            options.MemoryBudget = Budgets.Of((long)kibibytes << 10);
         });
         await using VortexFile file = await session.OpenAsync(rows.Path, cancellationToken: Ct);
         (long groups, AggregationRun run) = await s_questions[question](file);

@@ -41,8 +41,8 @@ public sealed partial class CorePressureTests
         string path = await WriteAsync();
         try
         {
-            (List<long> expected, long tables, _) = await SumsAsync(path, new QueryMemoryBudget(1L << 30), turn: false, degree: 14);
-            QueryMemoryBudget under = new QueryMemoryBudget(tables / 100 * percent);
+            (List<long> expected, long tables, _) = await SumsAsync(path, Budgets.Of(1L << 30), turn: false, degree: 14);
+            QueryMemoryBudget under = Budgets.Of(tables / 100 * percent);
 
             // With no core to turn to, the lanes write their own tables to the scratch, and the answer is the same.
             (List<long> written, _, _) = await SumsAsync(path, under, turn: false, degree: 14);
@@ -74,8 +74,8 @@ public sealed partial class CorePressureTests
         ThreadPool.GetMaxThreads(out int workers, out int ports);
         try
         {
-            (List<long> expected, long tables, _) = await SumsAsync(path, new QueryMemoryBudget(1L << 30), turn: false, degree: 2 * threads);
-            QueryMemoryBudget under = new QueryMemoryBudget(tables / 2);
+            (List<long> expected, long tables, _) = await SumsAsync(path, Budgets.Of(1L << 30), turn: false, degree: 2 * threads);
+            QueryMemoryBudget under = Budgets.Of(tables / 2);
             Assert.True(ThreadPool.SetMaxThreads(threads, ports));
             (List<long> pressed, _, _) = await SumsAsync(path, under, turn: true, degree: 2 * threads).WaitAsync(TimeSpan.FromMinutes(2), Ct);
             Assert.Equal(expected, pressed);

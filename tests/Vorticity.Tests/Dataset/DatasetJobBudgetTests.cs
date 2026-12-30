@@ -24,7 +24,7 @@ public sealed partial class DatasetJobBudgetTests
     public async Task AnAppendTheJobsBudgetRefusesWritesItsPartsSoonerAndHoldsTheSameRows()
     {
         (long roomy, List<Row> wide) = await AppendAsync(jobs: null);
-        (long tight, List<Row> narrow) = await AppendAsync(jobs: new QueryMemoryBudget(1));
+        (long tight, List<Row> narrow) = await AppendAsync(jobs: Budgets.Of(1));
         Assert.Equal(6, roomy);
         Assert.True(tight > roomy, $"{tight} objects under a budget of a byte, {roomy} under the process's jobs' share");
         Assert.Equal(wide.OrderBy(static row => row.Sequence), narrow.OrderBy(static row => row.Sequence));
@@ -44,7 +44,7 @@ public sealed partial class DatasetJobBudgetTests
     {
         const int Rows = 600_000;
         const int CallRows = 10_000;
-        QueryMemoryBudget jobs = new QueryMemoryBudget(8L << 20);
+        QueryMemoryBudget jobs = Budgets.Of(8L << 20);
         if (held)
         {
             Assert.True(jobs.TryReserve(jobs.GrantedBytes));
@@ -96,8 +96,8 @@ public sealed partial class DatasetJobBudgetTests
     public async Task AConsolidationOfVariantsTheJobsBudgetRefusesCountsAndWritesOnOneLaneAndHoldsTheSameRows()
     {
         List<Doc> wide = await ConsolidateAsync(jobs: null);
-        List<Doc> narrow = await ConsolidateAsync(jobs: new QueryMemoryBudget(24L << 20));
-        QueryMemoryBudget nothing = new QueryMemoryBudget(1);
+        List<Doc> narrow = await ConsolidateAsync(jobs: Budgets.Of(24L << 20));
+        QueryMemoryBudget nothing = Budgets.Of(1);
         List<Doc> past = await ConsolidateAsync(nothing);
         Assert.Equal(0, nothing.ReservedBytes);
         Assert.Equal(wide.Count, narrow.Count);
@@ -117,7 +117,7 @@ public sealed partial class DatasetJobBudgetTests
     [Fact]
     public async Task AJobWaitsForTheMemoryAnotherHoldsThenRunsAtItsWidth()
     {
-        QueryMemoryBudget jobs = new QueryMemoryBudget(256L << 20);
+        QueryMemoryBudget jobs = Budgets.Of(256L << 20);
         Random random = new Random(17);
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexSession session = VortexSession.Create(options => options.JobMemoryBudget = jobs);

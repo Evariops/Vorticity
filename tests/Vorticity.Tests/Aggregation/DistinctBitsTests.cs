@@ -311,7 +311,7 @@ public sealed class DistinctBitsTests
     {
         Random random = new Random(10);
         string scratch = TestScratch.Create("vorticity-distinct-bits-");
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(64 << 20));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(64 << 20));
         using SpillScope scope = new SpillScope(new VortexSessionOptions { ScratchDirectory = scratch }, memory);
         FixedDistinctSlot<long>[] lanes = [Ungrouped(), Ungrouped()];
         HashSet<long> all = [];
@@ -342,7 +342,7 @@ public sealed class DistinctBitsTests
     {
         Random random = new Random(12);
         string scratch = TestScratch.Create("vorticity-distinct-room-");
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1 << 20));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(1 << 20));
         using SpillScope scope = new SpillScope(new VortexSessionOptions { ScratchDirectory = scratch }, memory);
         FixedDistinctSlot<long>[] lanes = new FixedDistinctSlot<long>[8];
         TableArrays[] accounts = new TableArrays[lanes.Length];

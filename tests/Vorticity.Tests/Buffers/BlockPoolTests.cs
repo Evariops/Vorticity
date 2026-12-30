@@ -751,7 +751,7 @@ public sealed class BlockPoolTests
         Assert.Equal(1, pool.ParkedCount(megabyte));
 
         // A process's budget of its own, which holds far more than its limit leaves: no new memory fits.
-        QueryMemoryBudget process = new QueryMemoryBudget(megabyte, process: null);
+        QueryMemoryBudget process = Budgets.Of(megabyte, process: null);
         Assert.True(process.TryReserve(held, kept: true));
         Assert.False(process.CanReserve(megabyte));
         long pastRoom = process.KeptPastRoom;
@@ -782,7 +782,7 @@ public sealed class BlockPoolTests
         const int megabyte = 1024 * 1024;
         BlockPool pool = new BlockPool();
         pool.Return(pool.Rent(TestAccount.Shared, megabyte, 64));
-        QueryMemoryBudget process = new QueryMemoryBudget(megabyte, process: null);
+        QueryMemoryBudget process = Budgets.Of(megabyte, process: null);
         QueryMemoryBudget hard = process.HardChild(megabyte / 2);
         using WorkAccount work = new WorkAccount(hard, "test");
 
@@ -924,7 +924,7 @@ public sealed class SharedPoolTests
         MemoryAccount.Pool.Return(block);
         Assert.Equal(1, MemoryAccount.Pool.ParkedCount(megabyte));
 
-        QueryMemoryBudget process = new QueryMemoryBudget(1 << 20, process: null);
+        QueryMemoryBudget process = Budgets.Of(1 << 20, process: null);
         Assert.False(process.TryReserve(1L << 40));
         Assert.Equal(1, MemoryAccount.Pool.ParkedCount(megabyte));
         MemoryAccount.Pool.Trim();

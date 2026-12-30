@@ -48,7 +48,7 @@ public sealed partial class DatasetRangedConsolidationTests
         // runs they keep of it (2026-11-17); a consolidation's merge is one stream since.
         const long Budget = 10L << 20;
         (List<Row> appended, List<Row> roomy, IReadOnlyList<CompactionResult> wide) = await ConsolidateAsync(lanes: 4);
-        (_, List<Row> tight, IReadOnlyList<CompactionResult> narrow) = await ConsolidateAsync(lanes: 4, new QueryMemoryBudget(Budget));
+        (_, List<Row> tight, IReadOnlyList<CompactionResult> narrow) = await ConsolidateAsync(lanes: 4, Budgets.Of(Budget));
         List<Row> live = [.. appended.Where(static row => !(row.Day == 0 && row.Status == 7))];
         Assert.Equal(live, roomy.OrderBy(static row => row.Sequence));
         Assert.Equal(live, tight.OrderBy(static row => row.Sequence));
@@ -68,9 +68,9 @@ public sealed partial class DatasetRangedConsolidationTests
     [Fact]
     public async Task AJobsWriterIsPricedByTheRowsItWrites()
     {
-        QueryMemoryBudget roomyBudget = new QueryMemoryBudget(64L << 30, new QueryMemoryBudget(64L << 30, process: null));
+        QueryMemoryBudget roomyBudget = Budgets.Of(64L << 30, Budgets.Of(64L << 30, process: null));
         (List<Row> appended, List<Row> roomy, _) = await ConsolidateAsync(lanes: 4, roomyBudget, chunkBytes: 64 << 20);
-        (_, List<Row> tight, IReadOnlyList<CompactionResult> narrow) = await ConsolidateAsync(lanes: 4, new QueryMemoryBudget(3L << 30), chunkBytes: 64 << 20);
+        (_, List<Row> tight, IReadOnlyList<CompactionResult> narrow) = await ConsolidateAsync(lanes: 4, Budgets.Of(3L << 30), chunkBytes: 64 << 20);
         List<Row> live = [.. appended.Where(static row => !(row.Day == 0 && row.Status == 7))];
         Assert.Equal(live, roomy.OrderBy(static row => row.Sequence));
         Assert.Equal(live, tight.OrderBy(static row => row.Sequence));

@@ -73,7 +73,7 @@ public sealed partial class DistributionTests
     {
         foreach (int buckets in (int[])[3, 40])
         {
-            using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(64 << 20));
+            using QueryMemory memory = new QueryMemory(Budgets.Of(64 << 20));
             TableArrays account = new TableArrays(memory);
             QuantileSketch values = new QuantileSketch(4);
             values.AddAll<double>([.. Enumerable.Range(0, buckets).Select(static power => Math.Pow(2, power))]);

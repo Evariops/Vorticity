@@ -124,7 +124,7 @@ public sealed partial class ListPathsTests
 
         async Task<List<Frame>> AskAsync(long scratch)
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 20);
+            QueryMemoryBudget budget = Budgets.Of(1L << 20);
             await using VortexSession session = VortexSession.Create(o =>
             {
                 o.MemoryBudget = budget;

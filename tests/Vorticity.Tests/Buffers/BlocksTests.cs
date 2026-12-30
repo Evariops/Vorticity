@@ -145,7 +145,7 @@ public sealed class BlocksTests
     [Fact]
     public void A_rent_under_a_query_reserves_its_bytes_and_its_return_gives_them_back()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(64L << 20);
+        QueryMemoryBudget budget = Budgets.Of(64L << 20);
         using QueryMemory memory = new QueryMemory(budget);
 
         Assert.True(Blocks.TryRent(memory, 1000, out Block<long> block));
@@ -162,7 +162,7 @@ public sealed class BlocksTests
     [Fact]
     public void A_rent_past_the_query_budget_is_refused()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(1L << 20);
+        QueryMemoryBudget budget = Budgets.Of(1L << 20);
         using QueryMemory memory = new QueryMemory(budget);
 
         Assert.False(Blocks.TryRent(memory, 1 << 20, out Block<long> block));
@@ -212,7 +212,7 @@ public sealed class BlocksTests
         Assert.Throws<ArgumentOutOfRangeException>(() => Blocks.Rent<long>(account, past));
         Assert.Equal(0, account.Held);
 
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1L << 40, process: null));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(1L << 40, process: null));
         bool rented = false;
         Exception? thrown = Record.Exception(() => rented = Blocks.TryRent<long>(memory, past, out _));
         if (thrown is null && !rented)

@@ -71,7 +71,7 @@ public sealed class HeapWithoutRoomTests
         }
 
         Blocks.Trim();
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(4L << 30));
+        using QueryMemory memory = new QueryMemory(Budgets.Of(4L << 30));
         long before = memory.Held;
 
         // A piece of work that may start again asks for the whole budget, which sends it to smaller parts or to wait for its

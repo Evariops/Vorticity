@@ -140,7 +140,7 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     [Theory]
     [MemberData(nameof(Cases))]
     public Task QuestionsThatShareABudgetTooSmallForThemAllAnswer(string question, int degree, int kib) =>
-        AnswerAsync(question, degree, new QueryMemoryBudget((long)kib << 10));
+        AnswerAsync(question, degree, Budgets.Of((long)kib << 10));
 
     /// <summary>
     /// Under a limit, as a process's: a budget of no ceiling of its own under one that is passed by a sixteenth at most. What a question takes to write its groups to the scratch waits its turn as well, or no memory would come back.
@@ -148,7 +148,7 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     [Theory]
     [MemberData(nameof(Limits))]
     public Task QuestionsThatShareALimitNoneMayPassAnswer(string question, int degree, int mib) =>
-        AnswerAsync(question, degree, new QueryMemoryBudget(long.MaxValue / 4, new QueryMemoryBudget((long)mib << 20) { BoundsAsProcess = true }));
+        AnswerAsync(question, degree, Budgets.Of(long.MaxValue / 4, Budgets.Of((long)mib << 20) { BoundsAsProcess = true }));
 
     public static TheoryData<string, int> Alone
     {
@@ -173,9 +173,9 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     [MemberData(nameof(Alone))]
     public async Task AQuestionAnswersThoughOthersHoldTheWholeLimit(string question, int degree)
     {
-        QueryMemoryBudget limit = new QueryMemoryBudget(48L << 20) { BoundsAsProcess = true };
+        QueryMemoryBudget limit = Budgets.Of(48L << 20) { BoundsAsProcess = true };
         limit.Count(48L << 20);
-        await AnswerAsync(question, degree, new QueryMemoryBudget(long.MaxValue / 4, limit), together: 1);
+        await AnswerAsync(question, degree, Budgets.Of(long.MaxValue / 4, limit), together: 1);
         Assert.Equal(48L << 20, limit.ReservedBytes);
         limit.Release(48L << 20);
     }
@@ -188,8 +188,8 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     [MemberData(nameof(Falling))]
     public async Task QuestionsWhoseLimitFallsUnderWhatTheyHoldAnswer(string question, int degree, int mib)
     {
-        QueryMemoryBudget limit = new QueryMemoryBudget((long)mib << 20) { BoundsAsProcess = true };
-        QueryMemoryBudget budget = new QueryMemoryBudget(long.MaxValue / 4, limit);
+        QueryMemoryBudget limit = Budgets.Of((long)mib << 20) { BoundsAsProcess = true };
+        QueryMemoryBudget budget = Budgets.Of(long.MaxValue / 4, limit);
         long rest = limit.CeilingBytes / 3;
         int fell = 0;
         budget.ServeFault = () =>
@@ -293,7 +293,7 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
             {
                 if (!_alone.TryGetValue(question, out long answer))
                 {
-                    await using VortexSession session = VortexSession.Create(static options => options.MemoryBudget = new QueryMemoryBudget(1L << 30));
+                    await using VortexSession session = VortexSession.Create(static options => options.MemoryBudget = Budgets.Of(1L << 30));
                     await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
                     answer = await ask(file);
                     _alone.Add(question, answer);
