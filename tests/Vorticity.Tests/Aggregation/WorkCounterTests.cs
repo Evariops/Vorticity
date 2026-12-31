@@ -46,6 +46,7 @@ public sealed partial class WorkCounterTests
     [Fact]
     public async Task EveryQueryDoesTheWorkItDidAtOneLane()
     {
+        Assert.SkipUnless(Environment.Is64BitProcess, "the arrays that hold references are shorter in a 32-bit process");
         List<string> lines = [];
         foreach ((string name, Func<VortexFile, Task<(long Result, AggregationPlan Plan)>> run, Func<Task<string>> path) in Queries())
         {

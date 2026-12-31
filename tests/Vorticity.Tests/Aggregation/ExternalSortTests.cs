@@ -274,6 +274,7 @@ public sealed partial class ExternalSortTests
     [InlineData(8, 4)]
     public async Task RunsMergeInTheOrderOfAKeyOfAnyKind(int budgetOfMegabytesInEighths, int degree)
     {
+        Assert.SkipUnless(Environment.Is64BitProcess, "a 32-bit process reads a file by copy, whose blocks are larger than this budget");
         Wide[] rows = WideRows();
         string directory = Path.Combine(AppContext.BaseDirectory, "external-sort");
         Directory.CreateDirectory(directory);

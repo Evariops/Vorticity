@@ -174,9 +174,12 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     public async Task AQuestionAnswersThoughOthersHoldNearlyAllOfTheLimit(string question, int degree)
     {
         QueryMemoryBudget limit = Budgets.Of(48L << 20, process: null);
-        using IDisposable others = Budgets.Press(limit, 44L << 20);
+
+        // A 32-bit process reads the file by copy, in blocks of up to 4 MiB.
+        long held = (Environment.Is64BitProcess ? 44L : 36L) << 20;
+        using IDisposable others = Budgets.Press(limit, held);
         await AnswerAsync(question, degree, Budgets.Of(long.MaxValue / 4, limit), together: 1);
-        Assert.Equal(44L << 20, limit.ReservedBytes);
+        Assert.Equal(held, limit.ReservedBytes);
     }
 
     /// <summary>

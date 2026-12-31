@@ -241,12 +241,13 @@ public sealed partial class PacketsTests
     [InlineData("late")]
     public async Task KeysThatChangeAsTheRowsGoComeOutTheSame(string shape)
     {
-        const int Count = 600_000;
-        Row[] rows = new Row[Count];
-        for (int row = 0; row < Count; row++)
+        // Fewer in a 32-bit process, whose heap the other tests share.
+        int count = Environment.Is64BitProcess ? 600_000 : 150_000;
+        Row[] rows = new Row[count];
+        for (int row = 0; row < count; row++)
         {
             ulong mix = Mix((ulong)row);
-            bool early = row < Count / 4;
+            bool early = row < count / 4;
             int few = (int)(mix % 1_000);
             int many = (int)((mix >> 10) % 400_000);
             int key = shape switch
@@ -257,7 +258,7 @@ public sealed partial class PacketsTests
                 "scattered" => (int)(mix % 1_000_000),
                 "ordered" => 2 * row,
                 "sentinels" => row % 100 == 0 ? 0 : 2 * row,
-                "drift" => (mix & 1) == 0 ? (row / (Count / 16) * 1_000) + (int)((mix >> 1) % 1_000) : 1_000_000 + (int)((mix >> 32) % 600_000),
+                "drift" => (mix & 1) == 0 ? (row / (count / 16) * 1_000) + (int)((mix >> 1) % 1_000) : 1_000_000 + (int)((mix >> 32) % 600_000),
                 _ => (2 * row) + (int)(mix % 2_500),
             };
             rows[row] = new Row(key, "", row % 7, (long)((mix >> 50) % 1_000), 0);

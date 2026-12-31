@@ -71,7 +71,7 @@ public sealed class HeapWithoutRoomTests
         }
 
         Blocks.Trim();
-        using TestMemory memory = new TestMemory(Budgets.Of(4L << 30));
+        using TestMemory memory = new TestMemory(Budgets.Of(4L << 30, process: null));
         long before = memory.Held;
 
         // A table that its budget has room for, and the heap has not.

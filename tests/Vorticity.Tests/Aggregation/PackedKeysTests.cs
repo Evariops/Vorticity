@@ -68,6 +68,7 @@ public sealed partial class PackedKeysTests
     [InlineData(4, 512)]
     public async Task APackedKeySpilledReadsEachPartBackItsNullsIncluded(int degree, int kib)
     {
+        Assert.SkipUnless(Environment.Is64BitProcess, "a 32-bit process reads a file by copy, whose blocks are larger than this budget");
         Item[] rows = Items();
         string path = await WriteAsync(rows);
         string scratch = TestScratch.Create("vorticity-packed-spill-");
