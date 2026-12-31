@@ -348,6 +348,38 @@ public sealed class MemoryEngineTests : IDisposable
     }
 
     /// <summary>
+    /// Under one budget nothing goes on but by the last resort; under another, of the same process, something always moves: its end
+    /// would bring nothing back here, and nobody waits for it.
+    /// </summary>
+    [Fact]
+    public async Task What_moves_under_another_budget_is_waited_for_by_nobody_here()
+    {
+        MemoryEngine engine = new MemoryEngine(64L << 20, 64 << 10);
+        MemoryCeiling here = new MemoryCeiling(1L << 20, engine.Top);
+        MemoryCeiling elsewhere = new MemoryCeiling(1L << 20, engine.Top);
+        using Work other = engine.Begin(elsewhere);
+        using Work small = engine.Begin(here, new PageFileOptions(_directory));
+        using Work large = engine.Begin(here, new PageFileOptions(_directory));
+        KeptPages state = new KeptPages(small, small.NewSpool());
+        state.Pages.AddRange(await RentAsync(state.Space, 2));
+        using Workspace asks = large.Open(new TotalsByKey.Nothing());
+        engine.GoesOn(other, begins: true);
+        try
+        {
+            await RentWholeAsync(asks, (14 * asks.Work.PageBytes) / Page).WaitAsync(TimeSpan.FromSeconds(10), Token);
+        }
+        finally
+        {
+            engine.GoesOn(other, begins: false);
+        }
+
+        Assert.Empty(state.Pages);
+        Assert.False(here.IsMoving);
+        Assert.False(engine.Top.IsMoving);
+        state.Space.Dispose();
+    }
+
+    /// <summary>
     /// Two lanes each read a table that stays, and wait for a batch the rest of the memory never holds; nor does it hold the pages
     /// and the batch of any of three merges. What they read goes for a lane once, not each time it comes back: the lane is then
     /// told to cut its batch, and everyone ends.

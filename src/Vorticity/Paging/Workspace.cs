@@ -633,14 +633,14 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// <summary>Goes on with a layout that a failure stopped halfway.</summary>
     private async ValueTask GoOnAsync(CancellationToken cancellationToken)
     {
-        Engine.GoesOn(begins: true);
+        Engine.GoesOn(Work, begins: true);
         try
         {
             await LayAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            Engine.GoesOn(begins: false);
+            Engine.GoesOn(Work, begins: false);
         }
     }
 
