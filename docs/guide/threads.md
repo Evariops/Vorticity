@@ -173,7 +173,13 @@ one for another sink.` A scan is cheap to build, so build one per question.
 A session computes on every core the process has, unless you give it a number: `MaxDegreeOfParallelism`,
 once, on the session. Give it one when the host has other work for its cores, or to keep a background
 job off some of them. The cores are the machine's, a container's limit rounded up to a whole core, or
-the ones the process is bound to: what `Environment.ProcessorCount` says.
+the ones the process is bound to: what `Environment.ProcessorCount` says as the process starts. On Linux
+they are read again every second: a container given more cores while it runs, or fewer, has its questions
+compute on as many from then on. A host that sets `DOTNET_PROCESSOR_COUNT` keeps the number it set. To go
+past the cores it started with, the process needs the threads too, which the runtime's pool gives sparingly
+beyond that number: a host whose container may grow sets their least number to the most cores it may be
+given (`System.Threading.ThreadPool.MinThreads` in its runtime configuration). Started with 2 cores and
+given 8, a process computed on 2.5 of them without it, and on 7.6 with it.
 
 The sessions given no number share the same cores, so that two of them take the machine once and not
 twice. A session given a number has as many of its own: one at 4 beside one at 8 may compute on twelve.
