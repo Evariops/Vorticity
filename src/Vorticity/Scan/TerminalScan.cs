@@ -863,7 +863,7 @@ internal sealed partial class TerminalScan
 
         try
         {
-            FilterSteps? steps = Steps;
+            FilterSteps? steps = _evaluator?.StepsOver(_tree);
             int root = await ReadAndExecuteAsync(context, decodes, split, _mask, cancellationToken, lane: lane, steps: steps).ConfigureAwait(false);
             return CountTrue(context, root, states, split, steps);
         }
@@ -1145,25 +1145,6 @@ internal sealed partial class TerminalScan
 
             Room.Dispose();
             _lease.Dispose();
-        }
-    }
-
-    // The steps of the filter, as a scan's (BatchAsyncEnumerator).
-    private FilterSteps? _steps;
-    private bool _stepsKnown;
-
-    /// <summary>The filter's two steps; null when it is judged at once.</summary>
-    private FilterSteps? Steps
-    {
-        get
-        {
-            if (!Volatile.Read(ref _stepsKnown))
-            {
-                _steps = FilterSteps.For(_filter, _tree);
-                Volatile.Write(ref _stepsKnown, true);
-            }
-
-            return _steps;
         }
     }
 

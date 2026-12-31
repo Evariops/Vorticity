@@ -2406,7 +2406,7 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
     private Block<byte> JudgeFilter(ScanContext context, RowRange split, in FieldMask columns, out int first, out int rows)
     {
         CanonicalArena arena = context.Canonical;
-        FilterSteps? steps = Steps;
+        FilterSteps? steps = _evaluator?.StepsOver(_tree);
         first = ExecuteFilterColumns(context, split, steps is null ? columns : steps.FirstColumns, out bool alone);
         rows = arena.GetNode(first).Length;
         Block<byte> states = Blocks.Rent<byte>(rows);
@@ -2438,26 +2438,6 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
             {
                 Blocks.Return(states);
             }
-        }
-    }
-
-    // The steps of the filter, looked for by the first lane that judges a split: the lanes race on it, and make the same twice at
-    // most.
-    private FilterSteps? _steps;
-    private bool _stepsKnown;
-
-    /// <summary>The filter's two steps; null when it is judged at once.</summary>
-    private FilterSteps? Steps
-    {
-        get
-        {
-            if (!Volatile.Read(ref _stepsKnown))
-            {
-                _steps = FilterSteps.For(_evaluator?.Filter, _tree);
-                Volatile.Write(ref _stepsKnown, true);
-            }
-
-            return _steps;
         }
     }
 

@@ -6,6 +6,8 @@ using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Buffers;
 using Vorticity.Execution;
 using Vorticity.Expressions;
+using Vorticity.Layouts;
+using Vorticity.Scanning;
 using Vorticity.Types;
 
 namespace Vorticity.Compute;
@@ -423,6 +425,23 @@ internal sealed class FilterEvaluator
 
     // The filter as the one conjunct it is, for a filter that is no conjunction.
     private VortexExpr[]? _single;
+
+    // The filter's steps, looked for by the first lane that judges a split: the lanes race on it, and make the same twice at most.
+    // Here rather than in the scan, which weighs nothing more without a filter.
+    private FilterSteps? _steps;
+    private bool _stepsKnown;
+
+    /// <summary>The two steps the filter is judged in over the file of <paramref name="tree"/>, the scan's; null when it is judged at once.</summary>
+    internal FilterSteps? StepsOver(LayoutTree tree)
+    {
+        if (!Volatile.Read(ref _stepsKnown))
+        {
+            _steps = FilterSteps.For(_filter, tree);
+            Volatile.Write(ref _stepsKnown, true);
+        }
+
+        return _steps;
+    }
 
     /// <summary>The conjuncts from <paramref name="from"/> on in <paramref name="order"/>, over the rows those before left open, <paramref name="ruledOut"/> being closed.</summary>
     private void AndFrom(
