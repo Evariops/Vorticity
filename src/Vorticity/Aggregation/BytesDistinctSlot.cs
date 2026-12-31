@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -766,7 +767,9 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
     }
 
     /// <summary>The table of values, the pairs, and the counts.</summary>
-    internal override long Footprint => _values.Footprint + (_one ? 0 : _pairs.Footprint) + ((long)_counts.Length * sizeof(long)) + ((long)_codes.Length * sizeof(int));
+    internal override long Footprint =>
+        _values.Footprint + (_one ? 0 : _pairs.Footprint) + (_share?.Footprint ?? 0) + _parts.Length + ((long)_counts.Length * sizeof(long))
+        + ((long)(_codes.Length + _byPart.Length + _there.Length) * sizeof(int));
 
     internal override void Keep(ReadOnlySpan<int> groups)
     {

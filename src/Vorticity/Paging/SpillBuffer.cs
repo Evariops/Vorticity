@@ -3,12 +3,12 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Vorticity.Buffers;
 
-namespace Vorticity.Aggregating;
+namespace Vorticity.Paging;
 
 /// <summary>
 /// Where the keys and the states of a few groups are written, a chunk: in the page they go to, from where the last chunk
 /// ended. A chunk the page has no room for goes on in a block aside, whole, and is copied to the next page, or cut over
-/// several when none holds it (<see cref="PacketWriter"/>).
+/// several when none holds it (<see cref="ChunkPager"/>).
 /// </summary>
 internal sealed class SpillBuffer
 {

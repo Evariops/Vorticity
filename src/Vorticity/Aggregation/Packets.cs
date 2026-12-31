@@ -14,16 +14,13 @@ namespace Vorticity.Aggregating;
 /// the bits of the values' hash, one share of every group in each.
 /// </summary>
 /// <remarks>
-/// A page holds whole chunks, each the keys then the states of a few groups (<see cref="AggregationPartition.WriteChunk"/>).
-/// A chunk no page holds has a queue of its own.
+/// A page holds whole chunks (<see cref="ChunkPager"/>), each the keys then the states of a few groups
+/// (<see cref="AggregationPartition.WriteChunk"/>). A chunk no page holds has a queue of its own.
 /// </remarks>
 internal sealed class Packets
 {
     /// <summary>The bits a packet that outgrows the memory is cut by again: 16 packets of it.</summary>
     internal const int DeeperBits = 4;
-
-    /// <summary>The bytes before a chunk: its length, and how many groups it holds.</summary>
-    internal const int ChunkHead = 2 * sizeof(int);
 
     private readonly Work _work;
     private readonly Lock _gate = new Lock();
@@ -269,16 +266,11 @@ internal sealed class PacketWriter(AggregationPartition table)
     // A chunk aims at one in this many of a page, which is what the end of a page may waste.
     private const int ChunksPerPage = 16;
 
-    private readonly SpillBuffer _buffer = new SpillBuffer();
+    private readonly ChunkPager _pager = new ChunkPager(fills: true);
     private readonly int[] _chosen = new int[MostGroups];
     private Packets? _into;
 
-    // The page being filled, and a chunk aside that waits for one, copied up to where.
-    private Block _page;
-    private int _used;
-    private bool _waits;
-    private int _groupsAside;
-    private int _copied;
+    // The queue a chunk no page holds goes to, for as long as it does.
     private Spool? _large;
 
     // Where the layout is: the packet, the group to look at next; the groups by packet, and where each packet's end: those of a
@@ -323,9 +315,16 @@ internal sealed class PacketWriter(AggregationPartition table)
 
         while (true)
         {
-            if (_waits && !CopyAside(in step))
+            if (_pager.HasAside)
             {
-                return false;
+                bool isLarge = ChunkPager.IsLarge(_pager.Buffer.Length, step.Space.Work.PageBytes);
+                Spool queue = isLarge ? _large ??= _into!.NewLarge(_packet) : _into!.PagesOf(_packet);
+                if (!_pager.TryCopyAside(in step, queue))
+                {
+                    return false;
+                }
+
+                _large = null;
             }
 
             while (_packet < _into!.Count && _taken is { } taken && taken[_packet])
@@ -345,14 +344,18 @@ internal sealed class PacketWriter(AggregationPartition table)
                 return true;
             }
 
-            if (_page.IsEmpty && !step.TryRentPage(out _page))
+            if (!_pager.TryBegin(in step))
             {
                 return false;
             }
 
             if (!NextChunk(in step))
             {
-                SetAside(in step);
+                if (_pager.HasPage)
+                {
+                    _pager.Flush(in step, _into.PagesOf(_packet));
+                }
+
                 _packet++;
                 _next = 0;
                 _written = 0;
@@ -419,7 +422,7 @@ internal sealed class PacketWriter(AggregationPartition table)
 
     private void End(in Step step)
     {
-        step.Return(ref _page);
+        _pager.LetGo(in step);
         step.Return(ref _placed);
         Scratch.Return(ref _window);
         Blocks.Return(_met);
@@ -427,7 +430,6 @@ internal sealed class PacketWriter(AggregationPartition table)
         _ends = null;
         _runs = null;
         _taken = null;
-        _buffer.Release();
         _into = null;
         table.Emptied();
     }
@@ -557,8 +559,7 @@ internal sealed class PacketWriter(AggregationPartition table)
 
         groups = groups[..light];
         _written += light;
-        BeginChunk(in step);
-        table.WriteChunk(groups, _buffer);
+        table.WriteChunk(groups, _pager.Buffer);
         int length = EndChunk(in step, groups.Length);
         _aim = (int)Math.Clamp((long)groups.Length * (step.Space.Work.PageBytes / ChunksPerPage) / Math.Max(1, length), 1, MostGroups);
         return true;
@@ -599,9 +600,8 @@ internal sealed class PacketWriter(AggregationPartition table)
     /// <summary>One chunk of the group whose values go in several: what is left of them, a page's part at most.</summary>
     private void WriteSome(in Step step, HashShare share)
     {
-        BeginChunk(in step);
         bool states = _fresh && (_into!.ByValue ? _packet == 0 && table.Held is not { StatesTaken: true } : true);
-        if (!table.WriteSome(_group, _buffer, share, states, step.Space.Work.PageBytes / 2, _cursors!))
+        if (!table.WriteSome(_group, _pager.Buffer, share, states, step.Space.Work.PageBytes / 2, _cursors!))
         {
             _group = -1;
         }
@@ -635,106 +635,11 @@ internal sealed class PacketWriter(AggregationPartition table)
         return chosen;
     }
 
-    private void BeginChunk(in Step step)
-    {
-        _buffer.Begin(step.Space.ArrayOf(_page), Math.Min(_page.Length, _used + Packets.ChunkHead));
-    }
-
-    /// <summary>The chunk is written: in the page, or aside when the page has no room for it. Its length.</summary>
+    /// <summary>The chunk is written: in the page, or aside when that has no room for it. Its length.</summary>
     private int EndChunk(in Step step, int groups)
     {
-        int length = _buffer.Length;
-        _into!.Laid(groups, length);
-        if (!_buffer.IsAside && _used + Packets.ChunkHead <= _page.Length)
-        {
-            WriteHead(step.Span(_page)[_used..], length, groups);
-            _used += Packets.ChunkHead + length;
-            return length;
-        }
-
-        _waits = true;
-        _groupsAside = groups;
-        _copied = 0;
+        int length = _pager.End(in step, _into!.PagesOf(_packet), groups);
+        _into.Laid(groups, length);
         return length;
-    }
-
-    private static void WriteHead(Span<byte> at, int length, int groups)
-    {
-        MemoryMarshal.Write(at, length);
-        MemoryMarshal.Write(at[sizeof(int)..], groups);
-    }
-
-    /// <summary>
-    /// Copies the chunk aside to the next page; or, when none holds it, over as many as it takes, in a queue of its own.
-    /// </summary>
-    private bool CopyAside(in Step step)
-    {
-        ReadOnlySpan<byte> chunk = _buffer.Chunk;
-        bool isLarge = chunk.Length + Packets.ChunkHead > step.Space.Work.PageBytes;
-        if (_copied == 0 && _large is null)
-        {
-            SetAside(in step);
-            _large = isLarge ? _into!.NewLarge(_packet) : null;
-        }
-
-        while (true)
-        {
-            if (_page.IsEmpty && !step.TryRentPage(out _page))
-            {
-                return false;
-            }
-
-            Span<byte> page = step.Span(_page);
-            int head = _copied == 0 ? Packets.ChunkHead : 0;
-            if (head > 0)
-            {
-                WriteHead(page, chunk.Length, _groupsAside);
-            }
-
-            int copied = Math.Min(chunk.Length - _copied, page.Length - head);
-            chunk.Slice(_copied, copied).CopyTo(page[head..]);
-            _copied += copied;
-            _used = head + copied;
-            if (_large is null)
-            {
-                break;
-            }
-
-            _large.Add(in step, ref _page, _used);
-            _used = 0;
-            if (_copied == chunk.Length)
-            {
-                _large = null;
-                break;
-            }
-        }
-
-        _waits = false;
-        return true;
-    }
-
-    /// <summary>
-    /// The page goes to its packet's queue, if anything is in it. One less than half full goes as a block of its size, when
-    /// there is room for one, and stays for the next packet.
-    /// </summary>
-    private void SetAside(in Step step)
-    {
-        if (_used == 0)
-        {
-            return;
-        }
-
-        Spool spool = _into!.PagesOf(_packet);
-        if (_used <= _page.Length / 2 && step.TryRentSpare(_used, out Block cut))
-        {
-            step.Span(_page)[.._used].CopyTo(step.Span(cut));
-            spool.Add(in step, ref cut, _used);
-        }
-        else
-        {
-            spool.Add(in step, ref _page, _used);
-        }
-
-        _used = 0;
     }
 }

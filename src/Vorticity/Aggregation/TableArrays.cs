@@ -205,6 +205,9 @@ internal sealed class TableArrays
     /// </summary>
     internal bool TryAhead(long bytes) => _space is null || _space.TryStock(bytes);
 
+    /// <summary>The tables do without the block just refused: nothing waits for it.</summary>
+    internal void AsksNothing() => _space?.AsksNothing();
+
     /// <summary>Counts <paramref name="bytes"/> the tables hold in objects of their own, outside any block or array of theirs.</summary>
     /// <exception cref="NoRoomException">There is no room for them: nothing was taken.</exception>
     internal void Take(long bytes)

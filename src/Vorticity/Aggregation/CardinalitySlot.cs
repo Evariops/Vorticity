@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Indexes;
+using Vorticity.Paging;
 
 namespace Vorticity.Aggregating;
 

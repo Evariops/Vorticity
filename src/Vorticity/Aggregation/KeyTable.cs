@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 
 namespace Vorticity.Aggregating;
 
@@ -368,9 +369,17 @@ internal struct KeyTable<TValue>
                 length = PrimeAtLeast(GroupKeys.Doubled(length));
             }
 
-            if (Arrays.TryAhead(2L * length * Unsafe.SizeOf<Slot>()))
+            // The slots and the chains' heads; the links, of the few keys whose line is full, may still be refused.
+            if (Arrays.TryAhead(Blocks.BytesFor<Slot>(length) + Blocks.BytesFor<int>((length >> WidthShift) + 1)))
             {
-                Resize(length, _seed);
+                try
+                {
+                    Resize(length, _seed);
+                }
+                catch (NoRoomException)
+                {
+                    Arrays.AsksNothing();
+                }
             }
         }
     }

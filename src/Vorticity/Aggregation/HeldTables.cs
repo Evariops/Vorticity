@@ -54,6 +54,7 @@ internal sealed class HeldTables(AggregationPartition[] tables, Packets packets)
     /// </summary>
     internal bool TryTake(int packet, int layouts)
     {
+        bool isLast;
         lock (_gate)
         {
             if (_layouts != layouts)
@@ -62,10 +63,10 @@ internal sealed class HeldTables(AggregationPartition[] tables, Packets packets)
             }
 
             _taken[packet] = true;
-            _left--;
+            isLast = --_left == 0;
         }
 
-        if (Volatile.Read(ref _left) == 0)
+        if (isLast)
         {
             Dispose();
         }

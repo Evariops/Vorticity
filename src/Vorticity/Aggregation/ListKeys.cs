@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Paging;
 using Vorticity.Types;
 using Vorticity.Writing;
 

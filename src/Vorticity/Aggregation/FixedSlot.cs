@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -1484,7 +1485,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
     }
 
     /// <summary>The (group, value) pairs, or the values of a slot of one group, or each group's set and those let go, and the counts.</summary>
-    internal override long Footprint => (_bits?.Footprint ?? 0) + (_set?.Footprint ?? (_sets is { } sets ? SetBytes(sets) : _pairs.Footprint)) + ((long)_counts.Length * sizeof(long));
+    internal override long Footprint => (_bits?.Footprint ?? 0) + (_share?.Footprint ?? 0) + (_set?.Footprint ?? (_sets is { } sets ? SetBytes(sets) : _pairs.Footprint)) + ((long)_counts.Length * sizeof(long));
 
     /// <summary>The bytes of the sets of <paramref name="sets"/> and of those let go, at their capacity.</summary>
     private long SetBytes(DistinctValues<TValue>?[] sets)

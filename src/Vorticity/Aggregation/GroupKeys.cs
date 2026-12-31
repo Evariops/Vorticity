@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -42,6 +43,15 @@ internal sealed class GroupRanges
     internal int GroupAt(int index) => _ranges[(2 * _capacity) + index];
 
     internal void Clear() => Count = 0;
+
+    /// <summary>Writes the group of each row of the ranges in <paramref name="rows"/>.</summary>
+    internal void Spread(Span<int> rows)
+    {
+        for (int range = 0; range < Count; range++)
+        {
+            rows[StartAt(range)..EndAt(range)].Fill(GroupAt(range));
+        }
+    }
 
     internal void Add(int start, int end, int group)
     {

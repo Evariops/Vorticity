@@ -187,20 +187,8 @@ internal sealed class Room : MemoryHolder, IDisposable
     /// it is refused one: made again once the lane has waited for all it lacked.
     /// </summary>
     /// <exception cref="VortexMemoryException">The memory will never have as much as it asks for.</exception>
-    internal async ValueTask<T> DoAsync<T>(Func<T> attempt, CancellationToken cancellationToken)
-    {
-        while (await FitAsync(cancellationToken).ConfigureAwait(false))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (TryDo(attempt, out T done))
-            {
-                Settle();
-                return done;
-            }
-        }
-
-        throw TooMuch();
-    }
+    internal ValueTask<T> DoAsync<T>(Func<T> attempt, CancellationToken cancellationToken) =>
+        DoAsync(static attempt => attempt(), attempt, cancellationToken);
 
     /// <summary>
     /// <see cref="DoAsync{T}(Func{T}, CancellationToken)"/> of an attempt told what it is on, <paramref name="on"/>: nothing is
@@ -252,6 +240,22 @@ internal sealed class Room : MemoryHolder, IDisposable
 
     /// <summary>The next attempt is another one, smaller than the one refused: it waits for nothing the last one lacked.</summary>
     internal void Smaller() => Atomic.Write(ref _need, 0);
+
+    /// <summary>
+    /// Half of the <paramref name="rows"/> of the attempt just refused, which the memory will never have room for: the next one,
+    /// of as many, waits for nothing that one lacked.
+    /// </summary>
+    /// <exception cref="VortexMemoryException">It was of one row, which nothing cuts.</exception>
+    internal int Halve(int rows)
+    {
+        if (rows <= 1)
+        {
+            throw TooMuch();
+        }
+
+        Smaller();
+        return rows / 2;
+    }
 
     /// <summary>
     /// The attempt that was just refused cannot be cut: the failure that says so. Whoever catches it does something else, which
@@ -369,20 +373,6 @@ internal sealed class Room : MemoryHolder, IDisposable
         }
 
         Engine.End(this);
-    }
-
-    private bool TryDo<T>(Func<T> attempt, out T done)
-    {
-        try
-        {
-            done = attempt();
-            return true;
-        }
-        catch (VortexMemoryException) when (IsRefused)
-        {
-            done = default!;
-            return false;
-        }
     }
 
     private async ValueTask<bool> WaitAsync(CancellationToken cancellationToken)

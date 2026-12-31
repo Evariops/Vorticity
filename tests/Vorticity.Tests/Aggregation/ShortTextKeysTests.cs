@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Expressions;
+using Vorticity.Paging;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;

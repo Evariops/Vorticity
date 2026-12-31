@@ -367,10 +367,7 @@ internal sealed class ResultKeySource : KeySource, ISpillable
                     }
                 }
 
-                if (landing is not null)
-                {
-                    await HeldLane.AwaitAsync(new ValueTask(landing.WaitAsync(cancellationToken))).ConfigureAwait(false);
-                }
+                await Spool.LandedAsync(landing, cancellationToken).ConfigureAwait(false);
             }
         }
         finally

@@ -782,13 +782,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             {
                 if (!await _room.FitAsync(_token).ConfigureAwait(false))
                 {
-                    if (rows <= 1)
-                    {
-                        throw _room.TooMuch();
-                    }
-
-                    rows /= 2;
-                    _room.Smaller();
+                    rows = _room.Halve(rows);
                     continue;
                 }
 

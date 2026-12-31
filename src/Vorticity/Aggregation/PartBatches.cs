@@ -263,14 +263,12 @@ internal sealed class PartLane : IDisposable
     /// <summary>Half of the <paramref name="rows"/> the memory will never have room for, when they can be cut.</summary>
     private int Fewer(int rows, bool cuts)
     {
-        if (rows == 1 || !cuts)
+        if (cuts)
         {
-            throw _room.TooMuch();
+            LetIdleGo();
         }
 
-        LetIdleGo();
-        _room.Smaller();
-        return Math.Max(1, rows / 2);
+        return _room.Halve(cuts ? rows : 1);
     }
 
     /// <summary>A batch comes back, read: its store serves the next one, unless others wait for its room.</summary>

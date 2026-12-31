@@ -408,11 +408,11 @@ internal sealed class AggregationPass : IDisposable
         AggregationPartition kind = _kind!;
         HeldTables? held = _held;
         AggregationPartition? whole = held is null ? null : kind.ForPacket(_packets, counts: true);
-        int[][] maps = whole is null ? [] : await whole.TakeStatesAsync(held!, cancellationToken).ConfigureAwait(false);
         AggregationPartition?[] counted = new AggregationPartition?[_work.Lanes(Math.Min(_lanes, _packets.Count))];
         int[] next = [-1];
         try
         {
+            int[][] maps = whole is null ? [] : await whole.TakeStatesAsync(held!, cancellationToken).ConfigureAwait(false);
             await Lanes.ForAsync(
                 _session.Lanes, counted.Length, counted.Length,
                 async (lane, token) =>

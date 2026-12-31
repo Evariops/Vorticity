@@ -1116,18 +1116,9 @@ internal sealed partial class TerminalScan
                 LetAheadGo();
             }
 
-            if (await Room.FitAsync(cancellationToken).ConfigureAwait(false))
-            {
-                return part;
-            }
-
-            if (part.Length <= 1)
-            {
-                throw Room.TooMuch();
-            }
-
-            Room.Smaller();
-            return new RowRange(part.Start, part.Start + (part.Length / 2));
+            return await Room.FitAsync(cancellationToken).ConfigureAwait(false)
+                ? part
+                : new RowRange(part.Start, part.Start + Room.Halve((int)Math.Min(int.MaxValue, part.Length)));
         }
 
         /// <summary>Has the lanes beside the caller's end, and lets go of the segments held, which whoever asks for reads again. On any flow.</summary>

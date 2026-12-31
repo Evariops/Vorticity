@@ -161,9 +161,13 @@ internal sealed class Spool : MemoryHolder, IDisposable
                 landing = leaving;
             }
 
-            await HeldLane.AwaitAsync(new ValueTask(landing.WaitAsync(cancellationToken))).ConfigureAwait(false);
+            await LandedAsync(landing, cancellationToken).ConfigureAwait(false);
         }
     }
+
+    /// <summary>Waits for <paramref name="landing"/>, a page on its way to the disk (<see cref="TryTakeAsync"/>), when there is one.</summary>
+    internal static ValueTask LandedAsync(Task? landing, CancellationToken cancellationToken) =>
+        landing is null ? ValueTask.CompletedTask : HeldLane.AwaitAsync(new ValueTask(landing.WaitAsync(cancellationToken)));
 
     /// <summary>
     /// <see cref="TakeAsync"/> within a step of the taker's, which so knows of the page before anyone lays it out: the next
@@ -324,7 +328,6 @@ internal sealed class Spool : MemoryHolder, IDisposable
                 Unlink(ref entry);
                 taken = new SpooledPage(to.Receive(bytes), used);
             }
-
             else
             {
                 Unlink(ref entry);

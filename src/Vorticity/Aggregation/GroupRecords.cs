@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 
 namespace Vorticity.Aggregating;
 

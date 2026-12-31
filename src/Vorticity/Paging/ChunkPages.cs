@@ -1,24 +1,26 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
-using Vorticity.Aggregating;
 
 namespace Vorticity.Paging;
 
 /// <summary>
-/// Sets chunks of entries aside in a queue, one a page, in the order they are written; a chunk that no page holds goes over as
-/// many as it takes. It stops where a page is refused, and goes on from there.
+/// Sets chunks of entries aside in a queue, in the order they are written: one a page, or as many as a page holds. A chunk that
+/// no page holds goes over as many as it takes. It stops where a page is refused, and goes on from there.
 /// </summary>
 /// <remarks>
-/// A chunk begins by its length and how many entries it holds. One cut over several pages has its first piece after that head,
-/// and a page of each of the others (<see cref="ChunkReader"/>).
+/// A chunk begins by its length and how many entries it holds. One cut over several pages begins a page, has its first piece
+/// after that head, and a page of each of the others (<see cref="ChunkReader"/>).
 /// </remarks>
-internal sealed class ChunkPager
+/// <param name="fills">Whether a page takes chunks until it is full, or until it is asked for (<see cref="Flush"/>).</param>
+internal sealed class ChunkPager(bool fills = false)
 {
     /// <summary>The bytes before a chunk: its length, and how many entries it holds.</summary>
     internal const int Head = 2 * sizeof(int);
 
+    // The page being written, and the bytes of the chunks it holds.
     private Block _page;
+    private int _used;
 
     // The entries of the chunk that lies aside, none for no such chunk, and how much of it is in pages.
     private int _aside;
@@ -30,13 +32,25 @@ internal sealed class ChunkPager
     /// <summary>The bytes of the longest chunk so far.</summary>
     internal int Longest { get; private set; }
 
+    /// <summary>Whether the last chunk is on no page yet.</summary>
+    internal bool HasAside => _aside > 0;
+
+    /// <summary>Whether the page holds chunks that are in no queue yet (<see cref="Flush"/>).</summary>
+    internal bool HasPage => _used > 0;
+
+    /// <summary>Whether a chunk of <paramref name="length"/> bytes goes over several pages of <paramref name="pageBytes"/>.</summary>
+    internal static bool IsLarge(int length, int pageBytes) => (long)length + Head > pageBytes;
+
     /// <summary>
-    /// Begins a chunk in <see cref="Buffer"/>, in a page of its own, once the one before is in <paramref name="into"/> whole;
-    /// false when a page is refused, which <paramref name="step"/> then waits for.
+    /// Begins a chunk in <see cref="Buffer"/>, once the one before is in <paramref name="into"/> whole; false when a page is
+    /// refused, which <paramref name="step"/> then waits for.
     /// </summary>
-    internal bool TryBegin(in Step step, Spool into)
+    internal bool TryBegin(in Step step, Spool into) => TryCopyAside(in step, into) && TryBegin(in step);
+
+    /// <summary>Begins a chunk in <see cref="Buffer"/>, none lying aside; false when a page is refused.</summary>
+    internal bool TryBegin(in Step step)
     {
-        if (!TryCopyAside(in step, into) || (_page.IsEmpty && !step.TryRentPage(out _page)))
+        if (_page.IsEmpty && !step.TryRentPage(out _page))
         {
             return false;
         }
@@ -46,24 +60,55 @@ internal sealed class ChunkPager
     }
 
     /// <summary>Forgets what was written of the chunk begun: it is written again, with other entries.</summary>
-    internal void BeginAgain(in Step step) => Buffer.Begin(step.Space.ArrayOf(_page), Head);
+    internal void BeginAgain(in Step step) => Buffer.Begin(step.Space.ArrayOf(_page), Math.Min(_page.Length, _used + Head));
 
     /// <summary>
-    /// The chunk begun holds <paramref name="entries"/> and is written: it goes to <paramref name="into"/>, or lies aside until
-    /// there are pages for it (<see cref="TryBegin"/>, <see cref="TryFinish"/>); its entries may go from now on.
+    /// The chunk begun holds <paramref name="entries"/> and is written: it goes to <paramref name="into"/> with its page, or lies
+    /// aside until there are pages for it (<see cref="TryCopyAside"/>); its entries may go from now on. Its length.
     /// </summary>
-    internal void End(in Step step, Spool into, int entries)
+    internal int End(in Step step, Spool into, int entries)
     {
         int length = Buffer.Length;
         Longest = Math.Max(Longest, length);
-        if (Buffer.IsAside)
+        if (Buffer.IsAside || _used + Head > _page.Length)
         {
             (_aside, _copied) = (entries, 0);
+            Flush(in step, into);
+            return length;
+        }
+
+        WriteHead(step.Span(_page)[_used..], length, entries);
+        _used += Head + length;
+        if (!fills)
+        {
+            Flush(in step, into);
+        }
+
+        return length;
+    }
+
+    /// <summary>
+    /// The page goes to <paramref name="into"/>, if it holds anything; one less than half full as a block of its size, when there
+    /// is room for one, the page left for the chunks to come.
+    /// </summary>
+    internal void Flush(in Step step, Spool into)
+    {
+        if (_used == 0)
+        {
             return;
         }
 
-        WriteHead(step.Span(_page), length, entries);
-        SetAside(in step, into, Head + length);
+        if (_used <= _page.Length / 2 && step.TryRentSpare(_used, out Block cut))
+        {
+            step.Span(_page)[.._used].CopyTo(step.Span(cut));
+            into.Add(in step, ref cut, _used);
+        }
+        else
+        {
+            into.Add(in step, ref _page, _used);
+        }
+
+        _used = 0;
     }
 
     /// <summary>The last chunk is in <paramref name="into"/>, and nothing is held any more; false when a page is refused.</summary>
@@ -74,9 +119,16 @@ internal sealed class ChunkPager
             return false;
         }
 
+        Flush(in step, into);
+        LetGo(in step);
+        return true;
+    }
+
+    /// <summary>Lets go of the page, every chunk being in a queue.</summary>
+    internal void LetGo(in Step step)
+    {
         step.Return(ref _page);
         Buffer.Release();
-        return true;
     }
 
     internal static void WriteHead(Span<byte> at, int length, int entries)
@@ -85,8 +137,8 @@ internal sealed class ChunkPager
         MemoryMarshal.Write(at[sizeof(int)..], entries);
     }
 
-    /// <summary>Copies the chunk aside, if there is one, over as many pages as it takes.</summary>
-    private bool TryCopyAside(in Step step, Spool into)
+    /// <summary>Copies the chunk aside, if there is one, to a page, or over as many as it takes; false when one is refused.</summary>
+    internal bool TryCopyAside(in Step step, Spool into)
     {
         if (_aside == 0)
         {
@@ -94,7 +146,8 @@ internal sealed class ChunkPager
         }
 
         ReadOnlySpan<byte> chunk = Buffer.Chunk;
-        while (_copied < chunk.Length)
+        bool stays = fills && !IsLarge(chunk.Length, step.Space.Work.PageBytes);
+        do
         {
             if (_page.IsEmpty && !step.TryRentPage(out _page))
             {
@@ -111,24 +164,16 @@ internal sealed class ChunkPager
             int copied = Math.Min(chunk.Length - _copied, page.Length - head);
             chunk.Slice(_copied, copied).CopyTo(page[head..]);
             _copied += copied;
-            SetAside(in step, into, head + copied);
+            _used = head + copied;
+            if (!stays)
+            {
+                Flush(in step, into);
+            }
         }
+        while (_copied < chunk.Length);
 
         _aside = 0;
         return true;
-    }
-
-    /// <summary>The page goes to the queue; one less than half full as a block of its size, when there is room for one.</summary>
-    private void SetAside(in Step step, Spool into, int used)
-    {
-        if (used <= _page.Length / 2 && step.TryRentSpare(used, out Block cut))
-        {
-            step.Span(_page)[..used].CopyTo(step.Span(cut));
-            into.Add(in step, ref cut, used);
-            return;
-        }
-
-        into.Add(in step, ref _page, used);
     }
 }
 
@@ -144,9 +189,10 @@ internal class ChunkReader(Spool run)
     /// <summary>The queue.</summary>
     private protected Spool Run { get; } = run;
 
-    // The page taken, and the head of the chunk that begins in it; no head read for no entry.
+    // The page taken, where the next chunk begins in it, and the head of that chunk; no head read for no entry.
     private Block _page;
     private int _used;
+    private int _at;
     private int _length;
     private int _entries;
 
@@ -187,7 +233,7 @@ internal class ChunkReader(Spool run)
                 return NotNow;
             }
 
-            Span<byte> page = step.Span(_page)[.._used];
+            Span<byte> page = step.Span(_page)[_at.._used];
             if (_entries == 0)
             {
                 _length = MemoryMarshal.Read<int>(page);
@@ -206,22 +252,39 @@ internal class ChunkReader(Spool run)
 
             int head = _copied == 0 ? ChunkPager.Head : 0;
             page[head..].CopyTo(step.Span(_whole)[_copied..]);
-            _copied += _used - head;
-            step.Return(ref _page);
+            _copied += page.Length - head;
+            LetPageGo(in step);
         }
 
         return _entries;
     }
 
-    private bool IsInPage => _copied == 0 && ChunkPager.Head + _length <= _used;
+    /// <summary>Whether another chunk lies in the page taken, once the last one is <see cref="Done"/>.</summary>
+    internal bool HasPage => !_page.IsEmpty;
+
+    private bool IsInPage => _copied == 0 && (long)_at + ChunkPager.Head + _length <= _used;
+
+    private void LetPageGo(in Step step)
+    {
+        step.Return(ref _page);
+        _at = 0;
+    }
 
     /// <summary>The bytes of the chunk <see cref="TryRead"/> gave, until the step ends.</summary>
-    internal ReadOnlySpan<byte> Chunk(in Step step) => IsInPage ? step.Span(_page).Slice(ChunkPager.Head, _length) : step.Span(_whole);
+    internal ReadOnlySpan<byte> Chunk(in Step step) => IsInPage ? step.Span(_page).Slice(_at + ChunkPager.Head, _length) : step.Span(_whole);
 
     /// <summary>The chunk is read: the next one is read next.</summary>
     internal void Done(in Step step)
     {
-        step.Return(ref _page);
+        if (IsInPage)
+        {
+            _at += ChunkPager.Head + _length;
+            if (_at == _used)
+            {
+                LetPageGo(in step);
+            }
+        }
+
         step.Return(ref _whole);
         Forget();
     }
@@ -231,8 +294,14 @@ internal class ChunkReader(Spool run)
     {
         if (!_page.IsEmpty)
         {
-            // The last page taken, after those a chunk was being put together from.
-            Run.PutBack(in step, ref _page, _used);
+            // The last page taken, after those a chunk was being put together from: what is left of it to read.
+            if (_at > 0)
+            {
+                step.Span(_page)[_at.._used].CopyTo(step.Span(_page));
+            }
+
+            Run.PutBack(in step, ref _page, _used - _at);
+            _at = 0;
         }
 
         if (_copied > 0 && !TryPutBack(in step, step.Span(_whole), _entries, ref _copied))

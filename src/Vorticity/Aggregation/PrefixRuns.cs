@@ -216,17 +216,16 @@ internal sealed class PrefixLane : ISpillable, IDisposable
     /// <summary>Lets the table go; the runs are not its own.</summary>
     public void Dispose()
     {
-        if (Space.TryHold())
-        {
-            // Nobody lays it out meanwhile: its blocks serve the next query. Otherwise they go with who does.
-            Table?.Release();
-            Table = null;
-            Space.EndHold();
-        }
+        Space.Dispose(
+            this,
+            static lane =>
+            {
+                lane.Table?.Release();
+                lane.Table = null;
+            });
 
         // A run its lane did not end.
         _run?.Dispose();
-        Space.Dispose();
     }
 }
 
@@ -280,31 +279,19 @@ internal sealed class PrefixRuns(Work work, int measures, int lists) : IDisposab
     /// </summary>
     internal async ValueTask<PrefixMerge> OpenAsync(CancellationToken cancellationToken)
     {
-        while (true)
+        _runs = await RunLevels.ReduceAsync(_runs, Most, MergedAsync, cancellationToken).ConfigureAwait(false);
+        return new PrefixMerge(_runs, this);
+    }
+
+    private int Most(IReadOnlyList<PrefixRun> runs)
+    {
+        long chunk = work.PageBytes;
+        foreach (PrefixRun run in runs)
         {
-            long chunk = work.PageBytes;
-            foreach (PrefixRun run in _runs)
-            {
-                chunk = Math.Max(chunk, run.Longest);
-            }
-
-            int most = (int)Math.Clamp(work.Limit / 4 / chunk, 2, int.MaxValue);
-            if (_runs.Count <= most)
-            {
-                return new PrefixMerge(_runs, this);
-            }
-
-            List<PrefixRun> before = _runs;
-            List<PrefixRun> merged = [];
-            for (int first = 0; first < before.Count; first += most)
-            {
-                List<PrefixRun> group = before.GetRange(first, Math.Min(most, before.Count - first));
-                merged.Add(group.Count == 1 ? group[0] : await MergedAsync(group, cancellationToken).ConfigureAwait(false));
-            }
-
-            _runs = merged;
-            Written += merged.Count;
+            chunk = Math.Max(chunk, run.Longest);
         }
+
+        return (int)Math.Clamp(work.Limit / 4 / chunk, 2, int.MaxValue);
     }
 
     /// <summary>The prefixes of <paramref name="runs"/>, in one run.</summary>
@@ -324,7 +311,7 @@ internal sealed class PrefixRuns(Work work, int measures, int lists) : IDisposab
                     isDone = Copy(in step, merge, pager, pages, ref records, ref isPending, out landing);
                 }
 
-                await PrefixMerge.LandAsync(landing, cancellationToken).ConfigureAwait(false);
+                await Spool.LandedAsync(landing, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -333,6 +320,7 @@ internal sealed class PrefixRuns(Work work, int measures, int lists) : IDisposab
             run.Pages.Dispose();
         }
 
+        Written++;
         return new PrefixRun(pages, pager.Longest);
     }
 
@@ -458,10 +446,6 @@ internal sealed class PrefixMerge : ISpillable, IDisposable
 
     /// <summary>The last element of the last prefix, until the step ends.</summary>
     internal ReadOnlySpan<byte> Element(in Step step) => _on[0].Element(in step);
-
-    /// <summary>Waits for <paramref name="landing"/>, a page on its way to the disk, when there is one.</summary>
-    internal static ValueTask LandAsync(Task? landing, CancellationToken cancellationToken) =>
-        landing is null ? ValueTask.CompletedTask : HeldLane.AwaitAsync(new ValueTask(landing.WaitAsync(cancellationToken)));
 
     /// <summary>
     /// First of a step: the pages the runs stand in are in memory. False when one is not: at the next step it is, once
@@ -720,7 +704,7 @@ internal sealed class PrefixPieces : IDisposable
                 }
             }
 
-            await PrefixMerge.LandAsync(landing, cancellationToken).ConfigureAwait(false);
+            await Spool.LandedAsync(landing, cancellationToken).ConfigureAwait(false);
         }
     }
 

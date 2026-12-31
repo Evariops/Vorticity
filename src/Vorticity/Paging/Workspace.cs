@@ -731,7 +731,24 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         Engine.StepEnded(Work, 0);
     }
 
-    /// <summary>Lets go of a space <see cref="TryHold"/> gave, for its owner to dispose of what it keeps in it.</summary>
+    /// <summary>
+    /// <see cref="Dispose()"/>, once <paramref name="letGo"/> gave what <paramref name="owner"/> keeps in the space back to the
+    /// pool, for the next query, if nobody lays it out meanwhile. Whether it did: otherwise it goes with who does.
+    /// </summary>
+    internal bool Dispose<T>(T owner, Action<T> letGo)
+    {
+        bool isHeld = TryHold();
+        if (isHeld)
+        {
+            letGo(owner);
+            LetGo();
+        }
+
+        Dispose();
+        return isHeld;
+    }
+
+    /// <summary>Lets go of a space <see cref="TryHold"/> gave.</summary>
     internal void EndHold() => LetGo();
 
     /// <summary>Lets go of the space, then of its memory if it was disposed meanwhile (<see cref="Dispose"/>).</summary>

@@ -22,43 +22,20 @@ internal static class GroupSelection
     private const int Window = 4_096;
 
     /// <summary>The first of <paramref name="operators"/> that reads a column of a chosen row; their number when none does.</summary>
-    internal static int ChosenReader(GroupOperator[] operators)
-    {
-        for (int o = 0; o < operators.Length; o++)
-        {
-            bool reads = operators[o] switch
-            {
-                GroupFilter filter => Array.Exists(filter.Fields, field => field.Result is IChosenColumn),
-                GroupOrder order => Array.Exists(order.Keys, key => key.Field.Result is IChosenColumn),
-                _ => false,
-            };
-            if (reads)
-            {
-                return o;
-            }
-        }
-
-        return operators.Length;
-    }
+    internal static int ChosenReader(GroupOperator[] operators) => FirstReader(operators, static result => result is IChosenColumn);
 
     /// <summary>The first of <paramref name="operators"/> that reads a growth (<see cref="AggregateKind.Increase"/>); their number when none does.</summary>
-    internal static int GrowthReader(GroupOperator[] operators)
-    {
-        for (int o = 0; o < operators.Length; o++)
-        {
-            bool reads = operators[o] switch
-            {
-                GroupFilter filter => Array.Exists(filter.Fields, field => field.Result is IAggregateNode { Kind: AggregateKind.Increase }),
-                GroupOrder order => Array.Exists(order.Keys, key => key.Field.Result is IAggregateNode { Kind: AggregateKind.Increase }),
-                _ => false,
-            };
-            if (reads)
-            {
-                return o;
-            }
-        }
+    internal static int GrowthReader(GroupOperator[] operators) => FirstReader(operators, static result => result is IAggregateNode { Kind: AggregateKind.Increase });
 
-        return operators.Length;
+    private static int FirstReader(GroupOperator[] operators, Predicate<object?> isRead)
+    {
+        int first = Array.FindIndex(operators, op => op switch
+        {
+            GroupFilter filter => Array.Exists(filter.Fields, field => isRead(field.Result)),
+            GroupOrder order => Array.Exists(order.Keys, key => isRead(key.Field.Result)),
+            _ => false,
+        });
+        return first < 0 ? operators.Length : first;
     }
 
     /// <summary>

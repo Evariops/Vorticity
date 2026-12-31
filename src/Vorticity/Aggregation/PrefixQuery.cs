@@ -370,8 +370,7 @@ internal sealed class PrefixQuery : ResultQuery
                 int asked = Math.Min(rows, _most);
                 if (!await room.FitAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    _most = asked == 1 ? throw room.TooMuch() : asked / 2;
-                    room.Smaller();
+                    _most = room.Halve(asked);
                     continue;
                 }
 

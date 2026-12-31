@@ -6,6 +6,7 @@ using System.Text;
 using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Types;
 using Xunit;
 

@@ -1,6 +1,7 @@
 using System;
+using Vorticity.Paging;
 
-namespace Vorticity.Aggregating;
+namespace Vorticity.Buffers;
 
 /// <summary>
 /// The words a sketch wrote, read back one at a time: a spill's section (<see cref="SpillReader"/>), or a test's list.

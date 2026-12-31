@@ -453,8 +453,7 @@ internal sealed class PartRows : IAsyncDisposable
                 if (!await _room.FitAsync(_cancellationToken).ConfigureAwait(false))
                 {
                     // The memory will never have room for the rows of so many.
-                    _most = count == 1 ? throw _room.TooMuch() : count / 2;
-                    _room.Smaller();
+                    _most = _room.Halve(count);
                     continue;
                 }
 

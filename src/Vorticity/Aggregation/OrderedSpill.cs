@@ -119,14 +119,13 @@ internal sealed class OrderedSpill<T, TOrder> : ISpillable, IDisposable
         }
         else
         {
-            if (space.TryHold())
-            {
-                _arrays.Return(_block);
-                _arrays.LetGo();
-                space.EndHold();
-            }
-
-            space.Dispose();
+            space.Dispose(
+                this,
+                static spill =>
+                {
+                    spill._arrays.Return(spill._block);
+                    spill._arrays.LetGo();
+                });
         }
 
         _block = default;
@@ -194,19 +193,13 @@ internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
         }
 
         int most = (int)Math.Clamp(work.Limit / 4 / work.PageBytes, 2, int.MaxValue);
-        while (runs.Count > most)
+        return Over(await RunLevels.ReduceAsync(runs, _ => most, MergedAsync, cancellationToken).ConfigureAwait(false), work);
+
+        async ValueTask<Spool> MergedAsync(List<Spool> several, CancellationToken token)
         {
-            List<Spool> merged = [];
-            for (int first = 0; first < runs.Count; first += most)
-            {
-                using OrderedEntries<T, TOrder> several = Over(runs.GetRange(first, Math.Min(most, runs.Count - first)), work);
-                merged.Add(await several.WriteAsync(work, cancellationToken).ConfigureAwait(false));
-            }
-
-            runs = merged;
+            using OrderedEntries<T, TOrder> merged = Over(several, work);
+            return await merged.WriteAsync(work, token).ConfigureAwait(false);
         }
-
-        return Over(runs, work);
     }
 
     private static OrderedEntries<T, TOrder> Over(List<Spool> runs, Work work)
@@ -302,10 +295,7 @@ internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
                 }
             }
 
-            if (landing is not null)
-            {
-                await HeldLane.AwaitAsync(new ValueTask(landing.WaitAsync(cancellationToken))).ConfigureAwait(false);
-            }
+            await Spool.LandedAsync(landing, cancellationToken).ConfigureAwait(false);
         }
     }
 

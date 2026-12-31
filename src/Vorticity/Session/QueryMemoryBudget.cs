@@ -399,16 +399,12 @@ public sealed class QueryMemoryBudget
             _heap!.Observe();
             if (NearsHeapLimit() && _heap.AllocatedSince >= worth)
             {
-                Atomic.Increment(ref s_collectionsAsked);
-                GC.Collect(0, GCCollectionMode.Forced, blocking: true);
-                _heap.Observe();
+                CollectNow(GCCollectionMode.Forced, isBlocking: true, compacts: false, youngest: true);
             }
 
             if (NearsHeapLimit() && _heap.Spared >= worth)
             {
-                Atomic.Increment(ref s_collectionsAsked);
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-                _heap.Observe();
+                CollectNow(GCCollectionMode.Aggressive, isBlocking: true, compacts: true);
             }
         }
     }
@@ -436,9 +432,7 @@ public sealed class QueryMemoryBudget
             _heap.Observe();
             if (WorthCollecting())
             {
-                Atomic.Increment(ref s_collectionsAsked);
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
-                _heap.Observe();
+                CollectNow(GCCollectionMode.Forced, isBlocking: true, compacts: false);
             }
         }
 
@@ -524,9 +518,7 @@ public sealed class QueryMemoryBudget
 
         try
         {
-            Atomic.Increment(ref s_collectionsAsked);
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
-            _heap.Observe();
+            CollectNow(GCCollectionMode.Forced, isBlocking: true, compacts: false);
             ProcessHeap.Parts left = _heap.Read();
             if (garbage - left.Uncertain - left.Pending - left.Grown < worth)
             {
@@ -567,11 +559,17 @@ public sealed class QueryMemoryBudget
         _ = HeldMemory.GiveBack(long.MaxValue);
         lock (_collecting)
         {
-            Atomic.Increment(ref s_collectionsAsked);
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            _heap!.Observe();
+            CollectNow(GCCollectionMode.Aggressive, isBlocking: true, compacts: true);
         }
+    }
+
+    /// <summary>A collection the budget asks for, counted, and the heap read after it: a full one, unless of the <paramref name="youngest"/> objects alone. Under <see cref="_collecting"/>.</summary>
+    private void CollectNow(GCCollectionMode mode, bool isBlocking, bool compacts, bool youngest = false)
+    {
+        Atomic.Increment(ref s_collectionsAsked);
+        GC.Collect(youngest ? 0 : GC.MaxGeneration, mode, isBlocking, compacts);
+        _heap!.Observe();
     }
 
     private void CollectUnlessUnderWay(GCCollectionMode mode, bool blocking)
@@ -583,9 +581,7 @@ public sealed class QueryMemoryBudget
 
         try
         {
-            Atomic.Increment(ref s_collectionsAsked);
-            GC.Collect(GC.MaxGeneration, mode, blocking, compacting: blocking);
-            _heap!.Observe();
+            CollectNow(mode, isBlocking: blocking, compacts: blocking);
         }
         finally
         {

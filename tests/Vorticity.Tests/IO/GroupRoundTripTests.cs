@@ -351,8 +351,9 @@ public sealed partial class GroupRoundTripTests
         string path = await WriteAsync();
         try
         {
-            long mapped = await PeakAsync(path, degree: 4, copying: false, 1L << 30);
-            long copied = await PeakAsync(path, degree: 4, copying: true, 1L << 30);
+            // Room for all of it, in pages small enough to tell what a lane reads from what it holds.
+            long mapped = await PeakAsync(path, degree: 4, copying: false, 64L << 20);
+            long copied = await PeakAsync(path, degree: 4, copying: true, 64L << 20);
             Assert.True(copied > mapped, $"{copied} bytes held over a copying source, {mapped} over a mapping");
             long tight = Math.Max(4L << 20, copied / 2);
             Assert.InRange(await PeakAsync(path, degree: 4, copying: true, tight), 1, tight);
