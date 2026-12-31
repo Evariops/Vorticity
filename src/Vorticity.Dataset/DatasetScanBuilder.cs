@@ -548,13 +548,12 @@ internal sealed partial class DatasetScanBuilder
 
     private int[]? _fieldsRead;
 
-    /// <summary>What keys the scan filter's pages (<see cref="PredicatePages"/>): its canonical text and the version's columns.</summary>
-    private UInt128 PredicateKey => (_predicateKey ??= new StrongBox<UInt128>(
-        System.IO.Hashing.XxHash128.HashToUInt128(System.Runtime.InteropServices.MemoryMarshal.AsBytes(ExprText.Format(_filter!).AsSpan()))
-        ^ System.IO.Hashing.XxHash128.HashToUInt128(_version.Schema.Bytes.Span))).Value;
+    /// <summary>What keys the scan filter's pages in the object <paramref name="held"/> (<see cref="PredicateKeys"/>).</summary>
+    private UInt128 PredicateKeyOf(PositionedObject held) =>
+        (_predicateKeys ??= new PredicateKeys(_filter!, _version.Schema.Bytes.Span)).Of(_summaries ? held.Summaries(_version.Schema).Columns : [], held.Entry.PhysicalRows);
 
-    // Behind a reference, which is written whole: objects read side by side ask for the key at once.
-    private StrongBox<UInt128>? _predicateKey;
+    // Written whole: objects read side by side ask for it at once.
+    private PredicateKeys? _predicateKeys;
 
     /// <summary>
     /// Says that the variant columns of <paramref name="keys"/>, by name, are read only through those
@@ -876,7 +875,7 @@ internal sealed partial class DatasetScanBuilder
             part._filterColumns = _filterColumns;
             part._fieldsRead = _fieldsRead;
             part._fieldsJudged = _fieldsJudged;
-            part._predicateKey = _predicateKey;
+            part._predicateKeys = _predicateKeys;
             part._sheetColumns = _sheetColumns;
             part._sheetColumnsKnown = _sheetColumnsKnown;
         }

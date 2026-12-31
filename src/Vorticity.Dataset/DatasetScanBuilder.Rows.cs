@@ -1313,7 +1313,7 @@ internal sealed partial class DatasetScanBuilder
         int granules = GranuleCount(rows, granuleRows);
         long blocks = (rows + TwoPhaseReads.BlockRows - 1) / TwoPhaseReads.BlockRows;
         bool whole = Covered(held) == held.Entry.Rows;
-        UInt128 predicate = granules > 0 ? PredicateKey : default;
+        UInt128 predicate = granules > 0 ? PredicateKeyOf(held) : default;
         ulong[]? may = await MayKeepAsync(held, predicate, granules).ConfigureAwait(false);
 
         // A part that reads the granules its statistics leave reads them alone, and notes nothing: the others hold rows too.
@@ -1457,7 +1457,7 @@ internal sealed partial class DatasetScanBuilder
         if (filtered)
         {
             int granules = GranuleCount(held.Entry.PhysicalRows, Scanning.SplitPlan.NaturalBatchRows(file.LayoutTree));
-            UInt128 predicate = granules > 0 ? PredicateKey : default;
+            UInt128 predicate = granules > 0 ? PredicateKeyOf(held) : default;
             granted = await MayKeepAsync(held, predicate, granules).ConfigureAwait(false) is { } may ? Masked(file, may) : null;
             if (granules >= TwoPhaseReads.LeastGranules && await TwoPassesAsync(held, _filter!, predicate, cancellationToken).ConfigureAwait(false) is not null)
             {
