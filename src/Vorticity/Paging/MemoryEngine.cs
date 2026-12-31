@@ -371,6 +371,22 @@ internal sealed class MemoryEngine
         }
     }
 
+    /// <summary>
+    /// The state <paramref name="space"/> does without the room its last step was refused, between two steps of it. Nothing where
+    /// another flow is laying it out: what it wants is then the room of its next page, and is forgotten as that ends.
+    /// </summary>
+    internal void Forgoes(Workspace space)
+    {
+        // A layout takes hold of a state under the lock.
+        lock (Gate)
+        {
+            if (!space.IsHeld)
+            {
+                space.Wanted = 0;
+            }
+        }
+    }
+
     /// <summary>Whether anyone lacks room under a ceiling of <paramref name="work"/>'s.</summary>
     internal bool IsShort(Work work) => IsBusy(work);
 
