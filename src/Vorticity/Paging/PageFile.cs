@@ -60,6 +60,9 @@ internal sealed class PageFile : IDisposable
     private int _busy;
     private bool _ended;
 
+    /// <summary>The file of every work that ended with none: it takes no page.</summary>
+    internal static PageFile Gone { get; } = new PageFile(new PageFileOptions(), MemoryEngine.SmallestPage) { _ended = true };
+
     /// <summary>The file of a work whose pages hold <paramref name="pageBytes"/>; nothing is created before the first page.</summary>
     internal PageFile(PageFileOptions options, int pageBytes)
     {

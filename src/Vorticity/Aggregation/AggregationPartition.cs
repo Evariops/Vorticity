@@ -143,6 +143,11 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     private Block<int> _closed;
     private int _closedCount;
 
+    // What a stream's table keeps from the rows it took to those it takes after (TryRestart): what its closed groups are read
+    // through, and the streaming component's index, of no use while they are.
+    private AggregationOutcome? _outcome;
+    private GroupKeys? _idleComponents;
+
     // The groups there were when a table's began to be taken in; -1 between two (TryTakeIn).
     private int _takenFrom = -1;
 
@@ -364,10 +369,18 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             long now = Reached(batch);
             refused = now > reached ? 1 : refused + 1;
             reached = Math.Max(reached, now);
-            if (refused >= MostRefused)
+            if (_space.GaveNothing && Known == 0 && FoldLess(batch))
+            {
+                // From an empty table, the batch's keys alone do not fit: they are met again, those of fewer rows.
+                ReturnTables();
+                Renew();
+                _space.AsksNothing();
+                refused = 0;
+            }
+            else if (refused >= MostRefused)
             {
                 // Laid out meanwhile, the table began again from an empty one, and went no further.
-                FoldLess(batch);
+                _ = FoldLess(batch);
                 refused = 0;
             }
         }
@@ -402,22 +415,25 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
     /// <summary>
     /// The memory does not have the room for what the rows make from an empty table: half as many at once, for the aggregates
-    /// that grow, and for the keys themselves when none of those took any yet.
+    /// that grow, and for the keys themselves when none of those took any yet. Whether the keys are to come from fewer rows.
     /// </summary>
-    private void FoldLess(RecordBatch batch)
+    private bool FoldLess(RecordBatch batch)
     {
         if (batch.CarriesStates)
         {
-            return;
+            return false;
         }
 
         int rows = PartOf(batch);
         _growsBy = Math.Max(LeastRows, Math.Min(_growsBy, rows) / 2);
-        if (rows > 1 && !Array.Exists(_done, static done => done) && !Array.Exists(Slots, static slot => slot.Folded > 0))
+        if (rows <= 1 || Array.Exists(_done, static done => done) || Array.Exists(Slots, static slot => slot.Folded > 0))
         {
-            _partRows = rows / 2;
-            Unready();
+            return false;
         }
+
+        _partRows = rows / 2;
+        Unready();
+        return true;
     }
 
     /// <summary>A batch is folded: the next one is in parts twice as large.</summary>
@@ -622,8 +638,17 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
 
     /// <summary>What the operators read of the groups it holds, all of them, pinned or within a step.</summary>
-    internal AggregationOutcome Outcome(Room? room) =>
-        _closed.IsDefault ? AggregationOutcome.Of(_plan, Slots, Keys, room, _chunked) : AggregationOutcome.Of(_plan, Slots, Keys, room, _closed.AsSpan(0, _closedCount));
+    internal AggregationOutcome Outcome(Room? room)
+    {
+        if (_closed.IsDefault)
+        {
+            return AggregationOutcome.Of(_plan, Slots, Keys, room, _chunked);
+        }
+
+        _outcome = _outcome is { IsCurrent: true } last ? last : AggregationOutcome.Of(this);
+        _outcome.Take(_closed.AsSpan(0, _closedCount), room);
+        return _outcome;
+    }
 
     /// <summary>
     /// The stream is done with the table, but for <paramref name="groups"/>, which are complete and all it gives, in that order:
@@ -636,8 +661,44 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         _closedCount = groups.Length;
         groups.CopyTo(_closed);
         Streams = false;
-        _componentKeys?.Release();
-        _componentKeys = null;
+        (_componentKeys, _idleComponents) = (null, _componentKeys);
+    }
+
+    /// <summary>
+    /// Empties the table of a stream whose closed groups were all given, for the rows to come: a batch then costs no object, the
+    /// blocks of the last one serve it. False when it went to pages, or holds more than a page, which serves others better.
+    /// </summary>
+    internal bool TryRestart()
+    {
+        if (_space is not { } space || _disposed || !space.TryHold())
+        {
+            return false;
+        }
+
+        try
+        {
+            if (_isLaidOut || Present > Work!.PageBytes)
+            {
+                return false;
+            }
+
+            Buffers.Blocks.Return(_closed);
+            _closed = default;
+            (_isRead, _rest) = (false, default);
+            Keep([], carry: false);
+            _idleComponents?.Keep([]);
+            (_componentKeys, _idleComponents) = (_idleComponents, null);
+            _componentsKnown = 0;
+            _edges.Clear();
+            LastValueGroup = -1;
+            Front = -1;
+            Streams = true;
+            return true;
+        }
+        finally
+        {
+            space.EndHold();
+        }
     }
 
     /// <summary>
@@ -648,8 +709,15 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     {
         (_settling, _settledNext, _settledEnd) = (before._settling, before._settledNext, before._settledEnd);
         _rowsFolded = before._rowsFolded;
-        _pastGrowth = before.Growth;
         ActiveTicks = before.ActiveTicks;
+
+        // Less what a table that took other rows before counts already (TryRestart).
+        (_pastGrowth, _pastBlocks) = (default, default);
+        (long arrays, long bytes, long copied) = Growth;
+        (long grown, long grownBytes, long grownCopied) = before.Growth;
+        _pastGrowth = (grown - arrays, grownBytes - bytes, grownCopied - copied);
+        (long range, long code, long hashed) = Blocks;
+        _pastBlocks = (-range, -code, -hashed);
     }
 
     /// <summary>Takes the groups of <paramref name="other"/>, a lane's that is pinned and read no more, which is let go of.</summary>
@@ -1393,7 +1461,8 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     {
         ReturnTables();
         _componentKeys?.Release();
-        _componentKeys = null;
+        _idleComponents?.Release();
+        (_componentKeys, _idleComponents, _outcome) = (null, null, null);
         Keys = null;
         Slots = [];
         Records = null;
@@ -1872,6 +1941,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             {
                 Fold(batch);
                 _partFrom += PartOf(batch);
+                _space?.GoesFurther();
             }
             while (_partFrom < batch.RowCount);
 

@@ -113,18 +113,21 @@ internal static class GroupSelection
             return (groups, count);
         }
 
-        BlockSlice<int> left = new BlockSlice<int>(groups, 0, count);
+        await ReadChosenAsync(query, outcome, spec, new BlockSlice<int>(groups, 0, count), cancellationToken).ConfigureAwait(false);
+        outcome.ChosenRead = true;
+        return await OperatorsAsync(query, outcome, windows, reader, until, groups, count, degree, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Reads the columns of the rows <paramref name="groups"/> chose, every one.</summary>
+    private static async ValueTask ReadChosenAsync(AggregationQuery query, AggregationOutcome outcome, ScanSpec spec, BlockSlice<int> groups, CancellationToken cancellationToken) =>
         _ = await outcome.Room!.DoAsync(
             async token =>
             {
                 outcome.LetChosen();
-                await ChosenFetch.FetchAsync(outcome, query.Host.Source, spec, query.Host.Counters, left, token).ConfigureAwait(false);
+                await ChosenFetch.FetchAsync(outcome, query.Host.Source, spec, query.Host.Counters, groups, token).ConfigureAwait(false);
                 return true;
             },
             cancellationToken).ConfigureAwait(false);
-        outcome.ChosenRead = true;
-        return await OperatorsAsync(query, outcome, windows, reader, until, groups, count, degree, cancellationToken).ConfigureAwait(false);
-    }
 
     /// <summary>Settles the growths of <paramref name="groups"/>, whose rows may be read again.</summary>
     internal static ValueTask SettleAsync(AggregationQuery query, AggregationOutcome outcome, ScanSpec spec, BlockSlice<int> groups, CancellationToken cancellationToken) =>
@@ -145,8 +148,10 @@ internal static class GroupSelection
             switch (operators[o])
             {
                 case GroupFilter filter:
-                    (groups, count) = await outcome.Room!
-                        .DoAsync(() => Filter(query, outcome, filter, given, all, cancellationToken), cancellationToken).ConfigureAwait(false);
+                    (groups, count) = await outcome.Room!.DoAsync(
+                        static on => Filter(on.Query, on.Outcome, on.At, on.Filter, on.Groups, on.Count, on.Token),
+                        (Query: query, Outcome: outcome, At: o, Filter: filter, Groups: given, Count: all, Token: cancellationToken),
+                        cancellationToken).ConfigureAwait(false);
                     outcome.HoldOperated(groups);
                     break;
                 case GroupOrder order when windows.InKeyOrder && order.Keys.Length == 1 && !order.Keys[0].Descending:
@@ -163,7 +168,10 @@ internal static class GroupSelection
                 case GroupWindow:
                 {
                     (int from, int to) = windows.Cut(o, all);
-                    groups = await outcome.Room!.DoAsync(() => Copied(outcome.Account, given.AsSpan(from, to - from)), cancellationToken).ConfigureAwait(false);
+                    groups = await outcome.Room!.DoAsync(
+                        static on => Copied(on.Outcome.Account, on.Groups.AsSpan(on.From, on.Count)),
+                        (Outcome: outcome, Groups: given, From: from, Count: to - from),
+                        cancellationToken).ConfigureAwait(false);
                     count = to - from;
                     outcome.HoldOperated(groups);
                     break;
@@ -490,14 +498,16 @@ internal static class GroupSelection
     }
 
     /// <summary>The groups the filter keeps, evaluated on the columns of the results it reads, a window of groups at a time.</summary>
-    internal static (Block<int> Groups, int Count) Filter(
-        AggregationQuery query, AggregationOutcome outcome, GroupFilter filter, Block<int> groups, int count, CancellationToken cancellationToken)
+    private static (Block<int> Groups, int Count) Filter(
+        AggregationQuery query, AggregationOutcome outcome, int at, GroupFilter filter, Block<int> groups, int count, CancellationToken cancellationToken)
     {
-        using GroupFilterRun run = new GroupFilterRun(query, filter, outcome.Account);
-        Block<int> kept = Copied(outcome.Account, groups.AsSpan(0, count));
+        // A stream closes a table a batch: it keeps what it reads them into.
+        GroupFilterRun run = outcome.Stream?.FilterRun(query, at, filter) ?? new GroupFilterRun(query, filter, outcome.Account);
+        Block<int> kept = default;
         bool done = false;
         try
         {
+            kept = Copied(outcome.Account, groups.AsSpan(0, count));
             int left = run.Keep(outcome, kept, count, cancellationToken);
             done = true;
             return (kept, left);
@@ -507,6 +517,11 @@ internal static class GroupSelection
             if (!done)
             {
                 Blocks.Return(outcome.Account, kept);
+            }
+
+            if (outcome.Stream is null)
+            {
+                run.Dispose();
             }
         }
     }

@@ -58,12 +58,10 @@ internal sealed class DistributionSlot<TValue, TResult> : SketchSlot<QuantileSke
     private protected override QuantileSketch Read(ref SpillReader reader) => QuantileSketch.Read(_bits, ref reader, _accounted ? Account : null);
 
     /// <inheritdoc/>
-    private protected override QuantileSketch Decoded(ReadOnlySpan<byte> encoded)
-    {
-        QuantileSketch sketch = new QuantileSketch(_bits);
-        sketch.MergeEncoded(encoded);
-        return sketch;
-    }
+    private protected override QuantileSketch Apart() => new QuantileSketch(_bits, TableArrays.Uncounted);
+
+    /// <inheritdoc/>
+    private protected override void LetApartGo(QuantileSketch sketch) => sketch.Release();
 
     private protected override void AddFirsts(QuantileSketch sketch, ReadOnlySpan<int> firsts)
     {

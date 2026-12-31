@@ -85,6 +85,9 @@ internal sealed class PartLane : IDisposable
     private readonly PartRows? _rows;
     private readonly bool _whole;
     private readonly WindowsLeft? _windows;
+
+    // The counts of a stream's windows, for the table being chosen among (Left).
+    private WindowsLeft? _left;
     private readonly Room _room;
     private readonly Lock _gate = new Lock();
     private readonly Stack<PartSlate> _slates = [];
@@ -126,7 +129,7 @@ internal sealed class PartLane : IDisposable
     /// <summary>The groups of <paramref name="table"/>, pinned, for the lane to read.</summary>
     /// <exception cref="VortexMemoryException">The memory will never have room for their order beside the table.</exception>
     internal ValueTask<AggregationOutcome> ReadAsync(AggregationPartition table, CancellationToken cancellationToken) =>
-        _room.DoAsync(() => table.Outcome(_room), cancellationToken);
+        _room.DoAsync(static on => on.Table.Outcome(on.Room), (Table: table, Room: _room), cancellationToken);
 
     /// <summary>
     /// The groups of <paramref name="outcome"/> to give, in their order, and the first of them and the one past the last: the
@@ -147,7 +150,7 @@ internal sealed class PartLane : IDisposable
         if (_whole)
         {
             // Counted once they are chosen: given up midway, they are chosen again, or by another.
-            WindowsLeft left = _windows?.Copy() ?? new WindowsLeft(query);
+            WindowsLeft left = Left(query);
             (Block<int> kept, int all) = await GroupSelection.ApplyAsync(query, outcome, _builder.Spec, left, query.Operators.Length, cancellationToken).ConfigureAwait(false);
             (int first, int last) = left.Cut(query.Operators.Length, all);
             _windows?.Set(left);
@@ -163,6 +166,19 @@ internal sealed class PartLane : IDisposable
         }
 
         return (groups, 0, count);
+    }
+
+    /// <summary>What the windows have left before the table, in counts of the lane's own.</summary>
+    private WindowsLeft Left(AggregationQuery query)
+    {
+        if (_windows is null)
+        {
+            return new WindowsLeft(query);
+        }
+
+        _left ??= _windows.Copy();
+        _left.Set(_windows);
+        return _left;
     }
 
     /// <summary>

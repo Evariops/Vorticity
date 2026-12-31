@@ -40,12 +40,13 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     private int _scratchUsed;
 
     // The blocks by number; the first place names no block, so that a block never rented is not one.
-    private Place[] _places = new Place[8];
-    private readonly Stack<int> _free = new Stack<int>();
+    private static readonly Place[] s_none = [new Place { Turn = uint.MaxValue }];
+    private Place[] _places = s_none;
+    private Stack<int>? _free;
     private int _placed = 1;
 
     // The pages received from a spool while they were on disk, read back before the next step.
-    private readonly Stack<AwayPage> _away = new Stack<AwayPage>();
+    private Stack<AwayPage>? _away;
 
     private int _state;
     private int _doomed;
@@ -76,7 +77,6 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(scratchBytes);
         _user = user;
         _scratchBytes = (int)Blocks.BytesFor<byte>(scratchBytes);
-        _places[0].Turn = uint.MaxValue;
         _ready = _scratchBytes == 0;
         Wanted = Work.InPages(_scratchBytes);
         Account = new SpaceAccount(this);
@@ -99,7 +99,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     internal long Credit => _credit;
 
     /// <summary>The bytes of the pages it received that lie on disk.</summary>
-    internal long Away => (long)_away.Count * Work.PageBytes;
+    internal long Away => (long)(_away?.Count ?? 0) * Work.PageBytes;
 
     /// <summary>Whether nobody holds it.</summary>
     internal bool IsAtRest => Volatile.Read(ref _state) == AtRest;
@@ -114,7 +114,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     internal bool CanGive => !IsPinned && _failure is null && Present > Math.Max(Atomic.Read(in _least) * 5 / 4, _scratchBytes + ((long)LeastPages * Work.PageBytes));
 
     /// <summary>
-    /// Whether the last layout gave no page, and no step went through since: what the state holds is what the step it is refused
+    /// Whether the last layout gave no page, and no step went further since: what the state holds is what the step it is refused
     /// leaves behind each time. It may go for others to get on, but laid out again for itself it would get nowhere.
     /// </summary>
     internal bool GaveNothing => _gaveNothing;
@@ -288,6 +288,12 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         return true;
     }
 
+    /// <summary>The step got further than the last one: what the state holds is worth laying out, if it must be. Within the step.</summary>
+    internal void GoesFurther() => _gaveNothing = false;
+
+    /// <summary>The step does with less than it was refused: the next one waits for nothing. Within the step.</summary>
+    internal void AsksNothing() => Wanted = 0;
+
     /// <summary>The <paramref name="size"/> bytes the state took go back to the credit (<see cref="TryTake"/>).</summary>
     internal void Give(long size) => Cut(-size);
 
@@ -332,6 +338,11 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     internal bool TryGiveAway(Block page, out PageAddress address)
     {
         address = default;
+        if (_away is null)
+        {
+            return false;
+        }
+
         AwayPage[] away = _away.ToArray();
         int at = Array.FindIndex(away, one => one.Place == page.Place);
         if (at < 0 || _places[page.Place].Turn != page.Turn)
@@ -367,7 +378,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     {
         uint id = Put(null);
         Block block = new Block(id, Work.PageBytes);
-        _away.Push(new AwayPage(block.Place, address, used));
+        (_away ??= new Stack<AwayPage>()).Push(new AwayPage(block.Place, address, used));
         _ready = false;
         return block;
     }
@@ -483,13 +494,13 @@ internal sealed class Workspace : MemoryHolder, IDisposable
 
         // Held for good from here on: nobody takes it, and a second call stops above.
         Engine.End(this);
-        foreach (ref Place place in _places.AsSpan(0, _placed))
+        foreach (ref Place place in _places.AsSpan(1, _placed - 1))
         {
             Blocks.ReturnBytes(place.Bytes);
             place = default;
         }
 
-        while (_away.TryPop(out AwayPage page))
+        while (_away is not null && _away.TryPop(out AwayPage page))
         {
             Work.File.Free(page.Address);
         }
@@ -580,7 +591,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// <summary>Reads the pages received while they lay on disk, whose room was lent.</summary>
     private async ValueTask ReadBackAsync(CancellationToken cancellationToken)
     {
-        while (_away.TryPeek(out AwayPage page))
+        while (_away is not null && _away.TryPeek(out AwayPage page))
         {
             byte[] bytes = Blocks.Rent<byte>(Work.PageBytes).Array();
             bool read = false;
@@ -635,7 +646,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
             _halfway = false;
             _gaveNothing = !_gavePage;
             _gavePage = false;
-            _ready = _failure is null && _away.Count == 0 && (_scratchBytes == 0 || _scratch is not null);
+            _ready = _failure is null && _away is not { Count: > 0 } && (_scratchBytes == 0 || _scratch is not null);
             Atomic.Write(ref _least, _present);
         }
         finally
@@ -690,7 +701,8 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// <summary>A place for <paramref name="bytes"/>; its number and its turn.</summary>
     private uint Put(byte[]? bytes)
     {
-        if (!_free.TryPop(out int at))
+        int at = 0;
+        if (_free is null || !_free.TryPop(out at))
         {
             if (_placed == 1 << Block.PlaceBits)
             {
@@ -699,7 +711,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
 
             if (_placed == _places.Length)
             {
-                Array.Resize(ref _places, _placed * 2);
+                Array.Resize(ref _places, Math.Max(8, _placed * 2));
             }
 
             at = _placed++;
@@ -730,7 +742,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         ref Place place = ref _places[at];
         place.Bytes = null;
         place.Turn = (place.Turn + 1) & (uint.MaxValue >> Block.PlaceBits);
-        _free.Push(at);
+        (_free ??= new Stack<int>()).Push(at);
     }
 
     private static void ThrowReturned() => throw new InvalidOperationException("The block was returned, or never rented.");

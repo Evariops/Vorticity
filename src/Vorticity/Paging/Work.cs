@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Vorticity.Paging;
 
@@ -19,13 +20,17 @@ internal sealed class Work : IDisposable
     private List<(object Owner, object State)>? _states;
     private Room? _own;
 
+    // Where its pages go, once one does: most works write none.
+    private readonly PageFileOptions _pages;
+    private PageFile? _file;
+
     /// <summary>A work that begins now under <paramref name="ceiling"/> (<see cref="MemoryEngine.Begin(MemoryCeiling, PageFileOptions)"/>).</summary>
     internal Work(MemoryEngine engine, MemoryCeiling ceiling, PageFileOptions options)
     {
         Engine = engine;
         Ceiling = ceiling;
         PageBytes = engine.PageUnder(ceiling);
-        File = new PageFile(options, PageBytes);
+        _pages = options;
     }
 
     /// <summary>The engine that lends the work its memory.</summary>
@@ -41,7 +46,22 @@ internal sealed class Work : IDisposable
     internal int PageBytes { get; }
 
     /// <summary>Where the work's pages go when they leave the memory.</summary>
-    internal PageFile File { get; }
+    internal PageFile File
+    {
+        get
+        {
+            if (Volatile.Read(ref _file) is not { } file)
+            {
+                file = new PageFile(_pages, PageBytes);
+                file = Interlocked.CompareExchange(ref _file, file, null) ?? file;
+            }
+
+            return file;
+        }
+    }
+
+    /// <summary>The bytes of its pages that went to disk.</summary>
+    internal long WrittenBytes => Volatile.Read(ref _file)?.WrittenBytes ?? 0;
 
     /// <summary>Its rank among the works: the lower, the older.</summary>
     internal long Age { get; set; }
@@ -181,7 +201,8 @@ internal sealed class Work : IDisposable
             spool.Dispose();
         }
 
-        File.Dispose();
+        // Never made, none is from here on: a flow that still lays a state out writes nowhere.
+        Interlocked.CompareExchange(ref _file, PageFile.Gone, null)?.Dispose();
     }
 
     /// <summary>The time a caller keeps a batch (<see cref="AtCaller"/>).</summary>

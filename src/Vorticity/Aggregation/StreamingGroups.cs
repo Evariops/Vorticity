@@ -59,6 +59,10 @@ internal sealed class StreamingGroupBatches : ResultBatches
     private AggregationPartition? _next;
     private TableRows? _rows;
 
+    // The table whose groups were all given, for the rows after those the other takes; and what the last ones were read by.
+    private AggregationPartition? _spare;
+    private TableRows? _reader;
+
     // The groups of a table that are closed, in the order they go out, and those still open.
     private ScratchBlock<int> _closed;
     private int _closedCount;
@@ -247,7 +251,11 @@ internal sealed class StreamingGroupBatches : ResultBatches
                 }
 
                 _rows = null;
-                await rows.DisposeAsync().ConfigureAwait(false);
+                _spare ??= rows.TakeEmptied();
+                if (_spare is null || !rows.IsOf(_spare))
+                {
+                    await rows.DisposeAsync().ConfigureAwait(false);
+                }
             }
 
             // No other group goes out once a window gave its last: nothing more is read.
@@ -461,31 +469,45 @@ internal sealed class StreamingGroupBatches : ResultBatches
             return true;
         }
 
-        FilterLiteral? left = null;
         if (!all)
         {
-            AggregationPartition next = _next = _newTable!();
+            AggregationPartition next = _next = NextTable();
             next.GoOn(table);
             await next.TakeInAsync(table, new BlockSlice<int>(_open, 0, _openCount), isEarlier: false, _cancellationToken).ConfigureAwait(false);
-            left = _mark.LeastLeft(table, _zones is null ? null : floor);
+            _mark.Read(table, _zones is null ? null : floor);
         }
 
         table.Close(_closed.AsSpan(0, _closedCount));
         _table = _next;
         _next = null;
-        TableRows rows = _rows = new TableRows(table, _lane!);
+        TableRows rows = _rows = _reader ??= new TableRows(table, _lane!);
+        rows.Again(table);
         if (!await rows.TryChooseAsync(_cancellationToken).ConfigureAwait(false))
         {
             return false;
         }
 
         _query.Plan.LastGroups += _closedCount;
-        if (left is { } least)
+        if (!all)
         {
-            _mark.Set(least, _query.Plan.LastGroups, _windows);
+            _mark.Set(_query.Plan.LastGroups, _windows);
         }
 
         return true;
+    }
+
+    /// <summary>The table for the rows to come: the one whose groups were given, unless the memory let it go meanwhile.</summary>
+    private AggregationPartition NextTable()
+    {
+        AggregationPartition? spare = _spare;
+        _spare = null;
+        if (spare is { IsLost: false })
+        {
+            return spare;
+        }
+
+        spare?.Dispose();
+        return _newTable!();
     }
 
     /// <summary>
@@ -614,9 +636,11 @@ internal sealed class StreamingGroupBatches : ResultBatches
         _table?.Dispose();
         _next?.Dispose();
         _range?.Dispose();
-        (_table, _next, _range) = (null, null, null);
+        _spare?.Dispose();
+        (_table, _next, _range, _spare) = (null, null, null, null);
         _lane?.Dispose();
         _lane = null;
+        _mark.Release();
         Scratch.Return(ref _closed);
         Scratch.Return(ref _open);
         if (_owner is not null)
@@ -771,8 +795,15 @@ internal sealed class StreamMark
 {
     private readonly ColumnShape _key;
     private readonly VortexExtensionRegistry _extensions;
-    private WindowsLeft _windows;
-    private FilterLiteral _least;
+    private readonly WindowsLeft _windows;
+
+    // The least value left at the mark, and the one after the groups closed since, until they are chosen among: each a column
+    // of one value, where every type of key is written alike; or a floor, on a key its zones prove final.
+    private StructStore? _least;
+    private StructStore? _coming;
+    private long _floor;
+    private long _comingFloor;
+    private bool _isFloor;
 
     internal StreamMark(AggregationQuery query, int component)
     {
@@ -789,24 +820,55 @@ internal sealed class StreamMark
     internal long Groups { get; private set; }
 
     /// <summary>
-    /// The least value of the component a group left can hold, once those closed in <paramref name="table"/> are delivered: the
-    /// one its open groups have, or <paramref name="floor"/> on a key its zones prove final.
+    /// Reads the least value of the component a group left can hold, once those closed in <paramref name="table"/> are
+    /// delivered (<see cref="Set"/>): the one its open groups have, or <paramref name="floor"/> on a key its zones prove final.
     /// </summary>
-    internal FilterLiteral LeastLeft(AggregationPartition table, long? floor)
+    internal void Read(AggregationPartition table, long? floor)
     {
         if (floor is { } known)
         {
-            return FilterLiteral.From(known);
+            (_comingFloor, _isFloor) = (known, true);
+            return;
         }
 
-        // Read back from a column of one value, where every type of key is written alike.
-        StructStore store = (StructStore)ColumnStores.Create(
+        _coming ??= (StructStore)ColumnStores.Create(
             VortexTypes.ToDType(VortexSchema.Create([new VortexField("value", _key.Type)]), new DTypeArena()), MemoryAccount.Kept, _extensions);
+        _coming.Truncate(0);
+        table.AppendOpen(_coming.Children[0]);
+    }
+
+    /// <summary>
+    /// Every group closed is as good as delivered, <paramref name="groups"/> of them: those left hold the value last read
+    /// (<see cref="Read"/>) or one after it, and count in <paramref name="windows"/> as they stand.
+    /// </summary>
+    internal void Set(long groups, WindowsLeft windows)
+    {
+        (_least, _coming) = (_coming, _least);
+        _floor = _comingFloor;
+        Groups = groups;
+        _windows.Set(windows);
+    }
+
+    /// <summary>Lets go of the values it holds: no rest is asked for any more.</summary>
+    internal void Release()
+    {
+        _least?.Release();
+        _coming?.Release();
+        (_least, _coming) = (null, null);
+    }
+
+    /// <summary>The least value a group left can hold, as a filter compares it.</summary>
+    private FilterLiteral Least()
+    {
+        if (_isFloor)
+        {
+            return FilterLiteral.From(_floor);
+        }
+
         CanonicalArena arena = new CanonicalArena(4, MemoryAccount.Kept);
         try
         {
-            table.AppendOpen(store.Children[0]);
-            int column = arena.GetNode(store.Build(arena, 1)).GetFieldIndex(0);
+            int column = arena.GetNode(_least!.Build(arena, 1)).GetFieldIndex(0);
             if (_key.Kind == StorageKind.Uuid)
             {
                 int list = EncodedForms.Canonical(arena, ComparisonKernels.Unwrap(arena, column));
@@ -820,19 +882,7 @@ internal sealed class StreamMark
         finally
         {
             arena.Reset();
-            store.Release();
         }
-    }
-
-    /// <summary>
-    /// Every group closed is as good as delivered, <paramref name="groups"/> of them: those left hold
-    /// <paramref name="least"/> or a value after it, and count in <paramref name="windows"/> as they stand.
-    /// </summary>
-    internal void Set(FilterLiteral least, long groups, WindowsLeft windows)
-    {
-        _least = least;
-        Groups = groups;
-        _windows = windows.Copy();
     }
 
     /// <summary>
@@ -860,7 +910,7 @@ internal sealed class StreamMark
         if (Groups > 0)
         {
             // A row belongs to a group left when its value lies at the open ones' or past it, or is null.
-            LiteralExpr bound = Expr.Literal(_least);
+            LiteralExpr bound = Expr.Literal(Least());
             VortexExpr left = descending ? Expr.Le(_key.Field, bound) : Expr.Ge(_key.Field, bound);
             left = _key.Type.IsNullable ? Expr.Or(left, Expr.IsNull(_key.Field)) : left;
             spec = spec with { Filter = spec.Filter is { } filter ? Expr.Logical(true, filter, left) : left };

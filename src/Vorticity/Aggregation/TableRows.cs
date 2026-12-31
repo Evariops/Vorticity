@@ -15,7 +15,7 @@ namespace Vorticity.Aggregating;
 /// </remarks>
 internal sealed class TableRows : IAsyncDisposable
 {
-    private readonly AggregationPartition _table;
+    private AggregationPartition _table;
     private readonly PartLane _lane;
     private AggregationOutcome? _outcome;
 
@@ -39,6 +39,24 @@ internal sealed class TableRows : IAsyncDisposable
         _table = table;
         _lane = lane;
     }
+
+    /// <summary>The rows of <paramref name="table"/>, once those of the last one are over: a stream's, one table after the other.</summary>
+    internal void Again(AggregationPartition table)
+    {
+        _table = table;
+        _read = false;
+        _ahead = 0;
+        _passed = 0;
+    }
+
+    /// <summary>Whether the rows are those of <paramref name="table"/>.</summary>
+    internal bool IsOf(AggregationPartition table) => ReferenceEquals(_table, table);
+
+    /// <summary>
+    /// The table, empty, once every row of it was given, for its stream to go on with (<see cref="AggregationPartition.TryRestart"/>);
+    /// null when it is to be let go of (<see cref="DisposeAsync"/>).
+    /// </summary>
+    internal AggregationPartition? TakeEmptied() => _read && _aside is null && _table.TryRestart() ? _table : null;
 
     /// <summary>
     /// Whether the operators chose among the groups in memory, and ordered them; those that come back from pages were chosen
@@ -185,6 +203,7 @@ internal sealed class TableRows : IAsyncDisposable
         }
 
         _aside?.LetGo(0);
+        _aside = null;
         return ValueTask.CompletedTask;
     }
 

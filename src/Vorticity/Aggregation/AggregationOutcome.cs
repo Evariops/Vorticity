@@ -31,8 +31,7 @@ internal sealed class AggregationOutcome
         _plan = plan;
         _slots = slots;
         Keys = keys;
-        Order = order;
-        Count = count < 0 ? order.Length : count;
+        (Order, Count) = (order, count < 0 ? order.Length : count);
         _chosen = plan.Chosen.Length == 0 ? [] : new ChosenValues[plan.Chosen.Length];
         for (int c = 0; c < _chosen.Length; c++)
         {
@@ -55,10 +54,13 @@ internal sealed class AggregationOutcome
     /// The groups in the order they are given, its first <see cref="Count"/>; the one group of an aggregation without a key.
     /// A block of the pool is longer.
     /// </summary>
-    internal Block<int> Order { get; }
+    internal Block<int> Order { get; private set; }
 
     /// <summary>The groups given: the first ones of <see cref="Order"/>.</summary>
-    internal int Count { get; }
+    internal int Count { get; private set; }
+
+    /// <summary>The stream's table the groups are the closed ones of, which keeps what they are read with; null for any other.</summary>
+    internal AggregationPartition? Stream { get; private init; }
 
     internal GroupKeys? Keys { get; }
 
@@ -85,13 +87,20 @@ internal sealed class AggregationOutcome
         return new AggregationOutcome(plan, slots, keys, order, count) { Room = room, _lent = order };
     }
 
-    /// <summary><paramref name="groups"/> of a table, in that order: those a stream closed.</summary>
+    /// <summary>The groups of <paramref name="stream"/> as it is now, none of them yet (<see cref="Take"/>).</summary>
+    internal static AggregationOutcome Of(AggregationPartition stream) =>
+        new AggregationOutcome(stream.Plan, stream.Slots, stream.Keys, default, 0) { Stream = stream };
+
+    /// <summary>Whether it reads the table its stream has now, rather than one that went to pages since.</summary>
+    internal bool IsCurrent => ReferenceEquals(_slots, Stream!.Slots) && ReferenceEquals(Keys, Stream.Keys);
+
+    /// <summary><paramref name="groups"/> of the stream's table, in that order, the last ones let go of: those it closed.</summary>
     /// <exception cref="VortexMemoryException">The room has no place for them now (<see cref="Paging.Room.IsRefused"/>).</exception>
-    internal static AggregationOutcome Of(AggregationPlan plan, AggregateSlot[] slots, GroupKeys? keys, Room? room, ReadOnlySpan<int> groups)
+    internal void Take(ReadOnlySpan<int> groups, Room? room)
     {
         Block<int> order = Blocks.Rent<int>(room?.Account ?? MemoryAccount.Kept, Math.Max(1, groups.Length));
         groups.CopyTo(order);
-        return new AggregationOutcome(plan, slots, keys, order, groups.Length) { Room = room, _lent = order };
+        (Room, _lent, Order, Count) = (room, order, order, groups.Length);
     }
 
     /// <summary>

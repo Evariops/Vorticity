@@ -331,7 +331,7 @@ public sealed partial class AllocationContractTests
 
     /// <summary>
     /// A group by that streams folds its batches on the thread that reads them, closes the groups a
-    /// batch finishes and keeps the open ones: on a sorted text key and on a composite one, with and
+    /// batch finishes and goes on with the open ones: on a sorted text key and on a composite one, with and
     /// without a filter on its groups, its result read as batches, nothing between its reads.
     /// </summary>
     [Fact]
@@ -350,7 +350,8 @@ public sealed partial class AllocationContractTests
             ("a composite key, a filter on its groups", all, scan => ReadAsync(scan.GroupBy(n => (n.Day, n.Name)).Where(g => g.Count() > 100).Select(g => (g.Key.Day, g.Key.Name, g.Count())).As<DayNameCount>())),
         ];
 
-        List<string> failures = await BetweenReadsAsync(source, sinks);
+        // Its two tables take turns, one read as the other fills: made at its first batches, they serve all the others.
+        List<string> failures = await BetweenReadsAsync(source, sinks, begins: 2);
         Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 
@@ -372,7 +373,7 @@ public sealed partial class AllocationContractTests
     /// read, once warm: the failures, a line each.
     /// </summary>
     private static async Task<List<string>> BetweenReadsAsync<T>(
-        SamplingSource source, (string Sink, Func<Scan<T>> Scan, Func<Scan<T>, Task> Run)[] sinks)
+        SamplingSource source, (string Sink, Func<Scan<T>> Scan, Func<Scan<T>, Task> Run)[] sinks, int begins = 0)
         where T : IVortexRecord<T>
     {
         List<string> failures = [];
@@ -387,12 +388,12 @@ public sealed partial class AllocationContractTests
             // its filter consults; the split after the first one begins at the next read.
             source.Clear();
             await scan().ExplainAsync(analyze: true, TestContext.Current.CancellationToken);
-            int second = source.Count + 1;
+            int second = source.Count + 1 + begins;
 
             source.Clear();
             await run(scan());
             int reads = source.Count;
-            if (reads < second + 3)
+            if (reads < second + 3 - begins)
             {
                 failures.Add($"{sink} read {reads} times, too few to say anything per batch");
                 continue;

@@ -151,11 +151,11 @@ public sealed partial class SharedBudgetTests
     {
         QueryMemoryBudget process = QueryMemoryBudget.Process;
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
-        Assert.True(process.Ceiling.HasRoom(1, laysOut: false));
+        Assert.True(Grants(process, 1));
         long before = process.CeilingBytes;
         LetGo128();
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
-        Assert.True(process.Ceiling.HasRoom(64 * 1024, laysOut: false), $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
+        Assert.True(Grants(process, 64 * 1024), $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
         Assert.True(process.CeilingBytes >= before / 2, $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
     }
 
@@ -174,17 +174,24 @@ public sealed partial class SharedBudgetTests
 
         QueryMemoryBudget process = QueryMemoryBudget.Process;
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
-        Assert.True(process.Ceiling.HasRoom(1, laysOut: false));
+        Assert.True(Grants(process, 1));
         long before = process.CeilingBytes;
         for (int turn = 0; turn < 5; turn++)
         {
             LetGo128();
             GC.Collect(2, GCCollectionMode.Forced, blocking: false);
-            Assert.True(process.Ceiling.HasRoom(64 * 1024, laysOut: false), $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
+            Assert.True(Grants(process, 64 * 1024), $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
             Assert.True(process.CeilingBytes >= before / 2, $"{process.CeilingBytes:N0} bytes left to the queries, {before:N0} before");
         }
 
         GC.KeepAlive(held);
+    }
+
+    /// <summary>Whether <paramref name="process"/> has room for <paramref name="bytes"/>, once it did what it does for who lacks it.</summary>
+    private static bool Grants(QueryMemoryBudget process, long bytes)
+    {
+        process.Ceiling.Relieve(bytes);
+        return process.Ceiling.HasRoom(bytes, laysOut: false);
     }
 
     private static void LetGo128()
@@ -209,11 +216,14 @@ public sealed partial class SharedBudgetTests
     {
         const int Bytes = 64 << 20;
         QueryMemoryBudget process = QueryMemoryBudget.Process;
+
+        // What the tests before left in the pool goes now, and not as this one measures.
+        Blocks.Trim();
         using TestMemory memory = new TestMemory(process);
         Assert.True(Blocks.TryRent(memory.Account, Bytes, out Block<byte> block));
         Blocks.Return(memory.Account, block);
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
-        Assert.True(process.Ceiling.HasRoom(1, laysOut: false));
+        Assert.True(Grants(process, 1));
         long before = process.RestParts.Heap.Rest;
         for (int i = 0; i < 64; i++)
         {
@@ -226,7 +236,7 @@ public sealed partial class SharedBudgetTests
             Blocks.Return(memory.Account, block);
         }
 
-        Assert.True(process.Ceiling.HasRoom(1, laysOut: false));
+        Assert.True(Grants(process, 1));
         long after = process.RestParts.Heap.Rest;
         Assert.True(after <= before + (2L * Bytes), $"{after:N0} bytes the rest's, {before:N0} before: {process.RestParts}");
     }
@@ -240,7 +250,7 @@ public sealed partial class SharedBudgetTests
         QueryMemoryBudget process = QueryMemoryBudget.Process;
         using TestMemory memory = new TestMemory(process);
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
-        Assert.True(process.Ceiling.HasRoom(1, laysOut: false));
+        Assert.True(Grants(process, 1));
         long before = process.RestParts.Heap.Rest;
         Block<byte>[] blocks = new Block<byte>[Count];
         for (int i = 0; i < Count; i++)
@@ -254,7 +264,7 @@ public sealed partial class SharedBudgetTests
         }
 
         Assert.True(ProcessHeap.Kept >= (long)Bytes * Count);
-        Assert.True(process.Ceiling.HasRoom(1, laysOut: false));
+        Assert.True(Grants(process, 1));
         long after = process.RestParts.Heap.Rest;
         Assert.True(after <= before + (4L * Bytes), $"{after:N0} bytes the rest's, {before:N0} before: {process.RestParts}");
     }

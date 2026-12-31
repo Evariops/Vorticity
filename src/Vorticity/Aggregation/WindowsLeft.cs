@@ -54,7 +54,7 @@ internal sealed class WindowsLeft
     /// <summary>The same counts, for groups that may yet be given back.</summary>
     internal WindowsLeft Copy() => new WindowsLeft(this);
 
-    /// <summary>Counts as <paramref name="other"/>, a copy, did.</summary>
+    /// <summary>Counts as <paramref name="other"/>, of the same query, does: a copy, or what one is of.</summary>
     internal void Set(WindowsLeft other)
     {
         other._skips.CopyTo(_skips, 0);

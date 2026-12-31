@@ -36,11 +36,9 @@ public sealed partial class ListKeyAllocationTests
     private static readonly Lazy<Task<string>> Written = new Lazy<Task<string>>(WriteAsync);
 
     /// <summary>
-    /// The axes, at one lane and at four: a list alone, and two lists walked as a key of two parts. A list key never takes
-    /// the core, which only takes a key carried in batches. The ceiling is a warm query's bytes on every thread: the highest
-    /// floor seen and 512 bytes at one lane, rounded up to 512 bytes; and 16 KiB at four, rounded up to 4 KiB, as
-    /// GroupAllocationTests sets those of the lanes alone. Measured on 2026-12-02, M4 Pro, five runs of the class; at one
-    /// lane on 2026-12-29, the lane each question holds as it computes among its bytes.
+    /// The axes, at one lane and at four: a list alone, and two lists walked as a key of two parts. The ceiling is a warm
+    /// query's bytes on every thread: the highest floor seen and 512 bytes at one lane, rounded up to 512 bytes; and 16 KiB
+    /// at four, rounded up to 4 KiB, as GroupAllocationTests sets those of the lanes. Measured on 2026-12-31, a Ryzen 9 7950X.
     /// </summary>
     /// <remarks>
     /// The 512 bytes are what the rest of the process allocates beside one query in two, 280 to 560 bytes: all the queries
@@ -48,17 +46,10 @@ public sealed partial class ListKeyAllocationTests
     /// </remarks>
     private static readonly (string Axis, int Lanes, long Ceiling, Func<VortexFile, Task<long>> Query)[] Axes =
     [
-        ("a stack", 1, 32_256, StacksAsync),
-        ("a stack", 4, 225_280, StacksAsync),
-        ("a stack and its files", 1, 37_376, PairsAsync),
-
-        // The parts of a key of several columns are lent to its merge once the lanes are rebased on them, and no one gives
-        // them back to the pool: the next query rents their tables anew. Two texts lose 1.8 MB a query that way at four
-        // lanes. Two lists lost 7.8 MB, their tables of views among them, until a list key held that table for a batch
-        // alone: 5.2 MB now. The rest is the two lists' tables, of their groups and of their elements, which the merge
-        // keeps; a pool that the tests before held more or less of moves it, so its margin is a core axis's, 256 KiB,
-        // rounded up to 64 KiB.
-        ("a stack and its files", 4, 5_505_024, PairsAsync),
+        ("a stack", 1, 33_792, StacksAsync),
+        ("a stack", 4, 131_072, StacksAsync),
+        ("a stack and its files", 1, 36_864, PairsAsync),
+        ("a stack and its files", 4, 139_264, PairsAsync),
     ];
 
     [Fact]

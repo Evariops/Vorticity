@@ -1234,17 +1234,13 @@ internal sealed class MemoryEngine
             return false;
         }
 
-        if (lane is { IsComputing: true })
-        {
-            // Whatever those it started wait for: it does not wait for them now.
-            return true;
-        }
-
+        // Computing, or about to, it does not wait for the lanes it started.
+        bool isComputing = lane is { IsComputing: true };
         bool waitsByState = false;
-
         foreach (Waiter waiter in CollectionsMarshal.AsSpan(_line))
         {
-            if (waiter.Holder == holder || (lane is null ? waiter.Holder.Work == holder.Work : waiter.IsOf(lane)))
+            bool isOwn = waiter.Holder == holder || (lane is null ? waiter.Holder.Work == holder.Work : waiter.Lane == lane);
+            if (isOwn || (lane is not null && !isComputing && waiter.IsOf(lane)))
             {
                 if (oneDay || asker is not Room || waiter.Holder is Room)
                 {
@@ -1255,7 +1251,7 @@ internal sealed class MemoryEngine
             }
         }
 
-        return oneDay || waitsByState;
+        return oneDay || waitsByState || isComputing;
     }
 
     /// <summary>

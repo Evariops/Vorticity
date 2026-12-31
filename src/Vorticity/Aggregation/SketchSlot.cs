@@ -102,6 +102,9 @@ internal abstract class SketchSlot<TSketch, TFirst, TResult> : AggregateSlot<TRe
     private int _added;
     private TSketch? _halfway;
 
+    // The one the last row was decoded in, empty, for the next.
+    private TSketch? _spare;
+
     /// <param name="most">The first values a group keeps in line.</param>
     /// <param name="limit">The values it keeps before its sketch is made: as many, or up to a cell's (<see cref="ValueCells{T}.Most"/>).</param>
     private protected SketchSlot(int most, int limit) => (_most, _limit) = (most, limit);
@@ -343,9 +346,17 @@ internal abstract class SketchSlot<TSketch, TFirst, TResult> : AggregateSlot<TRe
             }
             else
             {
-                _halfway ??= Decoded(encoded);
+                if (_halfway is null)
+                {
+                    TSketch decoded = _spare ?? Apart();
+                    _spare = null;
+                    Load(decoded, encoded);
+                    _halfway = decoded;
+                }
+
                 sketch.Drain(_halfway);
-                _halfway = null;
+                _halfway.Clear();
+                (_spare, _halfway) = (_halfway, null);
             }
         }
         finally
@@ -372,8 +383,13 @@ internal abstract class SketchSlot<TSketch, TFirst, TResult> : AggregateSlot<TRe
         }
     }
 
-    /// <summary>A sketch of the slot's own, outside its account, of an encoded one: for the moment it takes to merge it.</summary>
-    private protected abstract TSketch Decoded(ReadOnlySpan<byte> encoded);
+    /// <summary>An empty sketch of the slot's own, outside its account: what a row of states is decoded in for the moment it takes to merge it.</summary>
+    private protected abstract TSketch Apart();
+
+    /// <summary>Gives back what a sketch of <see cref="Apart"/>'s holds.</summary>
+    private protected virtual void LetApartGo(TSketch sketch)
+    {
+    }
 
     /// <summary>
     /// Each group's sketch as a table of sketches holds it, a group that keeps its values itself, or none, written as the
@@ -525,6 +541,12 @@ internal abstract class SketchSlot<TSketch, TFirst, TResult> : AggregateSlot<TRe
 
     internal override void Release()
     {
+        if ((_spare ?? _halfway) is { } apart)
+        {
+            LetApartGo(apart);
+            (_spare, _halfway) = (null, null);
+        }
+
         if (_sketches.Length > 0)
         {
             foreach (TSketch? sketch in _sketches.AsSpan(0, Math.Min(_groups, _sketches.Length)))

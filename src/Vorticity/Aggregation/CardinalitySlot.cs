@@ -25,12 +25,7 @@ internal abstract class CardinalitySlot() : SketchSlot<CardinalitySketch, ulong,
     private protected override CardinalitySketch Read(ref SpillReader reader) => CardinalitySketch.Read(ref reader);
 
     /// <inheritdoc/>
-    private protected override CardinalitySketch Decoded(ReadOnlySpan<byte> encoded)
-    {
-        CardinalitySketch sketch = new CardinalitySketch();
-        sketch.MergeEncoded(encoded);
-        return sketch;
-    }
+    private protected override CardinalitySketch Apart() => new CardinalitySketch();
 
     private protected override void AddFirsts(CardinalitySketch sketch, ReadOnlySpan<ulong> firsts) => sketch.AddDistinct(firsts);
 

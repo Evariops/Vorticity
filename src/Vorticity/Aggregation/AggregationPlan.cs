@@ -216,7 +216,7 @@ internal sealed class AggregationPlan
     internal void Ended(Work work)
     {
         LastPeakBytes = Math.Max(LastPeakBytes, work.Peak);
-        LastSpilledBytes += work.File.WrittenBytes;
+        LastSpilledBytes += work.WrittenBytes;
     }
 
     /// <summary>Called with the lanes' partitions once made, before the pass: what a test watches their tables by. Null but in tests.</summary>

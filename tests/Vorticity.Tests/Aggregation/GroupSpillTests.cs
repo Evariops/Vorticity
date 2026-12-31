@@ -576,7 +576,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
                 await writer.CompleteAsync(Ct);
             }
 
-            QueryMemoryBudget budget = Budgets.Of(3L << 20);
+            QueryMemoryBudget budget = Budgets.Of(LeastBudget);
             await using VortexSession session = Session(1, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Aggregation<string?> names = file.Scan<Named>().With(new ScanOptions { BatchRows = 1_024 }).Select(r => r.Name).Distinct();
@@ -1034,13 +1034,16 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         return rows.GroupBy(r => r.Name).ToDictionary(g => g.Key, g => new NameTotal(g.Key, g.Count(), g.Sum(r => r.Value)));
     });
 
+    /// <summary>The least budget a session takes: a share of a small result is under it.</summary>
+    private const long LeastBudget = 4L << 20;
+
     /// <summary>The peak of <see cref="Names"/> at one lane, measured once for the class.</summary>
     private static Task<long> NamesPeakAsync(string path) => SharedAsync("peak of names", () => PeakAsync<NameTotal>(path, Names));
 
     /// <summary>
     /// The query under a budget of <paramref name="percent"/> of its result, at <paramref name="degree"/>:
     /// every group's answer, written to the scratch under half and a tenth of it, nothing at one lane under
-    /// twice it; the ceiling never passed, nothing held and no file left after. <paramref name="name"/> names the query, whose
+    /// twice it; at one lane half may do, when what it held at most was a table and the smaller one it grew from; the ceiling never passed, nothing held and no file left after. <paramref name="name"/> names the query, whose
     /// peak the rows of a theory share.
     /// </summary>
     private static async Task ExactAsync<TResult, TKey>(
@@ -1053,7 +1056,7 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
         try
         {
             long result = await SharedAsync($"peak of {name}", () => PeakAsync<TResult>(path, query));
-            QueryMemoryBudget budget = Budgets.Of(result / 100 * percent);
+            QueryMemoryBudget budget = Budgets.Of(Math.Max(LeastBudget, result / 100 * percent));
             await using VortexSession session = Session(degree, budget, scratch);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation grouped = query(file);
@@ -1070,11 +1073,11 @@ public sealed partial class GroupSpillTests : IClassFixture<GroupSpillTests.Shar
             }
 
             long written = grouped.Plan.LastSpilledBytes;
-            if (percent <= 50)
+            if (percent <= (degree == 1 ? 25 : 50))
             {
                 Assert.True(written > 0, $"no page written under {budget.CeilingBytes:N0} bytes of {result:N0}");
             }
-            else if (degree == 1)
+            else if (degree == 1 && percent > 100)
             {
                 Assert.Equal(0, written);
             }
