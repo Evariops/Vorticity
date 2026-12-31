@@ -399,13 +399,17 @@ public sealed class QueryMemoryBudget
     private bool PassesLimit() => _heap!.InUse + ProcessHeap.Coming > HeapLimit();
 
     /// <summary>
-    /// Whether the blocks about to be allocated may bring what the collector holds committed within a sixteenth of its limit,
-    /// where a collection may take it back from.
+    /// Whether the blocks about to be allocated may bring what the collector holds committed within a sixteenth of its limit, or
+    /// what it takes before it runs by itself, where a collection may take it back from.
     /// </summary>
+    /// <remarks>
+    /// A large region it emptied stays committed, and serves no small object: 118 MiB in use of 150 were 147 committed, and an object
+    /// of a few bytes ended the process. The larger the processor's cache, the later the collector would have run by itself.
+    /// </remarks>
     private bool NearsHeapLimit()
     {
         long limit = VortexMemory.CollectorBytes;
-        return _heap!.MostCommitted > limit - (limit / 16) && _heap.Spared + _heap.AllocatedSince >= limit / 16;
+        return _heap!.MostCommitted > limit - Math.Max(limit / 16, Math.Min(limit / 2, Regions.WorkingBytes)) && _heap.Spared + _heap.AllocatedSince >= limit / 16;
     }
 
     /// <summary>
@@ -641,19 +645,20 @@ public sealed class QueryMemoryBudget
     private static long HeapLimit()
     {
         long collector = VortexMemory.CollectorBytes;
-        return Math.Min(ProcessLimit(), Math.Max(collector / 2, WorkLimit(collector, Regions.LargeBytes)));
+        return Math.Min(ProcessLimit(), Math.Max(collector / 2, WorkLimit(collector, Regions.WorkingBytes)));
     }
 
     /// <summary>
-    /// What a collector that may commit <paramref name="collector"/> bytes, by large regions of <paramref name="region"/>, leaves in
-    /// use: all but an eighth, or but a region.
+    /// What a collector that may commit <paramref name="collector"/> bytes leaves in use, <paramref name="working"/> of which it takes
+    /// past that before it collects (<see cref="Regions.WorkingBytes"/>): all but those, or but an eighth.
     /// </summary>
     /// <remarks>
     /// It commits by regions, one an age of small objects at least, and what the large arrays leave free in theirs serves no small
     /// object. With an eighth alone, a heap held to 150 MiB had 131 in use and 147 committed, and refused an object of a few bytes,
-    /// which nothing recovers from.
+    /// which nothing recovers from. Nor with a region alone where the processor's cache is large: 208 MiB in use of 240, and 48 the
+    /// collector would let the youngest objects take before it ran.
     /// </remarks>
-    internal static long WorkLimit(long collector, long region) => collector - Math.Max(collector / 8, region);
+    internal static long WorkLimit(long collector, long working) => collector - Math.Max(collector / 8, working);
 
     /// <summary>
     /// The process's ceiling: what its limit leaves past the rest of its memory. Read again once a millisecond at most, since
