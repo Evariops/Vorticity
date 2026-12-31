@@ -25,8 +25,8 @@ namespace Vorticity.Dataset;
 /// <remarks>
 /// <para>
 /// A dataset with neither a partition nor a key writes the rows as they come into one object, as a file's writer would.
-/// Otherwise each partition's rows wait in a store of their own, in memory reserved from the session's budget, and once
-/// the stores pass the bytes an append holds, or the budget refuses them more, the largest partition's rows are written:
+/// Otherwise each partition's rows wait in a store of their own, in memory counted in the session's budget, and once
+/// the stores pass the bytes an append holds, or there is no room for more, the largest partition's rows are written:
 /// their keys row-encoded, their places sorted by them, rows of one key in the order they came, then the rows gathered in
 /// that order a batch at a time. Each such object carries its table of contents, the sparse index of its key and the
 /// geometry of its chunks, and an object dictionary for each column it costs less than a dictionary a chunk; the synopses

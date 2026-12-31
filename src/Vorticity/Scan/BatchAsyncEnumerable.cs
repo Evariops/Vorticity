@@ -4527,7 +4527,7 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
         internal bool Running { get; set; }
 
         // What follows is kept with what a lane of a scan whose consumer takes batches over keeps (LaneHand): only such a
-        // consumer reserves its memory, and a scan of any other pays nothing for it.
+        // consumer waits for its memory, and a scan of any other pays nothing for it.
 
         /// <summary>
         /// Whether the split was left to the consumer, its batch reset, short of room or met by a chunk another lane

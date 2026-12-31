@@ -5,8 +5,8 @@ using Vorticity.Execution;
 namespace Vorticity.Paging;
 
 /// <summary>
-/// The bytes every spill of the process wrote to its scratch, the core's and the lanes': past a tenth
-/// of the free space their directories leave, a spill fails rather than fill the disk.
+/// The bytes the works of the process wrote to their scratch: past what leaves a tenth of the free space of its directory, a
+/// write fails rather than fill the disk.
 /// </summary>
 internal static class DiskSpace
 {

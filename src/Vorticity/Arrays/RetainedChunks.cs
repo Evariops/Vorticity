@@ -120,7 +120,7 @@ internal class RetainedChunks : IDisposable
     /// <summary>
     /// Whether a context that meets a chunk another context is decoding has its split run again once that decode is
     /// published (<see cref="ChunkBusyException"/>), rather than decode the chunk too into an entry of its own: what a scan
-    /// whose consumer reserves its memory asks, a compaction's input (<see cref="Awaited"/>). Lanes that reached a chunk at
+    /// whose consumer waits for its memory asks, a compaction's input (<see cref="Awaited"/>). Lanes that reached a chunk at
     /// once each held what a read of it decodes whole: of six inputs of 18 MiB open, the two a merge drained on thirteen
     /// lanes held 72 and 60 MiB (2026-11-21).
     /// </summary>
@@ -1034,7 +1034,7 @@ internal sealed class RetainedChunkPool : IHeldMemory
 
     /// <summary>
     /// The pool the scans of the process share: a holder of the registry of kept memory, whose entries no scan took since
-    /// its last turn go, and all of them when a reservation needs room. Outside it, under a low limit, they never came back.
+    /// its last turn go, and all of them when the work needs room. Outside it, under a low limit, they never came back.
     /// </summary>
     internal static RetainedChunkPool Shared { get; } = new RetainedChunkPool(256, 4096, held: true);
 
@@ -1044,7 +1044,7 @@ internal sealed class RetainedChunkPool : IHeldMemory
     /// <summary>Nothing counted: an entry's arena gave its blocks back with its reset, and its tables are a few kilobytes, which the rest reads.</summary>
     public long HeldBytes => 0;
 
-    /// <summary>Lets go of every entry when a reservation needs room: they rebuild without a request, as blocks do.</summary>
+    /// <summary>Lets go of every entry when the work needs room: they rebuild without a request, as blocks do.</summary>
     public long GiveBack(KeptKind kind, long bytes)
     {
         if (kind == KeptKind.Blocks)

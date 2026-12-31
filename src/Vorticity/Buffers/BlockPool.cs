@@ -37,7 +37,7 @@ namespace Vorticity.Buffers;
 /// The process's pool keeps every block given back, with no count or budget of its own: it never keeps more than
 /// was rented at once, and the registry of kept memory (<see cref="HeldMemory"/>) takes back what it keeps above its
 /// floor. It lets go of the blocks that sat parked since it was last asked, after each collection of the oldest
-/// generation and at each turn of the registry's slow timer; everything above its floor when a reservation needs the
+/// generation and at each turn of the registry's slow timer; everything above its floor when the work needs the
 /// room or the machine's memory load is high. A pool made with a count per class keeps that count, and never goes
 /// below it unless trimmed.
 /// </para>

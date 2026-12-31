@@ -71,7 +71,7 @@ internal interface IHeldMemory
 /// the one before: under pressure the collector runs more often, and the pool empties faster. At each turn of a slow
 /// timer, every holder does the same, caches included: an idle process neither allocates nor collects, and its kept
 /// memory goes down to its floors within two turns, then leaves the process with a collection asked for at the next
-/// (<see cref="HeapAtRest"/>). And when a reservation needs room, or the machine's memory load is
+/// (<see cref="HeapAtRest"/>). And when the work needs room, or the machine's memory load is
 /// high at a collection, everything above the floors goes, in the order of the kinds.
 /// </para>
 /// </remarks>
@@ -127,7 +127,7 @@ internal static class HeldMemory
         }
 
         // A cache counts what it lets go, whose blocks are not counted again. The contexts and the arenas kept for the next
-        // scan count nothing of theirs: asked after the pool, they left it 6 MB for a reservation that lacked them.
+        // scan count nothing of theirs: asked after the pool, they left it 6 MB for a request that lacked them.
         if (cachesGave || given < bytes)
         {
             long blocks = 0;

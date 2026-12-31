@@ -937,8 +937,8 @@ internal static class GroupSort
 
     /// <summary>
     /// Orders <paramref name="positions"/>, of which the first <paramref name="keep"/> at most are
-    /// wanted; returns how many it holds in order. Its scratch is reserved under the query's
-    /// <paramref name="account"/>, when it has one.
+    /// wanted; returns how many it holds in order. Its scratch is counted in the query's
+    /// <paramref name="account"/>.
     /// </summary>
     internal static int Sort(Block<int> positions, int count, ChainOrder order, long keep, MemoryAccount account, CancellationToken cancellationToken)
     {

@@ -32,7 +32,7 @@ public sealed partial class WorkCounterTests
         "count and sum by 10^3 values: result 1501672601, rows 300000, lanes 1, lane groups 1000, arrays 3 of 53248 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 3145728 B",
         "count and sum by 10^5 values: result 1501672601, rows 300000, lanes 1, lane groups 95013, arrays 23 of 6062016 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 8388608 B",
         "count and sum by 10^6 values: result 1501672601, rows 300000, lanes 1, lane groups 259343, arrays 36 of 13352896 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 14680064 B",
-        "count and sum by an ordered key: result 1501672601, rows 300000, lanes 1, lane groups 1, arrays 53 of 3064128 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 6291456 B",
+        "count and sum by an ordered key: result 1501672601, rows 300000, lanes 1, lane groups 1, arrays 38 of 2637888 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 6291456 B",
         "count and sum by a strided long: result 1501672601, rows 300000, lanes 1, lane groups 259147, arrays 79 of 32262096 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 22020096 B",
         "distinct count by 10^5 values: result 299955, rows 300000, lanes 1, lane groups 95013, arrays 69 of 30391840 B, copied 8388352 B, blocks 0/0/4, merge 0 parts 0 entries, peak 22020096 B",
         "distinct values of 10^6: result 129508936719, rows 300000, lanes 1, lane groups 259343, arrays 34 of 6275008 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 7340032 B",
@@ -40,7 +40,7 @@ public sealed partial class WorkCounterTests
         "count by a text and an int: result 200000, rows 200000, lanes 1, lane groups 196058, arrays 92 of 19791168 B, copied 3930816 B, blocks 0/0/0, merge 0 parts 0 entries, peak 14680064 B",
         "count by a name, each once then all again: result 200000, rows 200000, lanes 1, lane groups 100000, arrays 72 of 12562368 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 10485760 B",
         "least and greatest text by 10^3 values: result 56000, rows 200000, lanes 1, lane groups 1000, arrays 22 of 172032 B, copied 0 B, blocks 0/0/13, merge 0 parts 0 entries, peak 2097152 B",
-        "distinct users by day: result 299552, rows 300000, lanes 1, lane groups 1, arrays 921 of 6633232 B, copied 24 B, blocks 4/0/0, merge 0 parts 0 entries, peak 5242880 B",
+        "distinct users by day: result 299552, rows 300000, lanes 1, lane groups 1, arrays 919 of 6633152 B, copied 24 B, blocks 4/0/0, merge 0 parts 0 entries, peak 5242880 B",
     ];
 
     [Fact]

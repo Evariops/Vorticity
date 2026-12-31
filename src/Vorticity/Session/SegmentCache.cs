@@ -41,7 +41,7 @@ namespace Vorticity;
 /// </para>
 /// <para>
 /// What it holds is memory kept: the registry of kept memory takes back what it holds above its floor, the oldest
-/// segments first, when a reservation needs the room, and at each turn of its slow timer the segments no scan read
+/// segments first, when the work needs the room, and at each turn of its slow timer the segments no scan read
 /// since the turn before.
 /// </para>
 /// </remarks>

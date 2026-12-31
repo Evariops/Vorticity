@@ -118,7 +118,7 @@ internal sealed class ScanSegments : IDisposable
     /// <summary>
     /// <see cref="Claim(SegmentRequestSet, long, SegmentWaiter?, ReadOnlySpan{SegmentSpec}, ReadOnlySpan{long})"/>, which
     /// says in <paramref name="claimed"/> the bytes of the segments this call claimed for the batch, its own and those it
-    /// reads along: what the batch is about to read, as the file's footer says it, for a scan that reserves a read's
+    /// reads along: what the batch is about to read, as the file's footer says it, for a scan that asks for a read's
     /// bytes before it makes it.
     /// </summary>
     internal bool Claim(

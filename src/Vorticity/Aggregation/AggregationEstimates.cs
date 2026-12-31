@@ -562,7 +562,7 @@ internal sealed class EstimateRun
     }
 
     // The bytes of the sums' entries the batch being folded added, held once its rows are summed: an entry at a time, a
-    // hundred million entries were as many reservations, each a fence.
+    // hundred million entries were as many counts, each a fence.
     private long _newSums;
 
     /// <summary>

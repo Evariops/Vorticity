@@ -21,10 +21,10 @@ public sealed record MemoryReport
     /// <summary>The limit the process is held to: the collector's, the container's or the one the host set (<see cref="VortexMemory"/>), less a margin.</summary>
     public long LimitBytes { get; init; }
 
-    /// <summary>What the reservations of every question and job may reach now: the limit, less the rest of the process.</summary>
+    /// <summary>What the questions and the jobs may hold now, together: the limit, less the rest of the process.</summary>
     public long CeilingBytes { get; init; }
 
-    /// <summary>What the questions and the jobs reserved, every budget's together.</summary>
+    /// <summary>What the questions and the jobs hold, every budget's together.</summary>
     public long ReservedBytes { get; init; }
 
     /// <summary>The bytes of the blocks in use: rented out of the pool and not given back yet.</summary>

@@ -32,7 +32,7 @@ namespace Vorticity.Buffers;
 /// The pool frees nothing: it lets go, and the collector takes. It keeps every block given back, and the registry of
 /// kept memory (<see cref="HeldMemory"/>) takes back what it keeps above its floors: after each collection of the
 /// oldest generation and at each turn of the registry's slow timer, the blocks of each class that sat kept since the
-/// time before; everything above the floors when a reservation needs the room or the machine's memory load is high.
+/// time before; everything above the floors when the work needs the room or the machine's memory load is high.
 /// </para>
 /// </remarks>
 internal static class Blocks

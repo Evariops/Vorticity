@@ -724,8 +724,7 @@ Past 256 runs a group keeps one span of rows and is read again, so rows in no or
 
 The state is 120 bytes a group for floats and 96 for integers, and 52 bytes a run closed beyond the
 first, in the slot's own arrays, which go to pages and come back as every state does. A plan that holds a growth
-waits for the end of its pass (no group streams), keeps its groups off the core, whose records hold no
-state of a variable size, numbers its rows, and takes no parts and no estimate. Where a group's rows
+waits for the end of its pass (no group streams), numbers its rows, and takes no parts and no estimate. Where a group's rows
 come side by side, a range of them is folded a stretch at a time: the points that each come at or after
 the one before them, order and value, found four a vector, move the run's last point and nothing else.
 

@@ -19,7 +19,7 @@ namespace Vorticity;
 /// it keeps for want of room.
 /// </para>
 /// <para>
-/// What the pools keep is no part of the rest either. A reservation it covers takes it as it is, and one it does not has the
+/// What the pools keep is no part of the rest either. A request it covers takes it as it is, and one it does not has the
 /// pools let go of as much before they allocate (<see cref="QueryMemoryBudget.MakeWay"/>): counted as taken, half the memory
 /// of a process was lost to the questions once the pools had grown to the other half.
 /// </para>

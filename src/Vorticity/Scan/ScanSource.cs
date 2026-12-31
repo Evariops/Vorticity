@@ -98,7 +98,7 @@ internal sealed record ScanSpec
     /// <summary>
     /// The splits a scan of one lane reads ahead while it decodes one, over a source whose read is a
     /// round trip, 0 for none: an aggregation's lanes, which decode nothing ahead and read every split they
-    /// are given, so that no read ahead is wasted, as many as their admission reserved. Null for a scan no admission granted
+    /// are given, so that no read ahead is wasted, as many as the pass gave them. Null for a scan no pass gave
     /// any, a read of rows, whose source decides what it reads ahead itself.
     /// </summary>
     internal int? ReadAhead { get; init; }

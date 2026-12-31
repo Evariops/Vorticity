@@ -44,9 +44,10 @@ internal sealed class TableRows : IAsyncDisposable
     internal void Again(AggregationPartition table)
     {
         _table = table;
+        _outcome = null;
+        (_groups, _count, _given) = (default, 0, 0);
+        (_ahead, _passed) = (0, 0);
         _read = false;
-        _ahead = 0;
-        _passed = 0;
     }
 
     /// <summary>Whether the rows are those of <paramref name="table"/>.</summary>

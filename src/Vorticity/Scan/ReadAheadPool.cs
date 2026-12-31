@@ -9,7 +9,7 @@ namespace Vorticity.Scanning;
 /// <summary>
 /// The splits the lanes of an aggregation's pass read ahead past their own share, given up by the lanes whose ranges are all
 /// read: a lane's scan of a long range takes them while it reads, and gives them back as its reads land. Each lane was
-/// granted its share of what the pass reserved, two splits at 32 lanes, and kept it to the end: the last long piece of a
+/// granted its share of what the pass may read ahead, two splits at 32 lanes, and kept it to the end: the last long piece of a
 /// pass read its splits two at a time while the others' share lay idle, the 99th percentile per service over S1's last
 /// quarter of an hour (QP-6) at the S3 profile 570 ms of round trips one after another.
 /// </summary>

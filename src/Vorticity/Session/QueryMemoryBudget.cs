@@ -36,7 +36,7 @@ public sealed class QueryMemoryBudget
 
     /// <summary>
     /// The share of a container's limit, one in this many, the process keeps as a margin: what the container uses past
-    /// its last reading, a timer's period at most. What no reservation and no holder of kept memory counted grew by 155 MiB
+    /// its last reading, a timer's period at most. What no work and no holder of kept memory counted grew by 155 MiB
     /// in a second at most, while a backlog compacted under 2 GiB, whose eighth is 256 MiB, and by 150 MiB under 4 GiB
     /// (measured 2026-11-16).
     /// </summary>
@@ -142,7 +142,7 @@ public sealed class QueryMemoryBudget
     }
 
     /// <summary>
-    /// Reads the process's memory now, and starts the timer that reads it again off the threads that reserve, once. Made with
+    /// Reads the process's memory now, and starts the timer that reads it again off the threads that take memory, once. Made with
     /// no flow of the thread that starts it: its locals are no business of the timer's.
     /// </summary>
     private void Watch()
@@ -319,7 +319,7 @@ public sealed class QueryMemoryBudget
 
     /// <summary>
     /// Whether the process has room for a new slab of <paramref name="span"/> bytes, of which <paramref name="piece"/> are
-    /// reserved, beside all it reserved and what the slabs hold free. Asked under the gate that makes slabs one at a time,
+    /// counted, beside all its work holds and what the slabs hold free. Asked under the gate that makes slabs one at a time,
     /// before the slab is made.
     /// </summary>
     internal static bool SlabRoom(long span, long piece)
@@ -512,8 +512,8 @@ public sealed class QueryMemoryBudget
 
         if (!_collecting.TryEnter())
         {
-            // Reserved against the ceiling past what lived at the last full collection, as if the collection would take all
-            // the heap grew by since, eight queries under a heap held to 512 MiB reserved 276 MiB beside 235 MiB the
+            // Counted against the ceiling past what lived at the last full collection, as if the collection would take all
+            // the heap grew by since, eight queries under a heap held to 512 MiB took 276 MiB beside 235 MiB the
             // collection found live, and the heap ran out (2026-11-16). The lock is taken once the collection under way
             // ended, and let go at once.
             _collecting.Enter();
@@ -548,13 +548,13 @@ public sealed class QueryMemoryBudget
 
     /// <summary>
     /// The full collection that hands back what the heap of a process at rest holds for nothing (<see cref="HeapAtRest"/>);
-    /// none when one is under way for a reservation, which does the same.
+    /// none when one is under way for the work's room, which does the same.
     /// </summary>
     internal void CollectAtRest() => CollectUnlessUnderWay(GCCollectionMode.Aggressive, blocking: true);
 
     /// <summary>
     /// The full collection in the background that tells what lives in the heap of a process that came to rest
-    /// (<see cref="HeapAtRest"/>), read once it is done; none when one is under way for a reservation, which tells it too.
+    /// (<see cref="HeapAtRest"/>), read once it is done; none when one is under way for the work's room, which tells it too.
     /// </summary>
     internal void CollectToKnow() => CollectUnlessUnderWay(GCCollectionMode.Forced, blocking: false);
 

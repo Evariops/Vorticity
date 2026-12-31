@@ -817,7 +817,7 @@ public sealed partial class VortexFileWriter
         long raised = 0;
         while (width < most)
         {
-            // The leaves past those listed lay out nothing, and take a lane without a reservation.
+            // The leaves past those listed lay out nothing, and take a lane with nothing lent for them.
             long each = width < listed ? largest[width] : 0;
             if (each != 0 && _memory.Raise(each) == 0)
             {

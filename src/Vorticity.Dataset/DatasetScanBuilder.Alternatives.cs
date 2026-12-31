@@ -156,7 +156,7 @@ internal sealed partial class DatasetScanBuilder
     /// fill, and the units, each made again for an object (<see cref="Planned.Of"/>), which a question of 512 objects made
     /// anew at 225 bytes each. A process keeps one shelf a processor at most, each of <see cref="KeptUnits"/> units, some
     /// 230 KB, and a list of <see cref="KeptUnits"/> times four, as memory the registry of kept memory asks back: those no
-    /// question took since its last turn, and all of them when a reservation needs the room.
+    /// question took since its last turn, and all of them when the work needs the room.
     /// </summary>
     private sealed class UnitShelf
     {

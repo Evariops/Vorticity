@@ -72,7 +72,7 @@ internal struct WideKeyTable<TValue>
     {
     }
 
-    /// <summary>A table that rents its blocks under a query's account and gives them back as it grows: a sub-table of the core.</summary>
+    /// <summary>A table that rents its blocks under a query's account and gives them back as it grows.</summary>
     internal WideKeyTable(TableArrays account)
         : this() => _account = account;
 

@@ -445,7 +445,8 @@ public sealed class PathAllocationTests
         // Vortex 0.99.0 registers 50: vortex.binned, vortex.fixed_size_binary, vortex.piecewise-sequence, vortex.pivco and the
         // three vortex.patched ids joined, the open's two tables 72 bytes more, the file's again (2026-12-28).
         // A scan of no question is a work of its own under the session's budget, with the room its lane decodes in and what
-        // gives both back when its reader forgets to: 560 bytes on each of these axes, once a scan (2026-12-31).
+        // gives both back when its reader forgets to, once a scan. The four ceilings below are what a Ryzen 9 7950X measured,
+        // which reads some 200 bytes past the runner on these files (2026-12-31).
         ("scan, fastlanes.delta", "encodings/fastlanes_delta", 3_760, FullScan),
         // The page sizes are read in place from the node's metadata rather than into a list a
         // chunk, and the chunk metadata with its ANS tables and the latent states are kept from one

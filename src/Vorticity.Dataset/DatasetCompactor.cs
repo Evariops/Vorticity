@@ -2528,7 +2528,7 @@ internal static partial class DatasetCompactor
         private const int Most = 32;
 
         // Kept as memory the registry of kept memory asks back, their blocks given back to the pool as they go: those no job
-        // took since its last turn, and all of them when a reservation needs the room.
+        // took since its last turn, and all of them when the work needs the room.
         private static readonly Vorticity.Buffers.KeptObjects<PathCensus> Kept =
             new Vorticity.Buffers.KeptObjects<PathCensus>("censuses", Most, bytesEach: 0, static census => census.Release());
 

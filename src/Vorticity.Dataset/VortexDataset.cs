@@ -346,9 +346,8 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     /// (<see cref="JobCommitted"/>); 0 before any.
     /// </summary>
     /// <remarks>
-    /// What is left of the narrowing a job refused a block went through, for the one part of a job that does not reserve
-    /// what it takes yet, its writer: a bound it gathers within, searched by halves, never a price. A job's inputs
-    /// reserve, and are narrowed by nothing.
+    /// For the one part of a job that cannot stop in the middle of what it does, its writer: a bound it gathers within,
+    /// searched by halves, never a price. A job's inputs wait for their memory, and are narrowed by nothing.
     /// </remarks>
     internal int JobGatherHalvings => Volatile.Read(ref _jobGatherHalvings);
 
@@ -392,7 +391,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
     /// <summary>
     /// What the scan of the object <paramref name="key"/> held open besides its batches in a job of the handle that ended
-    /// short of room, reserved as the job read it in the object's file and taken, when that is more than the handle
+    /// short of room, as the job read it in the object's file, when that is more than the handle
     /// counted it at; 0 for none. A plan counts the object at that when it is more than its entry says
     /// (<see cref="DatasetCompactor.OpenBytes"/>).
     /// </summary>
