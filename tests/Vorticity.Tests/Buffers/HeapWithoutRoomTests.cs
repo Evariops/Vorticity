@@ -43,17 +43,24 @@ public sealed partial class HeapWithoutRoomTests
 
     /// <summary>
     /// A process held to a small limit, as in a small container: its questions go to disk and answer, on every lane it is given, where
-    /// the tables filled the heap to its last region and the runtime ended the process.
+    /// the tables filled the heap to its last region and the runtime ended the process. Whatever the processor's cache, by which the
+    /// collector sets what the <paramref name="youngest"/> objects take before it runs: 48 MiB here.
     /// </summary>
     [Theory]
-    [InlineData("200m", "4")]
-    [InlineData("320m", "4")]
-    public async Task AProcessHeldToASmallLimitAnswers(string limit, string lanes)
+    [InlineData("200m", "4", null)]
+    [InlineData("320m", "4", null)]
+    [InlineData("320m", "4", "0x3000000")]
+    public async Task AProcessHeldToASmallLimitAnswers(string limit, string lanes, string? youngest)
     {
         ProcessStartInfo start = HostProcess.Alone(typeof(HeapWithoutRoomTests), nameof(AGroupByOfManyTextsAnswersWithinTheLimit));
         start.Environment["DOTNET_gcServer"] = "0";
         start.Environment[VortexMemory.LimitVariable] = limit;
         start.Environment[Child] = lanes;
+        if (youngest is not null)
+        {
+            start.Environment["DOTNET_GCgen0size"] = youngest;
+        }
+
         using Process process = Process.Start(start)!;
         Task<string> output = process.StandardOutput.ReadToEndAsync(Ct);
         Task<string> errors = process.StandardError.ReadToEndAsync(Ct);
@@ -116,15 +123,16 @@ public sealed partial class HeapWithoutRoomTests
     [VortexRecord]
     public partial record struct Named(string Name, long Value);
 
-    /// <summary>A collector that may commit little leaves one of its large regions out of use, more than an eighth of it.</summary>
+    /// <summary>A collector that may commit little leaves out of use what it takes before it runs, more than an eighth of it.</summary>
     [Theory]
     [InlineData(1024, 32, 896)]
     [InlineData(256, 32, 224)]
     [InlineData(150, 32, 118)]
     [InlineData(150, 8, 131)]
-    public void ASmallHeapKeepsARegionForItsSmallObjects(int collector, int region, int expected)
+    [InlineData(240, 64, 176)]
+    public void ASmallHeapKeepsRoomForItsSmallObjects(int collector, int working, int expected)
     {
-        long left = QueryMemoryBudget.WorkLimit((long)collector * Mib, region * Mib);
+        long left = QueryMemoryBudget.WorkLimit((long)collector * Mib, (long)working * Mib);
         Assert.Equal(expected, left / Mib);
     }
 
