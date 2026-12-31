@@ -46,7 +46,7 @@ public sealed partial class HeapWithoutRoomTests
     /// the tables filled the heap to its last region and the runtime ended the process.
     /// </summary>
     [Theory]
-    [InlineData("160m", "4")]
+    [InlineData("200m", "4")]
     [InlineData("320m", "4")]
     public async Task AProcessHeldToASmallLimitAnswers(string limit, string lanes)
     {

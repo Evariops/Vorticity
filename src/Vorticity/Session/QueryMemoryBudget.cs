@@ -329,7 +329,7 @@ public sealed class QueryMemoryBudget
     internal static long BesideHeap(long used, long committed, long resident) => Math.Max(0, used - Math.Min(committed, resident));
 
     /// <summary>The slabs a process's limit is to have room for, for one to be made.</summary>
-    private const int LeastSlabs = 16;
+    private const int LeastSlabs = 8;
 
     /// <summary>
     /// Whether the process has room for a new slab of <paramref name="span"/> bytes, of which <paramref name="piece"/> are
@@ -339,8 +339,9 @@ public sealed class QueryMemoryBudget
     /// </summary>
     internal static bool SlabRoom(long span, long piece)
     {
-        long limit = ProcessLimit();
-        if (span > limit / LeastSlabs)
+        // A block of more than half a slab is a piece of one of twice its size, or refused.
+        long limit = HeapLimit();
+        if (span > limit / LeastSlabs && piece <= Slabs.SpanBytes / 2)
         {
             return false;
         }
@@ -395,7 +396,7 @@ public sealed class QueryMemoryBudget
     }
 
     /// <summary>Whether the heap passes the process's limit with the blocks about to be allocated.</summary>
-    private bool PassesLimit() => _heap!.InUse + ProcessHeap.Coming > ProcessLimit();
+    private bool PassesLimit() => _heap!.InUse + ProcessHeap.Coming > HeapLimit();
 
     /// <summary>
     /// Whether the blocks about to be allocated may bring what the collector holds committed within a sixteenth of its limit,
@@ -433,7 +434,7 @@ public sealed class QueryMemoryBudget
     private void LetPoolsGo()
     {
         _heap!.HoldToHeap();
-        long limit = ProcessLimit();
+        long limit = HeapLimit();
         long worth = limit / 16;
         long over = _heap.InUse + ProcessHeap.Coming - limit - _heap.Read().Pending;
         if (over > 0)
@@ -465,10 +466,15 @@ public sealed class QueryMemoryBudget
     /// collector counts them with the rest of its heap. A sixteenth of the limit at least: whatever else fills the
     /// heap, one work at a time gets on.
     /// </summary>
+    /// <remarks>
+    /// Within what the collector can use of its regions too (<see cref="HeapLimit"/>), beside the rest of the heap alone: what the
+    /// process holds outside it takes none of them.
+    /// </remarks>
     private long Available()
     {
         long limit = ProcessLimit();
-        return Math.Max(limit / 16, limit - RestBytes);
+        long heap = _heap!.Read().Rest;
+        return Math.Max(limit / 16, Math.Min(limit - BesideBytes, HeapLimit()) - heap);
     }
 
     /// <summary>
@@ -612,14 +618,14 @@ public sealed class QueryMemoryBudget
 
     /// <summary>
     /// The process's limit, less a margin for what the collector needs to work: an eighth of the
-    /// collector's limit, one of its large regions at least (<see cref="WorkLimit"/>), and in a container, read again as it runs, an eighth of the container's when
+    /// collector's limit, and in a container, read again as it runs, an eighth of the container's when
     /// that is less, the container's use being measured rather than modelled. A limit the host set is
     /// taken as a container's is (<see cref="VortexMemory"/>).
     /// </summary>
     internal static long ProcessLimit()
     {
         long collector = VortexMemory.CollectorBytes;
-        long limit = WorkLimit(collector, Regions.LargeBytes);
+        long limit = collector - (collector / 8);
         if (Volatile.Read(ref s_reading) is { } container)
         {
             limit = Math.Min(limit, container.Limit - (container.Limit / ContainerMarginShare));
@@ -630,6 +636,13 @@ public sealed class QueryMemoryBudget
 
     /// <summary>The least the process's limit leaves the work and the rest, where the collector has twice as much.</summary>
     private const long LeastLimit = 64L << 20;
+
+    /// <summary>What the process's heap may have in use: the process's limit, and what its collector can use of its regions (<see cref="WorkLimit"/>).</summary>
+    private static long HeapLimit()
+    {
+        long collector = VortexMemory.CollectorBytes;
+        return Math.Min(ProcessLimit(), Math.Max(collector / 2, WorkLimit(collector, Regions.LargeBytes)));
+    }
 
     /// <summary>
     /// What a collector that may commit <paramref name="collector"/> bytes, by large regions of <paramref name="region"/>, leaves in
