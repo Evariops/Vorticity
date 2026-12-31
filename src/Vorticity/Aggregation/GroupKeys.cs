@@ -330,6 +330,12 @@ internal abstract class GroupKeys
     /// <summary>Reads as many keys as <paramref name="groups"/> holds, written by <see cref="WriteKeys"/>, each one's group here into it, added when new.</summary>
     internal virtual void ReadKeys(ref SpillReader reader, Span<int> groups) => throw NotSpilled();
 
+    /// <summary>
+    /// The run of <paramref name="into"/> the key of each row of node <paramref name="node"/> is in, a null's the last, into
+    /// <paramref name="runs"/>: of a key whose <see cref="ValueSpan"/> it cuts.
+    /// </summary>
+    internal virtual void RunsOf(CanonicalArena arena, int node, ValueRuns into, Span<ushort> runs) => throw new NotSupportedException("These keys are in no runs of values.");
+
     /// <summary>An empty index a part of a spill is read back into: hashed, never by value, its arrays from <paramref name="account"/>.</summary>
     internal virtual GroupKeys ForSpill(TableArrays? account) => Fresh();
 
@@ -2509,6 +2515,26 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         }
 
         return count;
+    }
+
+    internal override void RunsOf(CanonicalArena arena, int node, ValueRuns into, Span<ushort> runs)
+    {
+        ReadOnlySpan<TValue> values = FixedReader.Values(arena, node, _shape.Kind, ref _values, out ReadOnlySpan<ulong> valid);
+        values = values[..runs.Length];
+        long least = into.Least;
+        ulong span = into.Span;
+        int shift = into.Shift;
+        ushort past = (ushort)(into.Count - 1);
+        for (int row = 0; row < values.Length; row++)
+        {
+            ulong number = (ulong)(Integer(values[row]) - least);
+            runs[row] = number < span ? (ushort)(number >> shift) : past;
+        }
+
+        for (int row = 0; !valid.IsEmpty && row < runs.Length; row++)
+        {
+            runs[row] = StorageValues.IsValid(valid, row) ? runs[row] : past;
+        }
     }
 
     internal override GroupKeys ForRun(ValueRuns runs, int packet, TableArrays? account)

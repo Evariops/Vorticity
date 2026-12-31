@@ -438,6 +438,7 @@ internal sealed partial class AggregationPartition
         if (of.Runs is { } runs)
         {
             table.Keys = Keys!.ForRun(runs, packet, table._arrays);
+            table.NumbersWhole = true;
         }
 
         table._depth = DepthUnder(of);

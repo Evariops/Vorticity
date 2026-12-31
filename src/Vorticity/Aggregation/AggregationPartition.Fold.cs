@@ -82,6 +82,12 @@ internal sealed partial class AggregationPartition
             return;
         }
 
+        if (Shared?.Together is { } together && TryCut(batch, together))
+        {
+            await together.FoldAsync(_cut!, batch.Arena, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         int refused = 0;
         long reached = 0;
         for (bool isDone = false; !isDone;)
@@ -120,6 +126,62 @@ internal sealed partial class AggregationPartition
             _writer.Keeps = true;
             await EmptyAsync(cancellationToken).ConfigureAwait(false);
             _writer.Keeps = false;
+        }
+    }
+
+    // The rows of the batch cut by the runs of the tables the lanes fold into together.
+    private RowsByRun? _cut;
+
+    /// <summary>
+    /// Puts the rows of <paramref name="batch"/> in the order of the runs of <paramref name="together"/>; false for a batch the lane
+    /// is to fold into its own table: of states, of rows a filter chose that lie in a form nothing gathers, or that the lane has no
+    /// room for beside it.
+    /// </summary>
+    private bool TryCut(RecordBatch batch, RunTables together)
+    {
+        if (batch.CarriesStates || _settling is not null)
+        {
+            return false;
+        }
+
+        if (batch.SelectedRows == 0 || !Ready(batch))
+        {
+            // No row is left of it.
+            Unready();
+            (_cut ??= new RowsByRun()).Clear();
+            return true;
+        }
+
+        int rows = _readiedRows;
+        bool isGathered = _selected == Selected.All || batch.SelectionWords.IsEmpty;
+        Unready();
+        if (!isGathered || !(_cut ??= new RowsByRun()).TryCut(batch.Arena, _nodes.AsSpan(0, _columns.Length), rows, Keys!, together.Packets.Runs!))
+        {
+            return false;
+        }
+
+        _rowsFolded += rows;
+        return true;
+    }
+
+    /// <summary>Folds <paramref name="rows"/> rows, a column in each of <paramref name="nodes"/>, that a lane cut from its batch: its caller has the table to itself.</summary>
+    internal async ValueTask FoldCutAsync(CanonicalArena arena, int[] nodes, int rows, CancellationToken cancellationToken)
+    {
+        nodes.CopyTo(_nodes, 0);
+        (_batch, _startRow, _readiedRows, _selected, _readied) = (_batch + 1, 0, rows, Selected.All, true);
+        while (_readied)
+        {
+            using Step step = await _space!.StepAsync(cancellationToken);
+            try
+            {
+                Begin();
+                FoldReadied(arena, rows, selection: default, rows, rows);
+            }
+            catch (NoRoomException)
+            {
+                // Goes on at the next step, from where this one stopped.
+                continue;
+            }
         }
     }
 
@@ -321,7 +383,7 @@ internal sealed partial class AggregationPartition
     /// lane of a group by's pass, whose groups no one reads before its rows are folded but through
     /// <see cref="DropUnmet"/>; never with a top or a key that streams.
     /// </summary>
-    internal bool NumbersWhole { get; init; }
+    internal bool NumbersWhole { get; set; }
     // Whether the partition judged at its first batch whether its key numbers its span whole.
     private bool _wholeJudged;
 
@@ -350,9 +412,9 @@ internal sealed partial class AggregationPartition
 
     /// <summary>
     /// The groups a row the lanes' spans numbered whole may hold among them: past it, going over every lane's span to merge
-    /// them outweighs the rows each lane folds, and their tables, a span a lane, what the lanes would hold of their own rows.
+    /// them outweighs moving each row to the one table of its run (<see cref="RunTables"/>).
     /// </summary>
-    private const int DenseGroupsPerRow = 4;
+    private const int DenseGroupsPerRow = 2;
 
     /// <summary>
     /// Numbers whole the span of a key numbered by value, once the first rows say that most of its values will be met: past
@@ -367,8 +429,8 @@ internal sealed partial class AggregationPartition
     /// </remarks>
     private void NumberDense()
     {
-        if (DenseRows < 0 || Top is not null || _componentKeys is not null || RecordBytes() is not (>= 0 and long bytes)
-            || Keys is not { NumberedByValue: true, ValueSpan: { } known } keys || (Lanes > 1 && known.Span * (ulong)Lanes > (ulong)DenseRows * DenseGroupsPerRow))
+        if (DenseRows < 0 || Top is not null || _componentKeys is not null || Keys is not { NumberedByValue: true, ValueSpan: { } known } keys
+            || (RecordBytes() is < 0 && !IsHeavy(known.Span)))
         {
             _denseJudged = true;
             return;
@@ -384,6 +446,20 @@ internal sealed partial class AggregationPartition
         double met = values * -double.ExpM1(-DenseRows / values);
         if (met < known.Span * MetShare)
         {
+            return;
+        }
+
+        int lanes = Crew?.Count ?? Lanes;
+        bool isHeavy = RecordBytes() < 0;
+        if (isHeavy || (lanes > 1 && known.Span * (ulong)lanes > (ulong)DenseRows * DenseGroupsPerRow))
+        {
+            // Not with the rows of a filter's own, nor those a slot keeps by their place in the source; nor with a state no page
+            // holds, a caller's own: what the lanes met so far joins the tables by pages.
+            if (lanes > 1 && _gathers && CanLayOut && known.Span <= int.MaxValue)
+            {
+                Shared?.FoldTogether(this, isHeavy);
+            }
+
             return;
         }
 
@@ -406,6 +482,15 @@ internal sealed partial class AggregationPartition
             Buffers.Blocks.Return(numbers);
         }
     }
+
+    /// <summary>
+    /// Whether the states a slot keeps apart, a sketch or a set a group, are so many among the lanes that merging a group's from
+    /// each costs more than moving the rows to one table.
+    /// </summary>
+    private bool IsHeavy(ulong span) => Lanes > 1 && span * (ulong)Lanes >= (ulong)DenseRows / RowsAStateMerged;
+
+    /// <summary>The rows moved to the table of their run in the time a state kept apart takes to merge into another.</summary>
+    private const int RowsAStateMerged = 32;
 
     /// <summary>
     /// The bytes of a group's record, or -1 when a slot keeps its states apart. The groups no row met are
@@ -551,19 +636,23 @@ internal sealed partial class AggregationPartition
         }
 
         rows = _readiedRows;
-        long number = _batch;
-        CanonicalArena arena = batch.Arena;
         ReadOnlySpan<ulong> selection = _selected switch
         {
             Selected.Narrowed => _narrowed.AsSpan(0, (rows + 63) >> 6),
             Selected.All => default,
             _ => batch.SelectionWords,
         };
+        FoldReadied(batch.Arena, rows, selection, Math.Min(rows, PartOf(batch)), batch.SelectedRows);
+    }
 
+    /// <summary>Folds the rows readied, whose columns are <see cref="_nodes"/> of <paramref name="arena"/>: <paramref name="part"/> of them counted as folded, <paramref name="selected"/> selected.</summary>
+    private void FoldReadied(CanonicalArena arena, int rows, ReadOnlySpan<ulong> selection, int part, int selected)
+    {
+        long number = _batch;
         if (Keys is null)
         {
             FoldOne(number, arena, rows, selection);
-            _rowsFolded += Math.Min(rows, PartOf(batch));
+            _rowsFolded += part;
             Unready();
             return;
         }
@@ -591,7 +680,7 @@ internal sealed partial class AggregationPartition
         {
             // Known from here on, though they have no state: laid out, they would be met no more.
             EnsureGroups(Keys.Count);
-            _rowsFolded += Math.Min(rows, PartOf(batch));
+            _rowsFolded += part;
             Unready();
             return;
         }
@@ -676,14 +765,14 @@ internal sealed partial class AggregationPartition
                 }
             }
 
-            _rowsFolded += Math.Min(rows, PartOf(batch));
+            _rowsFolded += part;
             Unready();
             return;
         }
 
         // An aggregate folds a batch's ranges in one call. Ranges this short, a key in runs of
         // seven rows, are folded row by row by an aggregate a range costs more than its rows.
-        bool shortRanges = (long)_ranges.Count * ShortRange > batch.SelectedRows;
+        bool shortRanges = (long)_ranges.Count * ShortRange > selected;
         for (int i = 0; i < Slots.Length; i++)
         {
             if (Slots[i].Grows || !Folds(i))
@@ -709,7 +798,7 @@ internal sealed partial class AggregationPartition
             slot.StepRows(input, _rowGroups.AsSpan(0, rows));
         }
 
-        _rowsFolded += Math.Min(rows, PartOf(batch));
+        _rowsFolded += part;
         Unready();
     }
 

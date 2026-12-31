@@ -1154,8 +1154,14 @@ Pairs that turn out to come back often go to a table again.
 
 An integer key whose statistics bound a span its rows will mostly meet is numbered by its value less the
 least, on each lane once its first rows say so, when no filter leaves rows out, every state lies in the
-groups' records, and the lanes' spans together hold at most four groups a row: no key is hashed nor
-looked up, and the numbers no row met are left out as the table is read or laid out. A group by that
+groups' records, and the lanes' spans together hold at most two groups a row: no key is hashed nor
+looked up, and the numbers no row met are left out as the table is read or laid out. Past that, a table a
+lane is memory written and merged for nothing, and the lanes fold into the same ones: a table for each run of
+65 536 values, or a 128th of the span, which one lane has at a time. A lane cuts its batch by run, folds each
+part where nobody is, and comes back to the others. Every group is then held once, and nothing is left to
+merge. So it is, over a table for each 128th of the span, where an aggregate keeps a state apart for each
+group, a quantile or an approximate count, and the lanes would merge more than one of them for 32 rows. What the
+lanes had put in tables of their own by then joins those by pages. A group by that
 streams on a key the statistics bound to at most 4 096 groups holds each group's values in a set of its
 own, a value found at the first read. A distinct count with no key holds its values alone, each in its
 slot, homed by the top bits of its hash. A chosen row and a tie keep the earlier range's.

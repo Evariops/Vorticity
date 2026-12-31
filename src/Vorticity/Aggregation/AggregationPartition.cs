@@ -683,6 +683,8 @@ internal sealed partial class AggregationPartition : ISpillable, IDisposable
         }
 
         _chunkSlots = null;
+        _cut?.Release();
+        _cut = null;
         _arrays?.LetGo();
         GiveBackRowGroups();
         LetFiltersGo();

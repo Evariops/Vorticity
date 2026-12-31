@@ -511,6 +511,9 @@ internal sealed record AggregationRun(AggregationRun.Lane[] Lanes, long MergeTic
     /// <summary>The groups the merge put into another table.</summary>
     internal long MergeEntries { get; init; }
 
+    /// <summary>Whether the lanes folded their rows into one table a run of values (<see cref="RunTables"/>).</summary>
+    internal bool IsTogether { get; init; }
+
     /// <summary>One lane's counts.</summary>
     /// <param name="ActiveTicks">The time its passes took, in <see cref="Stopwatch"/> ticks.</param>
     /// <param name="Ranges">The ranges of rows it read.</param>
