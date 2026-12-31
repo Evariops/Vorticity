@@ -301,9 +301,12 @@ public sealed partial class AllocationContractTests
 
         Func<Scan<Reading>> all = () => file.Scan<Reading>().With(Sequential);
         Func<Scan<Reading>> filtered = () => file.Scan<Reading>().With(Sequential).Where(r => r.Celsius > 30.0);
+
+        // The statistics of the file would answer a sum without a read.
+        Func<Scan<Reading>> read = () => file.Scan<Reading>().With(Sequential with { UseStatistics = false });
         (string Sink, Func<Scan<Reading>> Scan, Func<Scan<Reading>, Task> Run)[] sinks =
         [
-            ("SumAsync", all, async scan => await scan.SumAsync(r => r.Day)),
+            ("SumAsync", read, async scan => await scan.SumAsync(r => r.Day)),
             ("AverageAsync", all, async scan => await scan.AverageAsync(r => r.Celsius)),
             ("AggregateAsync", all, async scan => await scan.AggregateAsync<SumAndCount>(a => (a.Sum(r => r.Celsius), a.Count()))),
             ("GroupBy", all, async scan =>
