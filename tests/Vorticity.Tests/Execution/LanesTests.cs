@@ -226,6 +226,7 @@ public sealed class LanesTests
         Assert.Equal(3, held.Length);
         int[] runs = new int[10_000];
         System.Collections.Concurrent.ConcurrentDictionary<int, int> threads = [];
+        using ManualResetEventSlim came = new ManualResetEventSlim();
         await (asynchronous
             ? Lanes.ForAsync(
                 budget,
@@ -258,14 +259,15 @@ public sealed class LanesTests
                 budget.ResetPeak();
             }
 
-            // Work enough for the helpers to come before it is done.
-            double sum = item;
-            for (int i = 0; i < 20_000; i++)
+            // The items last until a helper came for one, however long a busy machine takes to run it.
+            if (threads.Count > 1)
             {
-                sum = Math.Sqrt(sum + i);
+                came.Set();
             }
-
-            Assert.True(sum > 0);
+            else if (item > 10)
+            {
+                came.Wait(TimeSpan.FromSeconds(20), Ct);
+            }
         }
     }
 
