@@ -262,7 +262,28 @@ internal sealed partial class AggregationPartition : ISpillable, IDisposable
     /// at a time: those of the one group of no key, those laid by part, those of a few groups.
     /// </summary>
     internal bool CountsByValue =>
-        CountsPairs && (Keys is null || IsLaid || Present / Math.Max(1, Keys.Count) > Math.Min(Work!.PageBytes / 4, HeavyGroup));
+        CountsPairs && (Keys is null || IsLaid || (Present / Math.Max(1, Keys.Count) > Math.Min(Work!.PageBytes / 4, HeavyGroup) && HasManyValues()));
+
+    /// <summary>
+    /// Whether its groups have many distinct values on the mean. A table that has just met its first ones holds a page for a few
+    /// groups of a value each: taken for a few groups of many values, it had 200,000 groups counted in one table no memory held.
+    /// </summary>
+    private bool HasManyValues()
+    {
+        long values = 0;
+        foreach (AggregateSlot slot in Slots)
+        {
+            for (int group = 0; slot.CountsPairs && group < Known; group++)
+            {
+                values += slot.ValuesOf(group);
+            }
+        }
+
+        return values >= (long)ManyValuesEach * Math.Max(1, Known);
+    }
+
+    /// <summary>The distinct values of a group, on the mean, from which they are better cut than the groups are.</summary>
+    private const int ManyValuesEach = 64;
 
     /// <summary>The bytes a group holds on the mean from which its distinct values are better cut than the groups are.</summary>
     private const int HeavyGroup = 4 << 10;

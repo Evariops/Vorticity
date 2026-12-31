@@ -289,6 +289,9 @@ internal abstract class AggregateSlot
     /// <summary>The bytes <paramref name="group"/>'s distinct values take in a page, or nearly; nothing for a slot that counts none.</summary>
     internal virtual long PairBytes(int group) => 0;
 
+    /// <summary>The distinct values <paramref name="group"/> has here, of a slot that <see cref="CountsPairs"/>.</summary>
+    internal virtual long ValuesOf(int group) => 0;
+
     /// <summary>
     /// Writes the distinct values of <paramref name="group"/> that <paramref name="share"/> holds, from where
     /// <paramref name="cursor"/> left them, <paramref name="most"/> bytes of them or a little more: 0 to begin, -1 once the last
