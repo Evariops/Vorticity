@@ -132,7 +132,7 @@ records](#72-values-and-records)).
 | operator | holds | its first batch after |
 |---|---|---|
 | a scan, a filter, `Select` on a scan, `Truncate`, `Bucket`, `Skip`, `Take` | its window | its first split |
-| `Distinct` | the values met, or only the last one on a column that streams, and through the core its caches, parts and spill ([`Distinct`](#74-distinct)) | its first split, since a value goes out the first time it is met (through the core, once it enters its part's set) |
+| `Distinct` | the values met, or only the last one on a column that streams ([`Distinct`](#74-distinct)) | its first split under a window or on a column that streams, since a value goes out the first time it is met; the end of its input otherwise |
 | `GroupBy` on a key that streams ([below](#23-a-group-by-that-streams)) | the groups still open | the first group closed |
 | `GroupBy` on any other key | one state per group | the end of its input |
 | `Where` on groups, `Select` of groups, `Skip`, `Take` | nothing more | its input's |
@@ -181,8 +181,8 @@ On such a key:
 
 * one key holds one open group, and a composite key with such a component holds the groups of that
   component's current value, so `(Day, City)` on a file sorted by time holds one day's cities
-* the groups of one value that do not fit the memory budget go through the scratch: the stream stops
-  at the last group it delivered, and the blocking pass answers the rest, in the same order (see
+* the groups of one value that do not fit the memory budget go to disk: the stream stops at the last
+  group it delivered, and the blocking pass answers the rest, in the same order (see
   [memory](#95-memory))
 * `orderby g.Key` ascending, and on a composite key an order that starts with that component, sorts
   nothing
@@ -546,8 +546,8 @@ and 695 and 13.2 ns for the decimal grid, which answers thresholds of three digi
 1 %, which a third of their extra buckets pays for.
 
 A group's sketch is made at its first value and grows with the buckets it meets, sorted pairs while
-few, a dense window past 32, and the query's memory counts its arrays as they grow. A lane that spills
-writes it as its buckets. A quantile of a decimal column is not taken yet.
+few, a dense window past 32, and the query's memory counts its arrays as they grow. Laid out in pages, it
+is written as its buckets. A quantile of a decimal column is not taken yet.
 
 ### 5.7 States kept past a scan
 
@@ -578,7 +578,7 @@ count of rows folded, then each measure's words where `MeasureLayout` puts them,
 sketches for each distribution and each approximate distinct count. The words are a count of values,
 an exact sum as an `Int128` or a wide indexed sum, a least and a greatest. A part's rows of states are
 the result's batches with these columns in place of the answers, so a part goes through every delivery
-a question has, a core part by part and its spills included. They are written to a Vortex file in
+a question has, packet by packet and through the disk included. They are written to a Vortex file in
 memory, which is the partial's bytes.
 
 Two things differ from a question that answers. The file statistics settle nothing in a part, because
@@ -605,7 +605,7 @@ groups the whole question gives, every double the same bits. With a filter on gr
 sum and a window of five, the merge gives the same five groups. A merge of two partials, merged again
 with the other two, gives the same answers, and so does a file cut at its chunks. Under a sixth of the
 memory the whole question holds granted everything (`DatasetPartsBudgetTests`), each part and the merge
-of 441 430 groups go through the core and spill its 256 parts, with the same answers.
+of 441 430 groups write pages to disk, with the same answers.
 
 ### 5.9 Estimates, then the exact answer
 
@@ -723,7 +723,7 @@ read are settled: those the first operator that reads a growth is given, or else
 Past 256 runs a group keeps one span of rows and is read again, so rows in no order cost their points.
 
 The state is 120 bytes a group for floats and 96 for integers, and 52 bytes a run closed beyond the
-first, in the slot's own arrays, which a lane's spill writes and reads back. A plan that holds a growth
+first, in the slot's own arrays, which go to pages and come back as every state does. A plan that holds a growth
 waits for the end of its pass (no group streams), keeps its groups off the core, whose records hold no
 state of a variable size, numbers its rows, and takes no parts and no estimate. Where a group's rows
 come side by side, a range of them is folded a stretch at a time: the points that each come at or after
@@ -763,18 +763,15 @@ the query reads the rows of the other objects alone, cut around those. A tree fo
 found by its parent's and its element, its ending rows and sums where it ends, its total, its own, its others'
 and its descendants', where the rows pass through it.
 
-**The paths a budget does not hold go to the scratch.** A table asks for what a row's path may add before it folds
-it (`PrefixRoom`): a node an element of the list, were they all new, and their bytes. Where the budget has no room
-for it, the lane writes its table as a run and goes on in an empty one. A run holds the nodes a parent before its
-children, siblings in the order of their elements, each with its depth and its element and not its path, which is
-that of the nodes before it. The runs merge a node at a time (`PrefixMerge`): of the nodes they stand on, the
-deepest comes first, then the one of the least element, and the rows and sums of a prefix that several runs hold add
-up as it goes by. Past the runs whose pages the budget holds at once, 64 at most, they merge into fewer first. What
-comes out is laid in tables of a quarter of the budget at most (`PrefixPieces`), each one's first nodes the path that
-the one before it ended on, which are no group of its own; and each table gives its groups, filtered and built, before the
-next is read. An order over them goes through the external sort of every other query, by the aggregate, the depth and
-the hash of the path, the one order a table held whole gives. Over 200 000 rows of 134 to 155 MiB of paths, the
-questions of the tests hold 2.4 to 4.6 MiB under a budget of 4 (2026-12-29).
+**The paths a budget does not hold go to disk.** A lane's table laid out in pages is a run: its nodes, a parent before
+its children, siblings in the order of their elements, each with its depth and its element and not its path, which is
+that of the nodes before it. The lane goes on in an empty table. The runs merge a node at a time: of the nodes they stand
+on, the deepest comes first, then the one of the least element, and the rows and sums of a prefix that several runs hold
+add up as it goes by. Runs too many for a page each within the memory merge into fewer first. What comes out is laid in
+tables of a part of the budget (`PrefixPieces`), each one's first nodes the path that the one before it ended on, which
+are no group of its own; and each table gives its groups, filtered and built, before the next is read. An order over them
+goes through the external sort of every other query, by the aggregate, the depth and the hash of the path, the one order
+a table held whole gives.
 
 What follows the group by is the query's own: `Where` over its aggregates, one `OrderBy` or `OrderByDescending`
 of an aggregate, then `Skip` and `Take`, in that order. The aggregates are counts and integer sums as a `long`; an
@@ -913,7 +910,7 @@ await foreach (var (hour, city, readings, mean) in hourly)        // the Scan<Ci
 | `await foreach`, `ToBatchesAsync`, `ToRecordsAsync` | the result's batches, borrowed or owned, or its records |
 | `Where`, `Select`, `GroupBy`, `AggregateAsync`, `CountAsync` and the single answers | the same operators over the result's batches: a filter evaluated on each, a projection, an aggregate of an aggregate (daily from hourly) |
 | `OrderBy`, `OrderByDescending` | free when the result arrives in that order, from a group by that streams on that key or an `orderby` in its query. Otherwise the result is sorted, a blocking stage under the session's memory budget, in memory while it fits and in runs written to scratch and merged back past that ([memory](#95-memory)) |
-| `Keys(r => …)` | the key cursor over the result's keys, sorted in memory unless the result arrives in their order, reserved under the session's memory budget until the cursor is disposed |
+| `Keys(r => …)` | the key cursor over the result's keys: its entries sorted, in pages that go to disk when the session's memory budget has no room for them, until the cursor is disposed |
 | `Rows(range)`, `Rows(indices)` | positions in the order the result is delivered, read as a skip and a take of the stream |
 | `With(options)` | the options of what runs on the result, while the query keeps its own |
 | `ExplainAsync`, `Metrics` | the query's plan with the result's operators after it, and what the whole pipeline did |
@@ -953,18 +950,9 @@ unordered. It streams whatever the key, since a value with no aggregate is final
 met ([what each operator holds](#22-what-each-operator-holds-and-when-it-answers)).
 `(from r in scan select r.City).Distinct()` groups a dictionary column by code.
 
-On one lane, under a window, on a component that streams, or on a key the statistics bound to two
-million values or fewer whose index fits in half its budget, the values are taken on the reader's
-thread as they are met, the key numbered the way a group by numbers it (by its value, in pages, within
-the statistics' bounds). Otherwise, on a key the core holds, they are many lanes' work. The pass runs
-on its own task, on one lane fewer than the degree, with the reader counting in it, through the lean
-core (α at 1, a part applied from 256 entries, batches of a kilobyte), and each value is announced as
-it enters its part's set, under the part's lock, so once, as the rows come. Under its budget the core
-spills. An evicted part announces nothing more until the end, where the runs of keys it already
-announced come back first, silently, and then its other entries, each new value announced. On 10⁷
-values over 20M rows at fourteen lanes, the values take 0.42 of the reader's thread's time, the first
-in 7 ms. On 10⁶ values, which the statistics bound, the reader's thread hashes them faster in a table
-that stays in cache.
+Under a window, or on a component that streams, the values are given as they are met, in the order of the
+rows, and the read ends as soon as the window has what it takes. Otherwise it is a group by like any other:
+as many lanes as the pass has room for, the values given once the pass is done, in no order.
 
 ### 7.5 Writing a result
 
@@ -1112,42 +1100,42 @@ from a queue, one after the other, into the one partition it holds, so a lane on
 fewer, and none waits on the others while ranges are left. A lane's partition is a table of the groups
 it met, its key's index ([keys, block by block](#91-keys-block-by-block)) and its states in records
 ([memory](#95-memory)), as a single lane would hold them, and a key every lane meets is held by every
-lane until the merge. On a source whose reads are round trips, a lane reads two slices of its rows
-ahead of its decoding.
+lane until the merge.
 
 #### The merge
 
-The lanes' groups merge at the end. When twice their entries are not fewer than the lanes times the
-entries a merge in series moves (few groups, or too few lanes), they merge in series into the lane
-holding the most, whose states stay where they are. Otherwise the key space is cut by the top bits of
-a hash of the keys, seeded once per process independently of the tables' own seeds, into a power of
-two of parts, at most twice the degree and at most 256, each with at least 512 of the largest lane's
-groups. Lanes that number one span of values by value cut it by value instead, into runs of a power of
-two of numbers, each part numbered by value over its run, with no hash, no probe and no growing table.
-Each part is merged from every lane into a table of its own, sized from the entries per group the
-finished parts had, by a task the query's workers take from a queue, never a thread blocked on
-another, and the parts are read as one without a copy.
+The lanes' groups are joined at the end, in one of two ways.
 
-An integer key whose statistics bound a span its rows will mostly meet is numbered by its value less
-the least, on each lane once its first rows say so, when no filter leaves rows out, every state lies
-in the groups' records, and the lanes' spans together hold at most four groups a row. A group then has
-one number in every lane: the merge adds the records of the others to the first lane's of the same
-numbers, a run of 65 536 of them at a time, taken from the same queue, and no key is hashed nor looked
-up. A run is built into its batches from the first lane's table, the numbers no row met left out.
+* **One table takes the others'.** When nothing went to disk and the lanes hold few groups together
+  (65 536 at most, the tables but the largest holding no more than 32 MiB and half of what the query is
+  sure of), the largest table takes the groups of the others, in series, and is the result. So do the
+  lanes of a top, which hold the best groups each, and the tables whose states have no form on disk, a
+  caller's own aggregator.
+* **Packets of pages.** Otherwise every lane lays its groups out in pages, cut in packets by the top
+  bits of a hash of the keys, seeded once per process independently of the tables' own seeds, so that a
+  key is in one packet whichever lane met it. A pass that never lacked memory cuts as many packets as
+  make about 65 536 groups each, 64 at most, and one whose lanes went to disk on the way goes on with
+  the sixteen it began. The packets are then merged side by side, each into a table of its own, and one
+  that outgrows its memory is cut in sixteen again, by the next bits of the hash.
 
-With no order or window over the groups, the parts are delivered the way a core's are
-([memory](#95-memory)): each is built into its batches by the worker that merged it and its table let
-go once built, the reader merging and building the next part rather than waiting, and the lanes'
-tables go once the last part is merged. A composite key's per-column indexes merge once, first. The
-pairs of a distinct count, chained by group, merge separately: past 65 536, the largest lane's are
-taken as they are and the others' cut into parts by the hash of their group and value, four parts per
-worker, side by side. A group by that streams on a key the statistics bound to at most 4 096 groups
-holds each group's values in a set of its own instead, a value found at the first read. The sets of
-the groups a batch closes are cleared for those it opens, and a set only one range met moves whole
-into the range that follows it. A distinct count with no key holds its values alone, each in its slot,
-homed by the top bits of its hash. A part is then a run of every lane's slots, which its worker walks
-with nothing cut first, its own table homing them by the bits below the part's, which they share. A
-chosen row and a tie keep the earlier range's.
+The pages of the packets stay in memory while there is room: the merge is the same whether they went to
+disk or not. A lane merges one packet at a time, builds its rows a batch at a time, and has one batch
+ready at once. The reader is one of the lanes: with nothing ready it merges the next packet itself, so
+that a result read on one core is computed on one core. A result with no order or window over its groups
+is delivered packet by packet, its window cut across them, the first batch leaving once the first packet
+is merged. An order over every packet goes through [the sort in runs](#the-sort-in-runs).
+
+The distinct values of a few groups may weigh more than any cut of the groups could divide, those of an
+aggregation without a key above all. They are cut by the hash of the values instead: each packet holds a
+share of the values of every group, counted then forgotten, and a group's count is the sum of its shares.
+
+An integer key whose statistics bound a span its rows will mostly meet is numbered by its value less the
+least, on each lane once its first rows say so, when no filter leaves rows out, every state lies in the
+groups' records, and the lanes' spans together hold at most four groups a row: no key is hashed nor
+looked up, and the numbers no row met are left out as the table is read or laid out. A group by that
+streams on a key the statistics bound to at most 4 096 groups holds each group's values in a set of its
+own, a value found at the first read. A distinct count with no key holds its values alone, each in its
+slot, homed by the top bits of its hash. A chosen row and a tie keep the earlier range's.
 
 On a dataset, a range is an object, and an object holding two shares of the rows or more is cut where
 a chunk of every column the pass reads starts, so no chunk is read by two ranges: the columns of a
@@ -1168,83 +1156,21 @@ order](#25-in-parallel-in-order) describes, its ranges grouped side by side and 
 and a top-k on the key as [`Skip` and `Take`](#64-skip-and-take) describes. An integer key's groups are
 numbered by value as over a file. The summaries of the version's roots bound its values over every
 object, the roots being read before the pass the way its walk reads them first, and the rows of every
-object, deleted ones counted, bound what the table may span. The core holds one set of parts for every
-object of the query, and asks the store for nothing the lanes' tables would not. Over 1, 2 and 7
-objects with rows deleted, before and after compaction, at one lane and at four, asked for or turned
-to, its answers are the same bits as the lanes' tables.
-
-#### The core
-
-A second engine, the core, holds each group once. It handles a key of one fixed-width column or of
-raw words ([keys, block by block](#91-keys-block-by-block)) whose states all lie in records, at eight
-lanes and more. It is used when a plan asks for it, or when the key is one integer column numbered by
-value over a million values or more that a lane's first batch shows scattered over its span.
-
-Before it folds a row, the lane places the batch's values in 4 096 bins over the span, one bit each,
-and turns to the core with its table empty when they fall in three quarters or more of the bins, as
-the same number of values drawn at random would. Its lanes' tables would then each hold most of the
-groups, out of cache. A key in row order, whose batches each fall in a few bins, and a narrower span
-keep the lanes' tables. The same judgment holds for a file with zone maps, one without, and a dataset,
-since a zone's least and greatest values would make a key in row order with a sentinel (0 among
-growing identifiers) look as if it covered its span. On a file of an edition with no zone maps, ten
-million keys at fourteen lanes take 77 ms this way, against 154 on the lanes' tables and 79 on the
-same rows with zone maps.
-
-A hashed key, which nothing bounds before the pass, turns to the core once a lane's first batch shows
-half a million values or more (the values of a uniform key that made as many groups from as many
-rows), provided the source gives each lane 200 000 rows or more, so the lanes turn while their tables
-only hold a batch. Lanes that may turn this way take their first range i / N of the way through the
-queue (lane i of N), then the queue's next ones, unless the zones settle blocks in row order, because
-with all of them on the first rows, a key whose cardinality changes along the rows would mislead them
-all together. The first lane whose rows say to turn makes them all turn, not most of them. On 2·10⁷
-rows at fourteen lanes, a key of 10³ values on its first quarter and 10⁷ on the rest takes 65.6 ms
-against 64.2 with the core asked for. The other way round, it takes 40.6 against 40.0, where a
-majority of lanes that met the 10³ values kept the lanes' tables and took 59.0.
-
-A hashed key that is local in the rows (sessions of two rows) reads as 4·10⁴ values on a lane's first
-rows. Past them, a lane counts its new groups one window of 65 536 rows at a time, never one row at a
-time. A key drawn from a fixed set of values brings them at a falling rate, e^(−r/K), which the first
-rows already judged. One whose rate, after three windows, has kept four fifths of itself over two is
-projected linearly (its groups plus the rate times the rows left), and past half a million, with rows
-left of twice its groups to repay emptying its table, the lane turns, once. A key whose last window's
-keys rise in row order never does. The sessions take 134 ms this way, against 205 on the lanes'
-tables and 98 with the core asked for, and a hundred thousand random values turn on nothing.
-
-Inside the core, the key space is cut into 256 parts by the top byte of the merge's hash. Each lane
-folds its rows into a cache of bounded capacity, a table of the same kind. A full cache's groups
-leave as entries (a record with its key), in batches of the part their key falls in, each lane's
-batches cut from slabs of its own. A part applies its batches into sub-tables of at most 512 KiB,
-which split on the next bit of the hash as they fill, in bursts, under the part's lock (only taken
-when free), once its pending batches pass α times its groups and 16 384 entries, α being derived from
-the degree, between 1 and 8. A lane whose cache misses more than half its rows over four capacities'
-worth of them sends its rows straight into batches for the next thirty-two. At the end every part
-applies what is pending, its sub-tables split ahead, and the sub-tables are the result, read as one.
-The arrays of its sub-tables and slabs are blocks of the library's pool, rented under the core's account in the query's memory, which counts each one as it comes and keeps what the sub-tables give back reserved until every part is applied; they go back to the pool, which keeps one locked stack per size class. After each collection of the oldest generation, and at each turn of a slow timer, every class lets go of the blocks no rent took since the time before; when the machine's memory load is high, or a reservation the process's budget refuses needs the room, everything above the classes' floors goes.
-
-On the bench the core holds two to three times less memory than the tables of fourteen lanes, and at
-fourteen lanes takes ×0.69 of the time at a million random keys, ×0.46 at ten million, and ×0.64 on
-ten rows per key. It costs time at one lane, at 10⁵ keys (×2.5) and on keys in row order (×1.2 to
-×2.6), which is why it is what the governor turns to under pressure ([memory](#95-memory)) and what a
-scattered wide key turns to from its first batch, rather than the default.
+object, deleted ones counted, bound what the table may span. Over 1, 2 and 7
+objects with rows deleted, before and after compaction, at one lane and at four, the answers are the
+same bits.
 
 ### 9.5 Memory
 
 A blocking group by holds, on each lane, a table of the groups the lane met: their keys, and their
 states in records, each of the width the engine chooses for the sum
 ([sums](#51-sums-exact-and-the-same-bits-whatever-the-cut)). A group every lane meets is held by
-every lane until the merge, whose parts then hold it once more. The core, where it runs, holds it
-once, in the sub-tables of its part, plus a cache per lane and the batches pending below α times the
-groups. Nothing is held per row read, and the output comes a batch at a time. A streaming group by
-holds its open groups. A top-k on the key holds one and a half times `k` per lane, plus a batch
-([`Skip` and `Take`](#64-skip-and-take)), and one on an aggregate holds every group, like a blocking
-group by, unless the key is sorted. A projection and a `Distinct` on a column that streams hold
-their window.
-
-| a `long` key, `Count` and a sum of a `long` | bytes per group |
-|---|---|
-| one lane | ≈ 25, on a million keys |
-| fourteen lanes, a table each, and the merge | ≈ 188 on a million keys over four million rows, each lane meeting a quarter of them, and up to fourteen times one lane's when each meets every key |
-| fourteen lanes, the core | two to three times less than their tables, on the bench's wide keys |
+every lane until the merge. Nothing is held per row read, and the output comes a batch at a time. A
+streaming group by holds its open groups, in two tables that take turns: the groups a batch closes are
+read from one while the other takes the rows to come. A top-k on the key holds one and a half times `k`
+per lane, plus a batch ([`Skip` and `Take`](#64-skip-and-take)), and one on an aggregate holds every
+group, like a blocking group by, unless the key is sorted. A projection holds its window, and a
+`Distinct` the values it met.
 
 A row of data touches one cache line of states, whatever its aggregates. A probe of a fixed-width key
 reads its slot, a probe of a wider key past 4 096 groups reads its slot and the key of the group it
@@ -1254,182 +1180,139 @@ numbered by an `int`, and the tables double, so an open table holds at most 2²�
 2³⁰, for a distinct count's pairs and values alike. Past that, a group by fails with a
 `VortexUnsupportedException` that says so.
 
-#### The governor
+A lack of memory slows a query down, and does not fail it. One mechanism sees to it, for the queries, the
+writers and the background jobs alike (`MemoryEngine`, in `src/Vorticity/Paging`): it alone knows who
+holds what, who waits, and what goes to disk.
 
-A query's memory is reserved from a budget: the process's by default, or a `QueryMemoryBudget` the host creates and gives to the sessions that share it, whose ceiling bounds their queries together. A query reserves in its budget, and the budget in the process's, whatever the sum of the ceilings the host sets. The process's ceiling is its limit (the managed heap's, `GC.GetGCMemoryInfo().TotalAvailableMemoryBytes`, minus an eighth for the garbage collector, and in a container seven eighths of the container's when that is less, read again as the process runs, the engine's blocks being managed and counted by the heap; a limit the host sets, `VortexMemory.SetLimit` or the `VORTICITY_MEMORY_LIMIT` variable, is taken as a container's of that size would be, the collector's heap held to three quarters of it as the runtime holds it in a container), minus the rest of the process: what its heap holds beyond the work's blocks and those the pools keep, the free space between the arrays of the pinned heap, which the heap's limit counts and which the rest tells apart as a part of its own (`pinned_free`), what the work released since, and what the container uses beside that heap, the machine outside a container. A limit of 4 GB is not 4 GB for the queries.
+#### What goes to disk, and who decides
 
-The rest is read whole from a full collection once it is done, and carried from there by two counts (`ProcessHeap`): the bytes the library allocated in the heap since the process started, and those it let go of to the collector. The heap in use now is what the collection left in use and what was allocated since; the rest is that, less what the work measures and less what the pools keep; and what was let go since the collection is garbage, which another takes. The two counts are noted by the first of them to move after each collection, nothing having moved in between, so that a reading says what they were when the collector ran; a background collection is counted from its start, and what was allocated while it ran counts past what it found. A block lent, given back and lent again moves neither: the heap holds it all the while. Counted as let go each time it came back, and as taken from the rest at each new lending, the blocks of one question asked twelve times over came to 6 GB of garbage in a heap of 1.2: the budget fell from 7.8 GB to 20 MB in a minute of questions, no reservation failed, so none asked for a collection, and each question took the way it keeps for want of room, a distinct count per group 3.6 s for 0.75.
+While there is room, everything stays in memory. The code that computes never writes anything to disk: it
+declares what could go, and the engine has it go when someone lacks room.
 
-What the pools keep is room. A reservation is weighed against the rest without it, and is served by those blocks where their sizes fit; where they do not, the pools let go of what the heap would hold past the limit before the new block is allocated, a sixteenth of the limit at least, and a collection takes what was let go once it is worth as much (`QueryMemoryBudget.MakeWay`). Counted with the rest, what the pools had grown to was lost to the questions after. A question that asks whether its budget would grant so much (`CanReserve`) is answered as a reservation of it would be, the collection run when it is what stands between the two: told no over garbage, the work that asks keeps to its slower way, reserves nothing, and nothing ever collects. A thread that finds a collection asked by another waits for it, as every thread that allocates does, and reserves against what it left: reserved against what lived at the last full collection, as if the collection would take everything the heap grew by since, eight queries under a heap held to 512 MiB reserved 276 MiB beside 235 MiB the collection found live, and the heap ran out. A block that needs new memory, a slab or an array of its own, is reserved before the pool allocates it, so that a block the budget refuses never reaches the heap. A block the pool serves from what it keeps, parked or free in a slab alive, is taken from the pool first and is not weighed against the limit, the heap holding it already: the budgets of its work count it under their own ceilings, a budget that is never passed still refuses it and the block goes back to the pool, and the process's budget counts it whatever it holds (`BlockPool.Rent`, `QueryMemoryBudget.TakeKept`). Weighed as new memory, a block of a few kilobytes was refused to a lane of a compaction's writer by a process that counted 287 MiB of work under a ceiling of 1 344 MiB while its pool kept 505 MiB, 464 of them free in its slabs, and the job lost the object it was writing (2026-11-21). The process counts the blocks it takes so while its limit leaves its work no room, and those past the sixteenth a block may count past (`KeptPastRoom`, `KeptPastMargin`). The jobs' budget is half the limit by default, and each block a job rents asks the process too, which weighs it against the rest of its memory as it weighs a question's ([the memory of a job](15-compaction.md#the-memory-of-a-job)); past its share, a writer's block is bounded by the process's own ceiling, a sixteenth past it at most.
+A query, a writer or a job is a *work*, and what it holds is of three kinds:
 
-A query reserves where its memory grows, at the moment it does: each array of a lane's tables before it is allocated (a doubling holding the old arrays next to the new ones for the copy, and no more), the parts and the cut of a merge, the scratch a sort, a top-k or a fetch rents, and the groups of its result and their order until they are delivered. A lane's working memory besides its tables, a batch's scratch and its decoding, is admitted with the query, at 16 bytes per row of its batches between 64 KiB and a megabyte, or a megabyte when the scan sets no batch size. A query whose budget cannot give every lane that much starts on half as many lanes, down to one. A query whose budget has no room for one lane waits for it in the budget's line ([below](#the-line)) rather than fail (`AggregationEngine.AdmitAsync`). Over a source that copies what it reads (a store, or positional reads), a lane's splits read ahead of its decode are admitted with it, each as large as the layout's largest split, which a walk of the layout finds before the pass: its share of sixteen for the pass, two at least, so that one lane reads sixteen ahead, two lanes eight, four lanes four and eight or more two each. Over an object store, a round trip a read, the pass reads ahead together as many splits as hold 16 MiB, a link's bandwidth times its latency with a margin, between sixteen and sixty-four: splits of 120 KB keep sixty-four reads in flight, where sixteen left a store 5 ms away to bound a scan of rows by its latency. A pass of one lane reads ahead too over an object store, its decode on the caller's flow, where it decoded a split ahead on a lane of its own and waited on each read in turn; its reads past two take a quarter of the ceiling at most. Under a budget short of them, the lanes read one split fewer ahead at a time, down to none, before they are halved, and give them back when the pass ends. A mapping reads in place, its reads being views of it, so nothing more is admitted. What the queries release stays in the heap until a collection, so when that memory stands between a reservation and the ceiling, a collection that takes it comes first. It does not compact: what the collector keeps committed and free after it serves the next blocks. A collection that compacts, for the collector to hand that back, took 30 ms where one that only frees takes 3, and thirty-two questions at once under 1 GiB asked for seven a second. One is asked only before what the collector holds committed may come within a sixteenth of its own limit (`QueryMemoryBudget.MakeWay`): its free regions come in kinds, by the size of what they hold, and under that limit it refused a block with 690 to 753 MiB committed of 768, 460 to 560 of them in use. The free space between the arrays of the pinned heap is no part of it: no collection gives it back, the pinned heap being never compacted, so it asks none. Before that collection the memory kept outside the pools gives them what it holds above its floors, in a fixed order: the arenas and contexts kept for the next scan, then the segments a cache keeps, then the objects a dataset keeps open, then its pages. What the pools have, a reservation has at once. The background jobs reserve in `JobMemoryBudget`, by default their share of the process's limit, each block asking the process too, one registry for the queries and the jobs; a host that wants them held to another gives the session a budget of its own, reserved in the process's budget too ([memory of a job](15-compaction.md#the-memory-of-a-job)).
-A job can also wait on a budget (`ReserveAsync`), under one rule of two cases: a job that holds nothing yet may wait, and one that holds memory never does, it spills or gives way. A question waits in the same line, whatever it holds ([the line](#the-line)). A reservation that does not fit takes its turn in a queue of the budget, the first to begin first, and is served as the work under the budget releases, taken in the same step so that no later one passes it; its task ends on the releasing thread, its continuation elsewhere, and no thread waits. One that the budget's ceiling cannot hold, or that nothing under the budget holds the memory to make room for, is not made. A job is the one that waits: it holds nothing before it starts.
+| kind | what | when room is short |
+|---|---|---|
+| a state (`Workspace`) | a lane's table of groups, a set of distinct values, the rows of a sort | can be laid out in pages while its lane is not touching it |
+| pages set aside (`Spool`) | a packet, a sorted run, rows that wait for their reader | written to disk as they are, and read back when they are wanted |
+| a room (`Room`) | the segments a lane reads, the batch it decodes, the batch it hands over | cannot go: it is given back when the batch is done |
+
+A page is the one size the memory is lent in: a 256th of the budget, between 64 KiB and 1 MiB. A state
+rents its blocks from its workspace, whose bytes are counted by the page as they are taken, never ahead,
+and never from an estimate of what a step will need.
+
+A lane touches its state within a *step*, a piece of synchronous code that waits for nothing, which the
+compiler checks (`Step` is a `ref struct`). A block there is no room for ends the step before anything
+changed. The lane then waits, its state at rest, and goes on from the row it had reached. So whoever
+waits for memory holds none that another could not have, and a lane that computes always gets to the end
+of its step.
+
+When a request finds no room, the engine looks for the least that makes some, in this order:
+
+1. what is left over of the pages of states at rest, and the batches made ready ahead of a reader, which
+   are made again when their turn comes
+2. pages already set aside, the youngest works' first
+3. a state at rest, laid out in pages: the largest of a younger work's, then of the one that asks
+4. nothing: a step or a write is under way, and the request waits for it to end
+
+Whoever asked carries the answer out, on its own flow: there is no thread, no timer and no delay in the
+engine, which wakes when a request comes and when a step, a write or a work ends. The oldest work is
+served first: it is the closest to its end, and gives everything back there.
+
+It always gets on. A step waits for nothing, so it ends. A write waits for the disk alone. Laying a state
+out needs a page to begin with, and one is kept free for that. Everything else is at rest, and whoever
+needs the room can lay it out. Each work is sure of an equal part of half the budget. What cannot go, the
+rooms of every lane, keeps to the other half together, and to all but a few pages when nobody else has
+anything to give back.
+
+A batch whose groups are all new may take more than the budget has. It is folded in parts then, each as
+large as the room allows, and a decoded batch is cut to a quarter of the budget for all the lanes. What
+is left to fail is one thing that nothing cuts, a value or a block of a file larger than the memory: the
+query then fails with a `VortexMemoryException` that says how many bytes it takes, with everything it
+held given back. An aggregator of the caller's own, whose states no byte holds, has no form on disk
+either, and fails the same way when its states alone pass the budget.
+
+A reader that stops between two batches keeps the batch it has in hand and nothing else: its query's
+states and pages are the first to go, and it reads the same rows when it comes back.
+
+The pages of a work go to one file, in `VortexSessionOptions.ScratchDirectory`, or the system's temporary
+directory but never a `tmpfs`, made at the first page written and gone with the work. A host's
+`VortexSessionOptions.ScratchBudget` bounds what all of them hold on disk; without one, the process keeps
+a tenth of the free space. The pages of a session that seals its files are sealed, under a key drawn for
+the file and held in memory alone.
+
+#### The lanes
+
+A budget has room for so many lanes. A pass takes one lane for eight pages of half its budget, and never
+more than the session's degree. Over a source that copies what it reads (a store, or positional reads), a
+lane reads splits ahead of its decode: its share of sixteen for the pass, two at least. Over an object
+store, a round trip a read, the pass reads ahead together as many splits as hold 16 MiB, a link's
+bandwidth times its latency with a margin, between sixteen and sixty-four: splits of 120 KB keep
+sixty-four reads in flight, where sixteen left a store 5 ms away to bound a scan of rows by its latency.
+What is read ahead keeps to a quarter of the budget, and a lane that finds no room for a split ahead reads
+it in its turn. A mapping reads in place, its reads being views of it.
+
+A lane that waits, for memory or for its reader, gives its core back meanwhile
+([threads](../guide/threads.md)).
+
+#### The budgets
+
+A query's memory is taken under a budget: the process's by default, or a `QueryMemoryBudget` the host
+creates and gives to the sessions that share it, whose ceiling bounds their queries together, 4 MiB at
+least. The budgets make a tree, the process's at its top: a request needs room under each, whatever the
+sum of the ceilings the host sets, and only the works under the ceiling that lacks room make some. The
+background jobs take theirs under `JobMemoryBudget`, half of the process's limit by default
+([the memory of a job](15-compaction.md#the-memory-of-a-job)).
+
+The process's ceiling is its limit, minus the rest of the process. The limit is the managed heap's,
+`GC.GetGCMemoryInfo().TotalAvailableMemoryBytes`, minus an eighth for the garbage collector, and in a
+container seven eighths of the container's when that is less, read again as the process runs. A limit the
+host sets, `VortexMemory.SetLimit` or the `VORTICITY_MEMORY_LIMIT` variable, is taken as a container's of
+that size would be. The rest is what the heap holds beyond the works' blocks and those the pools keep, the
+free space between the arrays of the pinned heap, what was let go and not collected yet, and what the
+container uses beside that heap, or the machine outside a container. A limit of 4 GB is not 4 GB for the
+queries.
+
+The rest is read whole from a full collection once it is done, and carried from there by two counts
+(`ProcessHeap`): the bytes the library allocated in the heap since the process started, and those it let
+go of to the collector. A block lent, given back and lent again moves neither, the heap holding it all the
+while. What the library takes for a computation of a few lines, a decoder's or an encoder's scratch, is
+under no budget, and lowers the process's ceiling while it is out.
+
+What the pools keep is room: their blocks serve the next request where their sizes fit, and go to the heap
+before a new block is allocated where they do not. When garbage stands between a request and the ceiling,
+one collection takes it first. It does not compact: a collection that compacts took 30 ms where one that
+only frees takes 3, and is asked only before what the collector holds committed may come within a sixteenth
+of its own limit. Before it, the memory kept outside the pools is given up in a fixed order: the arenas and
+contexts kept for the next scan, the segments a cache keeps, the objects a dataset keeps open, then its
+pages.
+
 In a container, the rest of the process is measured: what the container uses, less the file pages the
 kernel reclaims first, past the memory the collector holds committed for the heap, read again every second
-with the container's limit, whose margin is an eighth. Outside a container, the machine is read the same
-way (`MachineMemory`): what it has left, whoever took the rest, is the most the process may still take,
-under the limit the host set as under none (`VortexMemory.Weigh`). The other programs of the machine then
-lower the ceiling as they grow, and the work waits or spills rather than send the machine to its swap.
-Where the system does not tell what it has left, it is what the collector reports after its full
-collections. A query that is refused fails with a
-`VortexMemoryException` naming the operator, its groups and its bytes, with everything it held given
-back.
-
-#### The line
-
-A lack of memory slows a question down and does not fail it, for the work that can wait and start again: a lane admitted, a lane between two batches, a table written to the scratch, a part read back from it, a spilled distinct count's set, a part of the lanes' tables merged in memory, a sort's run written, a batch of its rows merged. Each is a step (`MemoryStep`). Refused a block, a step gives back everything it took and waits in the budget's line for what it held and the block it was refused, both read as it was refused; then it starts again from what it can read again, the scratch or the rows gathered, and draws on what it waited for first. It is refused later each time at least, so it ends. Nothing is asked from an estimate of what the step will need. A part of a `Distinct`, whose values are told as they enter its set, cannot start again: it waits before each page instead.
-
-A lane waits before it folds a batch rather than in the middle of it. A batch is folded whole, nothing held ahead, when there is room for what its groups would take in its table, were they all new, that no other piece of work goes on by; or else once that much is held ahead, then given back when the batch is folded; or else in halves, and halves of those down to 4 096 rows, the memory of that part alone waited for. That much is a bound, and no more than a bound: once nothing else goes on the lane folds with nothing held, each array counted as it comes, where the bound taken past the ceiling held 1.3 MiB of a budget of 0.6 for tables that never took it. Room looked at for one lane and not held, 256 lanes found the same room and took it all, and 21 of 32 group bys failed under a limit of 1 GiB. So the room a lane goes on by is told to the budget (`QueryMemoryBudget.TrySee`), and whatever waits in the line, or would hold memory ahead, finds that much less until the batch is folded: seven lanes of a distinct count, four of them folding their first batches by the room they saw while three waited in the line for it, passed their budget by up to a quarter, one time in four.
-
-What waits gives back what it can write aside, as soon as an older question needs it. When the first of the line is refused with nothing else going on, the youngest that waits and holds groups it can write is told no first (`MemoryStep.ToldToGive`): it writes them to the scratch, the core's parts, a lane's own table, a sort's rows and the blocks they lay in, gives back the slabs none of its batches lies in, and asks again behind. Eight questions that waited on one another had kept 230 MiB between them under a limit fallen to 172.
-
-A result no one reads gives way too (`UnreadRows`). A question that hands its reader a batch does nothing until the reader comes back, which may be never, and holds its groups meanwhile: four readers that stopped after their first row held a budget of 4 MiB between them, and a fifth question did not answer in 5 s. Once nothing else goes on and the first of the line finds no room, the result that holds the most among those whose readers have a batch in hand goes on without its reader: it builds its next batches and sets their rows aside on the scratch in their order (`RowsAside`), a file at a time, until its last or until the reader is back, and gives its groups back. The reader keeps the batch it has in hand, then reads the rows set aside, then those the question builds; the fifth question answers in 0.2 to 1.2 s, and the four readers find the same rows. A reader is never asked for anything before that point, since most come back before another question lacks memory. Where the scratch takes no more, the rows already built stay in memory and the question waits for its reader again. What a batch weighs is bounded for the same reason, a sixteenth of the ceiling, 64 KiB at the least (`QueryMemory.BatchBytes`): the one in hand is given back by nothing but its reader.
-
-What gives memory back never waits for any: it would hold meanwhile all it is about to give. The page a table is written from, the places of its groups and the buffer of a run are taken at the size the room allows, halved down to the least that works, and that least is counted whatever the budget holds (`QueryMemory.Tool`). So are the batches of a result as they are built from the groups held, which go back once they are read (`QueryMemory.Delivers`), and the order they are delivered in. And a piece of work whose room was there as it began is granted what it takes to its end, though the limit fell meanwhile: refused in the middle, it would fail its question, where it gives everything back once done.
-
-The line is in the order the questions began, whenever each was refused. In the order they were refused, a question served went back behind every other at its next block and kept what it held meanwhile: the same 32 group bys took turns a block at a time, and none ended in 14 s. The first to begin is served first, ends, and gives back everything.
-
-Whether a wait ends rests on a count and that order, never on an amount set aside. The budget counts the questions' work that goes on (`QueryMemoryBudget.GoesOn`): a pass, a step that does not wait. Such work gives its memory back with nothing from outside, so the line waits while there is any. A question that waits for memory, for its reader, or for the question whose result it scans is none of it, since what it waits for may itself be in the line: an application that asks a question for each batch of another keeps the first one's memory held as long as it reads. Once nothing goes on, the first of the line does, whatever the room: a distinct count reads its part in more passes, and any other step takes what it lacks without being granted it, one at a time. Under a host's budget, that comes out of what the budget keeps aside of its ceiling (`QueryMemoryBudget.GrantedBytes`): 128 KiB for each core, whose lane has one batch begun, and 512 KiB for the pages of the scratch, a quarter of the ceiling at most and nothing of its first MiB, which nothing that asks is ever granted. Taken past the ceiling, those pages had eight lanes under a budget of 4 MiB hold 4.6; kept aside, what the same questions hold at their peak stays under it, for a hundred thousand rows as for a million. The process's own ceiling is passed within its limit, by a sixteenth of it at most, of which the work that is not the first of the line leaves half, for what writes groups to the scratch takes a little memory to give back much. When what stands in its way is what the process holds resident past what the registry knows, that is read again first, and the collector asked to hand back what it keeps free: read once a second, after a burst, it had counted 580 MiB of free heap as the rest of the process. One that would fit by itself, and that only the batches other questions' readers have in hand leave no room, goes past that sixteenth too, one question at a time (`QueryMemoryBudget.Pass`): those batches come back once read, though nothing tells when, and a reader may be waiting for that very question. A lane past what the process has, with nothing it can write aside, a caller's state no byte holds, goes on to the end of its batch and is refused before the next, once nothing else goes on. A step fails when the process cannot hold its question by itself and no other goes on in it. A reservation the process's budget refused is served by a release under any budget, and a question passes a job that waits ahead of it for the memory the question holds.
-
-While work waits, a query above its share is told that its lanes cannot grow, below seven eighths of the ceiling too, so that the room goes to the line.
-
-#### Under pressure
-
-A group by whose lanes' tables outgrow the budget ends in the core rather than failing, on a key the
-core can hold, at two lanes or more. A lane whose budget would not let its table double once more
-turns. The first one creates a lean core (α at 1, a part applied from 256 pending entries, a cache a
-quarter of a lane's, batches of a kilobyte), and the others follow at their next batch, one at a time,
-if their table holds more than the core would cost them, each lane waiting for its turn on a task and
-folding nothing meanwhile. A turning lane's groups are counted by part and copied into an array of
-their own per part, exactly their size, which the budget counts past its ceiling and takes back as the
-part applies it. The table is given back, and the lane carries on with a cache. A part's stack whose
-groups the budget cannot take yet waits while a lane still holds a table, and its lane waits for the
-next table given back. Meanwhile, and while arrays of their own wait on their stacks, the core takes
-past its ceiling whatever an application asks for beyond it.
-
-A lane that runs out of rows without turning merges its table with the others that did not turn
-either, in series into the largest, each one given back once merged, and the last lane to stop empties
-that one into the core. A query whose pass fits but whose merge by parts does not merges its tables the
-same way, in series, each given back once merged, and needs no core. Under 70 % of the memory the
-lanes' tables would hold at most, fourteen lanes on 10⁵ keys end exact, their peak within 1.4 % of the
-budget. A text key, a composite holding one, a text's extremes and a distinct count stay on the lanes'
-tables, which spill (see [the lanes' spill](#the-lanes-spill)).
-
-#### The share
-
-A budget counts the queries that hold memory under it. Past seven eighths of its ceiling, a query that
-would hold more than its share (the ceiling divided by the active queries) is told its lanes cannot
-grow, and they turn to the core first. A reservation itself is never refused for the share alone,
-since a query with nothing to give back would then fail where it fit.
-
-The last eighth is what the queries within their share live on. What a step cannot do without, its
-order's positions or its result's blocks, comes out of what the budget keeps aside when the rest is
-taken ([the line](#the-line)).
-
-The core counts the blocks of its parts' tables together when each is under a page: a thousand parts
-of a few dozen groups held 10 MiB that way under a budget of 4, counted nowhere.
-
-#### The spill
-
-When nothing is left to give back, the core writes the parts holding the most (their groups and their
-pending entries, a record and a key each) to a scratch file of the query, largest first, until the
-query holds three quarters of its budget. The file lives in `VortexSessionOptions.ScratchDirectory`,
-the system's temporary directory by default but never a `tmpfs`, where the process's spills keep a
-tenth of the free space, and under the host's `VortexSessionOptions.ScratchBudget` when it gives one,
-which a sort's runs also count against. Every byte is reserved before it is written and given back
-when the scratch closes. A lane whose rows the core cannot take spills before its next batch, on a
-task.
-
-At the end, the parts held in memory are delivered first, then each spilled part alone: its runs read
-back a page at a time and applied into new sub-tables, which merges the groups they share, then
-delivered and given back. What the part grouped in memory since it was first spilled is applied last,
-and written as one more run if the part is refused memory and starts again. A part is a 256th of the key space, so a part held again is that share of
-the groups plus a page. Under a budget, the pass sizes itself on it: a lane's batch takes a quarter of
-the ceiling divided by the lanes, the core's caches and open batches an eighth, its sub-tables split at
-a 256th, a lane turns once the budget could not take every growing lane's next doubling, and the
-scratch's page is a sixteenth. Under a tenth of what the lanes' tables would hold, fourteen lanes on
-10⁶ keys end exact within 6 % of the budget.
-
-#### The lanes' spill
-
-The groups the core cannot hold (a text key or a composite holding one, a text's extremes, a distinct
-count by key) stay on the lanes' tables, which spill themselves. Before a batch, a lane asks the budget
-for what its table would take if the batch were all new groups, each array's next growth, on every
-lane at once. Past that, the lane's table goes to its scratch as a run, in 256 sections by the top
-byte of its keys' hash under the merge's seed, each group with its key, its record and the states its
-slots keep apart (a text's bytes, a distinct count's values). The lane carries on with its table
-emptied in place, its arrays kept.
-
-While other lanes run, a pressed lane may first merge its table into one that the retiring lanes share
-and retire at the end of its range. A sketch of each table's keys (HyperLogLog on their hashes) tells
-what the shared table lacks of the lane's, and so how much it grows by, a table of keys wider than a
-word filling to six tenths rather than doubling past the budget. Past what the budget grants, or once
-half the groups merged into it came new to it, the lanes' keys being apart, the lanes write their own
-runs.
-
-At the end every table goes to the scratch, and the result comes back part by part, as a merge in
-parts delivers it. A part is a stretch of every run's sections, merged into a table that grows from an
-account of its own under the budget, built into batches and let go, with as few parts as keep one within
-half the room the budget leaves, and as many built ahead as that half holds (none when one part takes
-it all). A distinct count over the whole scan spills its set alone, by the top byte of its values'
-hash, its parts counted from sets sized by their sections. A `Distinct` on a key the core cannot take
-spills the reader's index: the values met before its first run are announced as they came, the others
-at the end, each part read back with the first run's values silently first. Such a query's batches of
-new groups on every lane come to a sixteenth of the ceiling, 128 bytes per row, and lanes whose
-working memory passes a quarter of it start on half as many. A state holding references fails the
-query past its budget, with a typed exception.
-
-On the bench, a count by 10⁶ URLs over 4M rows ends exact at one lane in 0.38 s under half of the
-90 MB its table holds, writing 7 runs, and in 0.33 s under a tenth, writing 62, against 0.20 s with
-the budget it needs. Fourteen lanes, which hold 564 MB in 0.067 s, end in 0.29 s under half of it,
-writing 35 runs, and in 0.30 s under a tenth, writing 160, with every peak within 6 % of its budget.
+with the container's limit. Outside a container, the machine is read the same way (`MachineMemory`): what
+it has left, whoever took the rest, is the most the process may still take. The other programs of the
+machine then lower the ceiling as they grow, and the works wait or go to disk rather than send the machine
+to its swap. A ceiling that falls under what is held grants nothing until enough came back.
 
 #### The sort in runs
 
-An order over groups that spilled sorts them in runs. The groups held in memory, then each spilled
-part as it comes back, pass through the filters before the order, and their rows (the order's results,
-the key's components that break ties, then the result's columns) gather in a store while the budget
-holds them, at most a quarter of its ceiling. Past that, the store's rows are sorted and written to
-the scratch as a run, a Vortex file of their own, written as fast as the writer writes and without
-statistics. The runs are then merged back one batch of each at a time, the first run's rows first
-among equals, one contiguous stretch of one run at a time, and the windows after the order, and the
-result's own, are cut across the merged rows. A result's scan sorted by `OrderBy` uses the same sort
-under its session's budget. Each column ranks across two runs' batches as within one, with nulls last
-and NaN after +∞, and the runs' files are deleted once the sort is done, whether it was read to its
-end or not. A result ten times its budget sorts exactly, its peak within the budget. Refused memory,
-the sort waits for it in [the line](#the-line) and builds again what it was building: the rows of a
-batch appended to a store of their own once those before them are written, a run from the rows
-gathered, a merged batch from the row each run stood on as the batch began. A run's writer counts its
-blocks in the query's memory, which draws them from what the query waited for.
+An order over the groups of several packets, or over the rows of a result's scan (`OrderBy`), goes through
+one sort (`ExternalSort`). The rows (the order's results, the key's components that break ties, then the
+result's columns) gather in memory while there is room, and are sorted there when they all fit. When the
+engine asks for their room, those gathered so far are sorted and set aside in pages, a run, and the runs
+are merged back a chunk of each at a time, the first run's rows first among equals. Each column ranks
+across two runs as within one, with nulls last and NaN after +∞. Runs too many for a chunk each within the
+memory are merged by levels first.
 
-The operators on groups run over spilled groups in the order they are written. Each part applies the
-filters that come first to its own groups. The rows of every part then go through what follows, one
-batch at a time: a window counts them across the batches, a filter reads the results it names from
-columns of the rows, and each order after the first sorts what the one before it left. A window with
-no order before it takes the groups as the parts come, and once it is full no other part is built.
+The operators on groups run over the packets in the order they are written. Each packet applies the filters
+that come first to its own groups. What follows sees the rows of every packet, one batch at a time: a
+window counts them across the batches, a filter reads the results it names from columns of the rows, and
+each order after the first sorts what the one before it left. The columns of rows the groups chose, a first
+or a last row, are read from the source once for every packet, in the order of their places.
 
-The first groups of an order are kept alone as the rows come, a few of them, and are not written to
-the scratch. When the budget has no room for more of them and they hold more than a sixteenth of it,
-the question starts again with every group, which go to the scratch, and its order sorts them there.
-
-#### Part by part
-
-A core's result with no order or window over its groups is delivered part by part. Once the lanes have
-deposited their caches, one worker per lane but one takes the parts in turn. It applies one, applies
-the operators on groups to its groups (a filter on them, the fetch of chosen rows sized to the part),
-writes them into stores of the result's columns while they are in its cache, lets the part go, and
-hands its batches to the reader, at most one part per worker ahead of it. The reader applies the next
-part itself when none is waiting. The null groups follow as a part of their own, then the spilled
-parts. The first batch leaves once the first part is applied, and the result's window is cut across
-the parts' batches, each batch holding at most one part's groups. On 10⁷ keys, the first batch comes a
-quarter sooner at one lane and a third sooner at fourteen, where the whole result takes 0.58 of the
-time, its batches built on every lane. The lanes' tables merged in parts ([the merge](#the-merge)) are
-delivered the same way, each part built by whoever merged it. A part keeps what its table held of the
-query's memory until the reader is done with its batches, which the library's pool holds outside any
-query's count. At fourteen lanes, with its batches no longer built on the reader's thread alone once
-the merge is done, a million keys took 0.83 of the time and four aggregates 0.68.
-
-Not done yet: a key cursor over a result larger than its budget, which a merge of runs cannot seek in.
+The first groups of an order are kept alone as the rows come, a few of them. They go to disk like any
+others when they must: a group dropped meanwhile had as many better ones as the query takes, which are in
+the pages.
 
 ## 10. Plan and metrics
 
@@ -1446,7 +1329,6 @@ query and the statistics alone:
 | `Order`, `Kept` | `GroupOrdering.None`, `Streamed` on the key the groups close in, `Top` with the groups a heap keeps for a window, or a `Sort` of every group |
 | `ChosenRows` | the columns of chosen rows the result reads |
 | `Degree` | the most lanes the pass may run on |
-| `Core`, `CacheCapacity`, `Alpha` | whether the core holds the groups, the plan having asked for it at that degree, and its caches' capacity and α ([the core](#the-core)) |
 | `MostGroups` | the most groups the statistics allow, when they bound every component |
 
 A key's form is only known once its block is read, so the plan says what is possible and the
@@ -1454,20 +1336,15 @@ metrics say what happened. Once the result is read, its `ScanMetrics` carry `Gro
 `GroupMetrics` with:
 
 * `Groups`, the groups the pass found before any operator on them, and `PeakGroups`, the most held at
-  once, which a streaming group by keeps small, and which a core delivering part by part limits to
-  the parts applied and not yet built
-* `PeakBytes`, the most it held of its memory budget, and `Lanes` and `MergeParts`
-* what the core did: `Core`, `CacheEvictions`, `BypassedRows`, `Bursts`, `PendingBytes`,
-  `ReloadedBytes`, `Tables` and `TableSplits`
-* `SpilledParts`, the core's parts written to scratch, `SpilledRuns`, the lanes' tables written, and
-  `SpilledBytes`, what either wrote, zero until spilling starts
+  once, which a streaming group by keeps small, and which a result merged packet by packet limits to the
+  packets being merged
+* `PeakBytes`, the most it held of its memory budget, and `Lanes`
+* `MergeParts`, the packets the lanes' groups were merged in, none when one table took the others'
+  ([the merge](#the-merge))
+* `SpilledBytes`, the bytes of the pages written to disk, zero while the budget has room
 * the key blocks by how they were grouped: `KeyBlocksByRange` (constant, run-end), `KeyBlocksByCode`
   and `KeyBlocksHashed`
 * `TimeToFirstBatch`, the time from the first `MoveNextAsync` to the first batch
-* `CoreReason`, why the core held the groups (asked for, a lane's first rows, its first batch's
-  spread, the projection of its new groups past its first rows, or the memory budget), `None` when the
-  lanes' tables did, and `TurnedAfterRows`, the rows the first lane to turn had folded into its own
-  table, 0 on its first batch and -1 when no lane turned
 
 Both are properties outside the records' constructors. None of this goes through the scan's own
 counters, which every batch touches.
@@ -1496,8 +1373,8 @@ early](#24-stopping-early) describes.
 | arithmetic on results, `g.Sum(…) / g.Count()` | C# computes with results after the sink. Filtering or ordering by a ratio is LINQ to objects over the delivered groups, or a query over the result's scan |
 | joins, `let`, a query over a group's rows | one table, no binding per row |
 | a synchronous twin, `ToList()` | async only where there is I/O, and no synchronous twin of an asynchronous call (see [the founding constraints](03-architecture.md#1-founding-constraints)) |
-| an implicit order of groups | it used to change with the writer's encodings, so an order is asked for ([order](#63-order-orderby-thenby)). Without one, the order is not defined. At one lane the groups come in the order they were first met, and at more, in the merge's order: the largest lane's, then the others' as they merged in, or part by part of the key space, the parts cut by a hash seeded once per process, so two runs of a query in one process cut them alike. The repository's tests run with an internal switch that shuffles it, the same way for a process, so no test relies on it |
-| the same bits for a custom aggregator whose merge is not associative | every native aggregate gives the same bits whatever the caches' capacity, α and the order its states merge in ([how it is tested](#13-how-it-is-tested)), its consolidation made of merges alone. A merge that is not associative depends on that order, as it already depends on the order of the merges at more than one lane |
+| an implicit order of groups | it used to change with the writer's encodings, so an order is asked for ([order](#63-order-orderby-thenby)). Without one, the order is not defined: that of the largest lane's groups, then the others' as they merged in, or packet by packet, in whatever order the packets are ready. The repository's tests run with an internal switch that shuffles it, the same way for a process, so no test relies on it |
+| the same bits for a custom aggregator whose merge is not associative | every native aggregate gives the same bits whatever the order its states merge in and whatever went to disk ([how it is tested](#13-how-it-is-tested)). A merge that is not associative depends on that order, as it already depends on the order of the merges at more than one lane |
 | a switch to plain float sums | the reproducible sum costs nothing measurable on a pass over runs or a sorted key, a fifth more on a group by keyed row by row, and a third more at a million groups, whose 32 bytes per group leave the cache. It is more accurate, and a second semantics would be a second test matrix |
 | grouping sets | later, as operators of the same pipeline; the first is a `ROLLUP` along a list ([5.11](#511-prefixes-of-a-list)) |
 | parts of an exact distinct count | its states are the values themselves, as many as the rows at worst; an approximate distinct count takes parts ([5.8](#58-parts-of-a-question-merged)) |
@@ -1509,14 +1386,14 @@ early](#24-stopping-early) describes.
 | the two syntaxes build one plan | the guide's queries, written both ways, compared plan for plan |
 | the compile-time boundary of [the shape](#1-the-shape) | `tests/MustNotCompile`, with exactly the expected diagnostics |
 | every answer is right | each key form of [keys, block by block](#91-keys-block-by-block) × each [aggregate](#5-aggregates) × degree 1 and the machine's, against LINQ to objects over `ToRecordsAsync`, on the conformance corpus and the type matrix |
-| answers do not depend on the degree or the split | every answer except the order-bound ones, float sums included, is the same bits at degrees 1 to the machine's, over a file written in two row orders, and over a dataset split into 1, 2 and 7 objects, before and after compaction, and also at every capacity of the lanes' caches, every α the internal switch forces (1, 2, 4, 8), and spilled under a heap ten times too small |
-| no batch is left behind | a holder of a part slowed on purpose while the lanes deposit: every deposited batch is applied and the pending bytes counted at the governor, and a pass cancelled in the middle of its bursts gives its budget back to zero |
-| a group by whose lanes' tables outgrow its budget still ends under it | `CorePressureTests`: fourteen lanes on 10⁵ keys under 85, 70 and 50 % of what their tables reserve at most, refused with the core off and exact with it, every reservation given back, with twice as many lanes as the pool may run threads and every wait on a task |
-| pending batches are bounded | the entries a part holds pending never exceed α times its groups, nor the rows its caches missed |
-| the sub-tables are read back little | the bytes of sub-tables a burst reads again stay under ≈ 2s/α per entry, s being a group's bytes in a sub-table, and none on keys met twice at fourteen lanes once the sub-tables are grown |
-| memory is at most that of the plain lane tables | the peak, caches included, is at most that of a table on each lane, at the same degree, at degree 1 and at the machine's, on keys met twice, ten times, and once |
+| answers do not depend on the degree or the split | every answer except the order-bound ones, float sums included, is the same bits at degrees 1 to the machine's, over a file written in two row orders, and over a dataset split into 1, 2 and 7 objects, before and after compaction, and under budgets ten times too small |
+| a query ends whatever memory it has | `NeverRefusedTests`, `ScarceMemoryTests`, `GroupSpillTests`: every key form, aggregate and order, exact, under a half and a tenth of what it holds granted everything, and under 4 MiB |
+| a refusal costs nothing but time | `InjectedRefusalTests`: requests refused at random, in the middle of batches, merges and sorts, and the answers of the query that was refused none |
+| a budget is never passed | the peak each of those tests reads, at most the ceiling; nothing held and no file left at the end |
+| queries that share a budget all end | `MemoryWallTests`, `SharedBudgetTests`: many queries at once under one budget, readers that stopped among them, queries inside queries, and jobs beside them |
+| the memory does not grow with the rows | ten times the rows, and the same peak |
+| the engine decides right | `MemoryEngineTests`, `RoomTests`, `SpoolTests`: who is served, who goes to disk and who waits, state by state, and thousands of steps drawn at random |
 | the round trips stay where they are | the requests and the dependent steps of a group by over a source with latency, as ratchets in `GroupRoundTripTests` |
-| queries share fairly | two to eight queries at once under one budget: none holds more than its share once the threshold is reached, and the one past it is governed first |
 | a `Where` on keys prunes like a filter | `LiveBlocks` equals that of the equivalent `Where` on rows |
 | the first batch only waits for the first split | the time to first batch of a scan, a projection, a `Distinct` and a group by that streams, on two files sixteen times apart in size, locally and over the HTTP source with latency (`tests/Vorticity.Tests/IO/HttpRangeSegmentSource.cs`) |
 | memory is the window plus the open state | `LiveMemoryTests`: a streaming group by's peak stays flat as its groups grow a hundredfold, and a high-cardinality group by's follows its groups, not the degree times its groups. `KeyTopTests`: a top-k on the key holds its groups within the degree times one and a half `k` plus a batch, at degrees 1 and 4, and on an integer's extreme the same at 1, 4 and 14, ties ranked by the key as LINQ ranks them. `ClosedTopTests`: a top-k on any aggregate of a sorted key is LINQ's at degrees 1, 4 and 14, holds its groups within a bound of `k`, and answers under a budget that every group exceeds |

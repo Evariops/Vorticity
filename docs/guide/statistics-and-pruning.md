@@ -54,7 +54,7 @@ by them, or left to decode.
 delivered, the `Requests` and `BytesRequested` made to the source, `BlocksDecoded`, `BlocksPruned`,
 and the `CacheHits` from the session's segment cache ([threads.md](threads.md)). For a group by,
 `Grouping` adds a `GroupMetrics`: the groups found and the most held at once, the peak memory, the
-lanes, what was spilled, and the time to the first batch ([queries.md](queries.md)).
+lanes, what was written to disk, and the time to the first batch ([queries.md](queries.md)).
 
 The plan's bytes and the run's differ by the zone maps. The plan counts each segment once, 13 of them
 and 211 004 bytes including the 2 124 bytes of zone maps it consulted. The run made 12 requests for

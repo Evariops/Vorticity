@@ -257,7 +257,7 @@ broken by depth, a prefix before what it starts, then by a hash of the path, so 
 lane or many and a window of the first holds the parents of what it holds. Without an order, the groups come in no
 promised order.
 
-The paths are held under the session's memory budget. Those it does not hold go to the scratch and are read back a
+The paths are held under the session's memory budget. Those it has no room for go to disk and are read back a
 part of the tree at a time: the answer is the same, and takes longer.
 
 A dataset can keep the paths of a list by emitter in its objects (`DatasetOptions.ListPaths`), and a group by
@@ -630,7 +630,7 @@ The size of a partial follows its groups. In the tests, a question by region and
 quantile and an approximate distinct count wrote partials of 68 to 81 KB for 28 to 35 groups each, the
 sketches taking most of that. A question by key over 800 000 rows gave partials of 2.2 to 3.8 MB for
 about 170 000 to 290 000 groups. A part runs under its session's memory budget like any question, and a part
-whose groups do not fit spills them and still gives its states. The merge does the same.
+whose groups do not fit writes them to disk and still gives its states. The merge does the same.
 
 A question takes parts when every aggregate in it is one a state answers whole: a count of rows, a
 sum, least, greatest or mean of a number column, a distribution or quantile of one, or an approximate

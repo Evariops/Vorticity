@@ -846,7 +846,7 @@ process to run beside the application, the companion weighed in §10.6.
 threshold, the bytes are held and sent in one put at completion, with their checksum in a header.
 Past it, the upload starts a multipart upload, sends each part as it fills and lets the pipe's
 backpressure slow the writer when the link is the bottleneck. The parts in flight, four by default,
-are held in buffers reserved through the memory governor. Completion sends the last part and
+are held in buffers counted in the memory of whoever writes. Completion sends the last part and
 completes the upload with the whole object's checksum. A writer that is abandoned cancels the
 upload at once, its parts in flight included, and aborts it under a deadline of its own, 30 seconds,
 so that a caller who gave up is not held by the abort, and an upload the abort could not reach is
@@ -1227,7 +1227,7 @@ it, and an option turns it on once it does.
 |---|---|---|
 | S3 is sent XXH3-128 in one request | CRC-64/NVME on every put | the byte order of `x-amz-checksum-xxhash128` is to check against the service first, as [the checksums](#113-checksums) ask |
 | `x-ms-content-crc64` as Azure's reference shows it | low byte first, as Azure's SDK sends it | to check against the service |
-| the parts in flight reserved through the memory governor | bounded by `PartsInFlight`, and a conditional put held whole by `MaxHeldBytes` | the governor's reservation of upload buffers comes in a change of its own |
+| the parts in flight counted in the memory of whoever writes | bounded by `PartsInFlight`, and a conditional put held whole by `MaxHeldBytes` | a store knows no work: counting its upload buffers comes in a change of its own |
 | a dataset sends its data object's parts as it writes | the object goes up at the commit, from the dataset's buffer | the dataset holds the object until then anyway, and the gain of an early start is to measure against a service |
 | a completion answered 409 starts a new upload | it does when the content can be sent again, held in memory or spooled, and throws for a stream sent as it was read | a stream is read once |
 | Cloud Storage takes a conditional put up to 5 TiB | from bytes in memory or spooled on disk, and from a stream held in memory up to `MaxHeldBytes` | the service takes no precondition on the parts of an upload |
