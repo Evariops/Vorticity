@@ -731,7 +731,7 @@ internal sealed class MemoryEngine
 
             Waiter waiter = new Waiter(this, holder, laysOut, gives: laysOut || holder is Workspace { IsOwed: true }, _arrivals++)
             {
-                HasCleared = before is { HasCleared: true },
+                Cleared = before?.Cleared ?? 0,
             };
             _waits++;
             _line.Add(waiter);
@@ -1014,7 +1014,8 @@ internal sealed class MemoryEngine
             return false;
         }
 
-        if (told.Under is { } lacks && Largest(told, lacks, spares: false, out _) is { } largest && TryLayOut(told, largest))
+        if (told.Under is { } lacks && !(told.Holder is Room && HadAllGo(told, lacks, lacks.Lack(Needed(told.Holder), laysOut: false)))
+            && Largest(told, lacks, spares: false, out _) is { } largest && TryLayOut(told, largest))
         {
             return true;
         }
@@ -1032,6 +1033,43 @@ internal sealed class MemoryEngine
 
         Reply(told, new Answer(AnswerKind.TooMuch));
         return true;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="waiter"/> had as many states go as there are, and would still not have the <paramref name="lack"/> it
+    /// waits for if they all went again: it then does with less, or waits, and they get on.
+    /// </summary>
+    /// <remarks>
+    /// What a merge reads comes back as soon as it goes. Two readers whose tables stay had it go for batches of 786 KiB and
+    /// 1.8 MiB, 12 000 times a second and for good, where all that three merges shared was 425 KiB (2026-12-31).
+    /// </remarks>
+    private bool HadAllGo(Waiter waiter, MemoryCeiling under, long lack)
+    {
+        if (!waiter.HasCleared)
+        {
+            return false;
+        }
+
+        int states = 0;
+        long gives = 0;
+        foreach (Work work in CollectionsMarshal.AsSpan(_works))
+        {
+            if (!work.Ceiling.IsUnder(under))
+            {
+                continue;
+            }
+
+            foreach (Workspace space in CollectionsMarshal.AsSpan(work.Spaces))
+            {
+                if (space != waiter.Holder && !space.IsPinned && space.Present + space.Away > 0)
+                {
+                    states++;
+                    gives += space.Present;
+                }
+            }
+        }
+
+        return waiter.Cleared >= states && gives < lack;
     }
 
     /// <summary>
@@ -1476,7 +1514,7 @@ internal sealed class MemoryEngine
         Work own = waiter.Holder.Work;
         bool isDue = own.Taken + need <= Guarantee(own);
         bool isHeld = false;
-        for (int at = _works.Count - 1; at >= 0; at--)
+        for (int at = HadAllGo(waiter, under, lack) ? -1 : _works.Count - 1; at >= 0; at--)
         {
             Work work = _works[at];
             if (work != own && work.Ceiling.IsUnder(under) && (isDue || work.Age > own.Age) && (work.IsAtCaller || work.Taken > Guarantee(work))
@@ -1707,7 +1745,7 @@ internal sealed class MemoryEngine
         Promise(space.Work, promised);
         if (space != waiter.Holder && !waiter.Gives)
         {
-            waiter.HasCleared = true;
+            waiter.Cleared++;
         }
 
         Reply(waiter, new Answer(AnswerKind.LayOut, Space: space, Promised: promised));
@@ -1794,7 +1832,10 @@ internal sealed class MemoryEngine
         internal bool Gives { get; }
 
         /// <summary>Whether it had another state laid out for what it asks: it has what that gave before those that did not.</summary>
-        internal bool HasCleared { get; set; }
+        internal bool HasCleared => Cleared > 0;
+
+        /// <summary>The states it had laid out for what it asks.</summary>
+        internal int Cleared { get; set; }
 
         /// <summary>Its rank among those that came.</summary>
         internal long Arrival { get; }

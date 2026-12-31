@@ -347,6 +347,93 @@ public sealed class MemoryEngineTests : IDisposable
         merge.Space.Dispose();
     }
 
+    /// <summary>
+    /// Two lanes each read a table that stays, and wait for a batch the rest of the memory never holds; nor does it hold the pages
+    /// and the batch of any of three merges. What they read goes for a lane once, not each time it comes back: the lane is then
+    /// told to cut its batch, and everyone ends.
+    /// </summary>
+    [Fact]
+    public async Task A_batch_the_others_never_make_room_for_is_cut()
+    {
+        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        stop.CancelAfter(TimeSpan.FromSeconds(30));
+        MemoryEngine engine = new MemoryEngine(64 * Page, Page);
+        using Work oldest = engine.Begin(new PageFileOptions(_directory));
+        using Work older = engine.Begin(new PageFileOptions(_directory));
+        Work[] younger = [.. Enumerable.Range(0, 3).Select(_ => engine.Begin(new PageFileOptions(_directory)))];
+        TaskCompletionSource isRead = new TaskCompletionSource();
+        Workspace[] tables = [oldest.Open(new TotalsByKey.Nothing()), older.Open(new TotalsByKey.Nothing())];
+        foreach (Workspace table in tables)
+        {
+            _ = await RentAsync(table, 25);
+        }
+
+        Task<int>[] reads = [ReadAsync(oldest, tables[0]), ReadAsync(older, tables[1])];
+        int turns = (await Task.WhenAll(younger.Select(MergeAsync))).Max();
+        int[] cuts = await Task.WhenAll(reads);
+        Array.ForEach(younger, static work => work.Dispose());
+
+        Assert.InRange(cuts.Max(), 1, 5);
+        Assert.InRange(turns, 1, 100);
+        Assert.InRange(engine.State.LaidOut, 1, 200);
+
+        // How many times its batch was cut.
+        Task<int> ReadAsync(Work work, Workspace table) => new OtherLane().RunAsync(async () =>
+        {
+            using (Step step = await table.StepAsync(stop.Token))
+            {
+                table.IsPinned = true;
+            }
+
+            await isRead.Task.WaitAsync(stop.Token);
+            using Room batch = work.OpenRoom();
+            for (int cut = 0, pages = 24; ; cut++, pages /= 2)
+            {
+                if (batch.Account.TryTake(pages * Page) || (await batch.FitAsync(stop.Token) && batch.Account.TryTake(pages * Page)))
+                {
+                    batch.Account.Give(pages * Page);
+                    table.Dispose();
+                    return cut;
+                }
+
+                batch.Smaller();
+            }
+        });
+
+        // How many times it read its pages before it held them and its batch at once.
+        Task<int> MergeAsync(Work work) => new OtherLane().RunAsync(async () =>
+        {
+            KeptPages runs = new KeptPages(work, to: null, isReader: true);
+            using Workspace space = runs.Space;
+            using Room batch = work.OpenRoom();
+            for (int turn = 1; ; turn++)
+            {
+                while (runs.Pages.Count < 8)
+                {
+                    using Step step = await space.StepAsync(stop.Token);
+                    while (runs.Pages.Count < 8 && step.TryRentPage(out Block page))
+                    {
+                        runs.Pages.Add(page);
+                    }
+                }
+
+                isRead.TrySetResult();
+                Assert.True(batch.Account.TryTake(7 * Page) || (await batch.FitAsync(stop.Token) && batch.Account.TryTake(7 * Page)));
+                using (Step step = await space.StepAsync(stop.Token))
+                {
+                    if (runs.Pages.Count == 8)
+                    {
+                        batch.Account.Give(7 * Page);
+                        return turn;
+                    }
+                }
+
+                batch.Account.Give(7 * Page);
+                batch.Settle();
+            }
+        });
+    }
+
     [Fact]
     public async Task A_step_that_asks_for_more_than_there_is_says_so()
     {
