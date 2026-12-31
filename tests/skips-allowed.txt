@@ -48,3 +48,9 @@ Vorticity.Tests.IO.LocalFileSourceTests.AFileTheOpenReadWholeIsScannedFromThatRe
 Vorticity.Tests.IO.LocalFileSourceTests.AScanItsZoneMapsRuleOutMapsNothing                         # maps the path it opens
 Vorticity.Tests.IO.LocalFileSourceTests.ASessionThatKeepsNoMappingScansWithoutOneOnWindows         # maps the path it opens
 Vorticity.Tests.IO.LocalFileSourceTests.AScanOfManySegmentsSmallerThanAPageMapsTheFileEverywhere   # maps the path it opens
+#
+# A test method whose case holds in a 64-bit process only: a 32-bit one reads a file by copy, in blocks larger than the budget
+# the case is held to, and its arrays of references are half as long.
+Vorticity.Tests.Aggregation.PackedKeysTests.APackedKeySpilledReadsEachPartBackItsNullsIncluded
+Vorticity.Tests.Aggregation.ExternalSortTests.RunsMergeInTheOrderOfAKeyOfAnyKind
+Vorticity.Tests.Aggregation.WorkCounterTests.EveryQueryDoesTheWorkItDidAtOneLane

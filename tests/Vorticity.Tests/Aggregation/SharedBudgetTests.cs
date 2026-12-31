@@ -217,8 +217,10 @@ public sealed partial class SharedBudgetTests
         const int Bytes = 64 << 20;
         QueryMemoryBudget process = QueryMemoryBudget.Process;
 
-        // What the tests before left in the pool goes now, and not as this one measures.
+        // What the tests before left in the pool goes now, and not as this one measures; collected twice, neither of the two last
+        // full collections the heap knows by what was let go before them dates from before it.
         Blocks.Trim();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
         using TestMemory memory = new TestMemory(process);
         Assert.True(Blocks.TryRent(memory.Account, Bytes, out Block<byte> block));
         Blocks.Return(memory.Account, block);
