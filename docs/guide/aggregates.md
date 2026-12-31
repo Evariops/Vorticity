@@ -455,6 +455,24 @@ Both are the same bits however the scan is cut and at any degree of parallelism:
 register are integers, and merging adds the counts or keeps the larger register. A NaN is skipped, and
 an approximate count takes 0.0 and -0.0, or two NaNs, as one value, as the exact count does.
 
+## The most frequent values
+
+`MostFrequentAsync` gives the values a column holds most often, with exact counts:
+
+```csharp
+FrequentValues<string> cities = await file.Scan<Reading>().MostFrequentAsync(r => r.City, 10);
+foreach (FrequentValue<string> city in cities.Values)
+{
+    Console.WriteLine($"{city.Value}: {city.Count} rows of {cities.Rows}");
+}
+```
+
+Its memory does not grow with the values, where a `GroupBy` holds one group for each. It reads the rows twice,
+and gives only values that hold more than a 16 384th of the rows when the column has more values than that:
+`MostLeftOut` tells how many rows a value it leaves out may have. For the most frequent values of each group,
+count the pairs with a `GroupBy`, then keep the first of each group with
+[`TakeBy`](read-rows.md#the-first-rows-of-each-value).
+
 ## An aggregator of your own
 
 ```csharp

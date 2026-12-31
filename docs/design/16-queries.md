@@ -57,6 +57,7 @@ two columns of a file, and it buys names, batches by default, and no cap on the 
 |---|---|---|
 | `Scan<TRecord>` | `Where`, `Rows`, `OrderBy`, `OrderByDescending`, `With` | `Scan<TRecord>` |
 | `Scan<TRecord>` | `TakeBy(n, r => key)` | `Scan<TRecord>` over the rows kept ([`TakeBy`](#76-takeby)) |
+| `Scan<TRecord>` | `MostFrequentAsync(r => e, n)` | the values the column holds most often ([most frequent values](#81-the-most-frequent-values)) |
 | `Scan<TRecord>` | `Select(r => e)`, or `Select(r => (e1, e2, …))` | `Projection<T>`, or `Projection` for several values ([select on a scan](#73-select-on-a-scan)) |
 | `Scan<TRecord>` | `GroupBy(r => …)` | `GroupedScan<TRecord, TKey>` ([keys](#4-keys)) |
 | `GroupedScan` | `Where(g => …)`, `OrderBy`, `OrderByDescending`, `Skip`, `Take` | `GroupedScan`, and once ordered `OrderedGroupedScan`, which adds `ThenBy` and `ThenByDescending` |
@@ -1014,6 +1015,31 @@ complete (see [answers without rows](12-index-reads.md#4-answers-without-rows)).
 and mean are always computed, never read from the statistics, because the writer summed in an order of
 its own, and an answer taken from there would change with the split of the data
 ([sums](#51-sums-exact-and-the-same-bits-whatever-the-cut)).
+
+### 8.1 The most frequent values
+
+`scan.MostFrequentAsync(r => r.Url, 10)` gives the ten values a column holds most often, their rows counted
+exactly, in a memory that does not grow with the values (`Scan/Scan.MostFrequent.cs`). The rows are read twice:
+
+1. Each lane groups its rows by the value, in a table it cuts down to 16 384 groups whenever it holds twice as
+   many: what the first group past those has is taken off every count, and the groups nothing is left of are
+   forgotten (J. Misra and D. Gries, *Finding repeated elements*, 1982). What a count lost is known, and is no
+   more than a 16 384th of the rows, over all the lanes.
+2. The values whose count, with what it may have lost, reaches the last of those asked for are counted again, by
+   an `In` the file's structures prune by.
+
+The answer is the same at any degree, although what each lane forgets is not: a column of at most 16 384 values
+is counted whole at the first read, and of any other, a value is given only when it has more rows than a
+16 384th of them, which no lane can have forgotten. `MostLeftOut` says how many rows a value left out may have.
+A column whose values are all rarer gives none, and a group by with an order and a `Take` gives its first ones,
+in a memory that grows with the values. A null is no value.
+
+For each group, the counts of the pairs and [`TakeBy`](#76-takeby) give the most frequent values:
+
+```csharp
+scan.GroupBy(r => (r.Tenant, r.Url)).Select(g => (g.Key.Tenant, g.Key.Url, g.Count())).As<Visits>()
+    .OrderByDescending(v => v.Count).TakeBy(10, v => v.Tenant)
+```
 
 ## 9. Execution
 
