@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Expressions;
 
@@ -52,27 +53,41 @@ internal sealed class TopFeed
     internal TopFeed At(long first) => first == 0 ? this : new TopFeed(_held, _first + first);
 
     /// <summary>Adds the rows a batch keeps, whose column of the order is <paramref name="node"/>, one read at a time.</summary>
-    internal void Add(RecordBatch batch, int node, CancellationToken cancellationToken)
+    internal async ValueTask AddAsync(RecordBatch batch, int node, CancellationToken cancellationToken)
     {
         if (batch.SelectedRows == 0)
         {
             return;
         }
 
-        lock (_held.Gate)
+        await EnterAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            _held.Top.Add(batch.Arena, node, batch.RowCount, batch.SelectionWords, _first + batch.StartRow, cancellationToken);
+            await _held.Top.AddAsync(batch, node, _first + batch.StartRow, cancellationToken).ConfigureAwait(false);
             Publish();
+        }
+        finally
+        {
+            _held.Gate.Release();
         }
     }
 
+    /// <summary>The top is this read's until it releases the gate: a read that holds it waits for no other.</summary>
+    private ValueTask EnterAsync(CancellationToken cancellationToken) =>
+        Execution.HeldLane.AwaitAsync(new ValueTask(_held.Gate.WaitAsync(cancellationToken)));
+
     /// <summary>Sets the edge as soon as the top holds the rows it keeps, rather than once it gathered as many again: for the reads about to start.</summary>
-    internal void Settle(CancellationToken cancellationToken)
+    internal async ValueTask SettleAsync(CancellationToken cancellationToken)
     {
-        lock (_held.Gate)
+        await EnterAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            _held.Top.Settle(cancellationToken);
+            await _held.Top.SettleAsync(cancellationToken).ConfigureAwait(false);
             Publish();
+        }
+        finally
+        {
+            _held.Gate.Release();
         }
     }
 
@@ -92,7 +107,7 @@ internal sealed class TopFeed
     /// <summary>What the feeds of one top share.</summary>
     private sealed class Held(TopKeep top, string path, bool descending)
     {
-        internal readonly Lock Gate = new Lock();
+        internal readonly SemaphoreSlim Gate = new SemaphoreSlim(1, 1);
         internal readonly TopKeep Top = top;
         internal readonly string Path = path;
         internal readonly bool Descending = descending;

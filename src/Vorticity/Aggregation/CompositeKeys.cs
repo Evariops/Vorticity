@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Types.Numerics;
 using Vorticity.Writing;
 
@@ -134,8 +135,6 @@ internal sealed class CompositeKeys : GroupKeys
 
     internal override GroupKeys Fresh() => new CompositeKeys(_parts);
 
-    internal override GroupKeys ForPart(TableArrays? account = null) => new CompositeKeys(_parts, account);
-
     /// <summary>The table of the encoded tuples, the groups' keys.</summary>
     internal override long Footprint => _table.Footprint;
 
@@ -173,26 +172,12 @@ internal sealed class CompositeKeys : GroupKeys
         MergeSeen(target);
     }
 
-    internal override void Parts(ulong seed, int shift, Span<byte> parts)
-    {
-        for (int g = 0; g < Count; g++)
-        {
-            parts[g] = (byte)((seed == MergeHash.Seed ? HashOf(g) : MergeHash.Of(_table.KeyOf(g), seed)) >> shift);
-        }
-    }
-
     /// <summary>The hash of group <paramref name="group"/>'s tuple under <see cref="MergeHash.Seed"/>: the table's, unless it took a seed of its own.</summary>
     private ulong HashOf(int group) => _table.Reseeded ? MergeHash.Of(_table.KeyOf(group), MergeHash.Seed) : _table.HashOf(group);
 
     internal override bool Spills => true;
 
     internal override GroupKeys ForSpill(TableArrays? account) => new CompositeKeys(_parts, account);
-
-    internal override void Reserve(int groups) => _table.Reserve(groups, groups);
-
-    internal override void ReserveAllNew(int groups) => _table.Reserve(groups, groups / 2);
-
-    internal override long GrowthFor(int more) => _table.GrowthFor(more);
 
     internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {

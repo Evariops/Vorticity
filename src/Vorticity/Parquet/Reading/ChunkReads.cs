@@ -209,12 +209,12 @@ internal static class ChunkReads
     /// Cuts the read of row group <paramref name="group"/> into <paramref name="windows"/>: each the pages
     /// of a run of batches its rows from <paramref name="first"/> to <paramref name="end"/> need, which
     /// <paramref name="live"/> leaves, twice as many batches as the window before it from one until a
-    /// window holds half of <see cref="MaxWindowBytes"/>, as many after, the first with what precedes
+    /// window holds half of the bytes <paramref name="shape"/> gives it, as many after, the first with what precedes
     /// each chunk's first page; and places each reader's pages in
     /// <paramref name="maps"/>, from its chunk's start. A page goes with the window of its first row:
     /// a batch's pages are all read once the windows up to its own are. False, and nothing cut, where the
     /// group is read in one request: from a source that reads in place, under
-    /// <see cref="WindowedBytes"/> of pages to read, or where a chunk has no offset index that tiles it, an
+    /// <see cref="WindowedBytes"/> of pages to read but for a narrow read, or where a chunk has no offset index that tiles it, an
     /// encrypted one among them.
     /// </summary>
     internal static bool Windows(
@@ -227,6 +227,7 @@ internal static class ChunkReads
         long end,
         int batchRows,
         long rows,
+        ParquetReadShape shape,
         List<ReadWindow> windows,
         PageLocation[]?[] maps)
     {
@@ -255,7 +256,7 @@ internal static class ChunkReads
             }
         }
 
-        if (bytes <= file.Options.WindowedBytes)
+        if (bytes <= file.Options.WindowedBytes && !shape.IsNarrow)
         {
             return false;
         }
@@ -301,7 +302,7 @@ internal static class ChunkReads
             }
 
             from += size;
-            if (window.Bytes * 2 <= file.Options.MaxWindowBytes)
+            if (window.Bytes * 2 <= shape.WindowBytes)
             {
                 size = Math.Min(size * 2, endBatch);
             }

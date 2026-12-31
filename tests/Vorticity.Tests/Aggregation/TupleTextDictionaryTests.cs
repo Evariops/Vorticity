@@ -31,7 +31,7 @@ public sealed class TupleTextDictionaryTests
     public void ADictionaryTextGroupsAsItsValues()
     {
         ColumnShape[] shapes = [Shape("t", VortexType.Utf8.Nullable), Shape("n", VortexType.Int64)];
-        TupleLayout layout = TupleLayout.Of(shapes, memory: null)!;
+        TupleLayout layout = TupleLayout.Of(shapes)!;
         TupleKeys keys = new TupleKeys(layout, probeAhead: 0, account: null);
         CanonicalArena arena = new CanonicalArena();
         int text = Texts(arena, Entries, Codes, row => row != NullRow);
@@ -68,7 +68,7 @@ public sealed class TupleTextDictionaryTests
         const int Rows = 3_000;
         Random random = new Random(20_261_228);
         ColumnShape[] shapes = [Shape("t", VortexType.Utf8.Nullable), Shape("n", VortexType.Int64), Shape("u", VortexType.Utf8.Nullable)];
-        TupleKeys keys = new TupleKeys(TupleLayout.Of(shapes, memory: null)!, probeAhead: 0, account: null);
+        TupleKeys keys = new TupleKeys(TupleLayout.Of(shapes)!, probeAhead: 0, account: null);
         Dictionary<(string?, long, string?), int> expected = [];
         CanonicalArena chunk = named ? new RetainingArena() : new CanonicalArena();
         Block<int> rowGroups = Blocks.Allocate<int>(Rows);

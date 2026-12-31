@@ -9,22 +9,28 @@ using Xunit;
 namespace Vorticity.Tests.Aggregation;
 
 /// <summary>
-/// Groups many enough for their lanes to be merged in parts, each part of the key space by a task,
-/// read as one: every kind of state merged from the part of each lane it holds, the null group, a
-/// composite whose columns' indexes are merged once, and the answers .NET gives.
+/// Groups of several lanes merged into one table where they are few, or in packets where the memory is short, each a share of
+/// the key space: every kind of state merged from what each lane holds of it, the null group, a composite, and the answers
+/// .NET gives.
 /// </summary>
 public sealed partial class ParallelMergeTests
 {
     private const int Rows = 240_000;
 
-    [Fact]
-    public async Task EveryStateMergesByParts()
+    [Theory]
+    [InlineData(1L << 30)]
+    [InlineData(4L << 20)]
+    public async Task EveryStateMerges(long bytes)
     {
         Row[] rows = Rows_();
         string path = await WriteAsync(rows);
         try
         {
-            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 4;
+                options.MemoryBudget = Budgets.Of(bytes);
+            });
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation byKey = file.Scan<Row>()
                 .GroupBy(r => r.Key)
@@ -32,11 +38,8 @@ public sealed partial class ParallelMergeTests
                     g.Key, g.Count(), g.Sum(x => x.Value), g.Average(x => x.Value), g.Variance(x => x.Value), g.CountDistinct(x => x.Text),
                     g.Any(x => x.Value > 90), g.Min(x => x.Text), g.Max(x => x.Value), g.First().Value));
 
-            // In parts, whichever lane the queue gave most ranges: under load, the merge may weigh
-            // a merge in series the faster.
-            byKey.Plan.MergeInParts = true;
             List<KeyStats> stats = await ListAsync(byKey.As<KeyStats>());
-            Assert.True(byKey.Plan.LastRun!.MergeParts > 1, $"{byKey.Plan.LastRun.MergeParts} parts");
+            Assert.True(byKey.Plan.LastRun!.MergeParts > 1 || bytes > 4L << 20, $"{byKey.Plan.LastRun.MergeParts} packets");
 
             // The null key as a number no key holds.
             Dictionary<int, KeyStats> read = stats.ToDictionary(s => s.Key ?? int.MinValue);
@@ -44,7 +47,7 @@ public sealed partial class ParallelMergeTests
             Assert.Equal(expected.Length, read.Count);
             Assert.Contains(int.MinValue, read.Keys);
 
-            // Each group counted once, as its part is read, whether the merge or the reader went ahead.
+            // Each group counted once, whether the merge or the reader went ahead.
             Assert.Equal(expected.Length, byKey.Metrics.Grouping!.Groups);
             foreach (IGrouping<int?, Row> group in expected)
             {
@@ -66,11 +69,9 @@ public sealed partial class ParallelMergeTests
                 Assert.Equal(of[0].Value, got.FirstValue);
             }
 
-            // A composite: each lane's indexes of its columns merged into one first, then its tuples by parts.
+            // A composite.
             Vorticity.Aggregation byPair = file.Scan<Row>().GroupBy(r => (r.Name, r.Small)).Select(g => (g.Key.Name, g.Key.Small, g.Count(), g.Sum(x => x.Value)));
-            byPair.Plan.MergeInParts = true;
             List<PairStats> pairs = await ListAsync(byPair.As<PairStats>());
-            Assert.True(byPair.Plan.LastRun!.MergeParts > 1, $"{byPair.Plan.LastRun.MergeParts} parts");
             Assert.Equal(
                 rows.GroupBy(r => (r.Name, r.Small)).Select(g => new PairStats(g.Key.Name, g.Key.Small, g.Count(), g.Sum(r => r.Value))).OrderBy(p => p.Name, StringComparer.Ordinal).ThenBy(p => p.Small),
                 pairs.OrderBy(p => p.Name, StringComparer.Ordinal).ThenBy(p => p.Small));

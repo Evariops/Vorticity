@@ -10,34 +10,29 @@ using Xunit;
 namespace Vorticity.Tests.Aggregation;
 
 /// <summary>
-/// The spill: a group by whose budget cannot hold its groups even once each
-/// writes the largest parts of its core to the scratch, and delivers them one at a time after the parts
-/// it held, exact, every reservation and every file given back.
+/// The spill: a group by whose budget cannot hold its groups even once each writes packets of them to the scratch, and
+/// delivers them one at a time, exact, everything held and every file given back.
 /// </summary>
-[Collection(nameof(CorePressureCollection))]
+[Collection(nameof(MemoryPeaksCollection))]
 [Trait("Category", "RunsAlone")]
 public sealed partial class SpillTests
 {
     private const int Keys = 200_000;
 
     [Theory]
-    [InlineData(1, 20, true)]
-    [InlineData(1, 10, true)]
-    [InlineData(4, 20, true)]
-    [InlineData(14, 20, true)]
-    [InlineData(14, 10, true)]
-    [InlineData(1, 20, false)]
-    [InlineData(14, 10, false)]
-    public async Task AGroupByItsBudgetCannotHoldSpillsAndEndsExact(int degree, int percent, bool parted)
+    [InlineData(1, 20)]
+    [InlineData(1, 10)]
+    [InlineData(4, 20)]
+    [InlineData(14, 20)]
+    [InlineData(14, 10)]
+    public async Task AGroupByItsBudgetCannotHoldSpillsAndEndsExact(int degree, int percent)
     {
-        // Part by part, the parts held in memory come out as the workers apply them; whole, they come
-        // out together, then the parts spilled one at a time.
         (string path, long[] expected) = await WriteAsync();
         string scratch = TestScratch.Create("vorticity-spill-");
         try
         {
             long peak = await PeakAsync(path, degree);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 100 * percent);
+            QueryMemoryBudget budget = Budgets.Of(peak / 100 * percent);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -47,7 +42,6 @@ public sealed partial class SpillTests
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation sums = Sums(file);
-            sums.Plan.CoreParted = parted;
             int read = 0;
             await foreach (KeySum sum in sums.As<KeySum>().ToRecordsAsync(Ct))
             {
@@ -57,96 +51,8 @@ public sealed partial class SpillTests
 
             Assert.Equal(Keys, read);
             GroupMetrics grouping = sums.Metrics.Grouping!;
-            Assert.True(grouping.SpilledParts > 0, $"no part spilled under {budget.CeilingBytes:N0} bytes of {peak:N0}");
-            Assert.True(grouping.SpilledBytes > 0);
+            Assert.True(grouping.SpilledBytes > 0, $"no page written under {budget.CeilingBytes:N0} bytes of {peak:N0}");
             Assert.Equal(0, budget.ReservedBytes);
-            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
-        }
-        finally
-        {
-            Directory.Delete(scratch, recursive: true);
-            System.IO.File.Delete(path);
-        }
-    }
-
-    /// <summary>
-    /// A budget that writes the parts many small runs, a round of the parts after the other: they are read ahead, or gathered
-    /// first, in <paramref name="fewer"/> times fewer reads than one a run.
-    /// </summary>
-    [Theory]
-    [InlineData(1_024, 4)]
-    [InlineData(512, 3)]
-    [InlineData(256, 4)]
-    public async Task ManySmallRunsOfThePartsAreGatheredBeforeTheyComeBack(int kib, int fewer)
-    {
-        (string path, long[] expected) = await WriteAsync();
-        string scratch = TestScratch.Create("vorticity-spill-");
-        try
-        {
-            QueryMemoryBudget budget = new QueryMemoryBudget((long)kib << 10);
-            await using VortexSession session = VortexSession.Create(options =>
-            {
-                options.MaxDegreeOfParallelism = 1;
-                options.MemoryBudget = budget;
-                options.ScratchDirectory = scratch;
-            });
-
-            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            Vorticity.Aggregation sums = Sums(file);
-            int read = 0;
-            await foreach (KeySum sum in sums.As<KeySum>().ToRecordsAsync(Ct))
-            {
-                Assert.Equal(expected[sum.Key], sum.Sum);
-                read++;
-            }
-
-            Assert.Equal(Keys, read);
-            CoreRun run = sums.Plan.LastRun!.Core!;
-            Assert.True(run.SpilledRuns > 16 * run.SpilledParts, $"{run.SpilledRuns} runs of {run.SpilledParts} parts");
-            Assert.True(fewer * run.SpillReads <= run.SpilledRuns, $"{run.SpillReads} reads for {run.SpilledRuns} runs of {run.SpilledParts} parts, {run.SpilledBytes} bytes");
-            Assert.Equal(0, budget.ReservedBytes);
-            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
-        }
-        finally
-        {
-            Directory.Delete(scratch, recursive: true);
-            System.IO.File.Delete(path);
-        }
-    }
-
-    /// <summary>A scratch budget that holds the runs once, and not twice: nothing is gathered, and the query ends as it would.</summary>
-    [Fact]
-    public async Task RunsTheScratchDoesNotHoldTwiceComeBackAsTheyAre()
-    {
-        (string path, long[] expected) = await WriteAsync();
-        string scratch = TestScratch.Create("vorticity-spill-");
-        try
-        {
-            QueryMemoryBudget budget = new QueryMemoryBudget(256L << 10);
-            ScratchBudget disk = new ScratchBudget(24L << 20);
-            await using VortexSession session = VortexSession.Create(options =>
-            {
-                options.MaxDegreeOfParallelism = 1;
-                options.MemoryBudget = budget;
-                options.ScratchBudget = disk;
-                options.ScratchDirectory = scratch;
-            });
-
-            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            Vorticity.Aggregation sums = Sums(file);
-            int read = 0;
-            await foreach (KeySum sum in sums.As<KeySum>().ToRecordsAsync(Ct))
-            {
-                Assert.Equal(expected[sum.Key], sum.Sum);
-                read++;
-            }
-
-            Assert.Equal(Keys, read);
-            CoreRun run = sums.Plan.LastRun!.Core!;
-            Assert.InRange(run.SpilledBytes, disk.CeilingBytes / 2, disk.CeilingBytes);
-            Assert.True(run.SpillReads >= run.SpilledRuns, $"{run.SpillReads} reads for {run.SpilledRuns} runs");
-            Assert.Equal(0, budget.ReservedBytes);
-            Assert.Equal(0, disk.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
         }
         finally
@@ -157,11 +63,10 @@ public sealed partial class SpillTests
     }
 
     [Fact]
-    public async Task APagedCoreSpillsTheValuesItMetAlone()
+    public async Task AKeyOfAWideSpanSpillsTheValuesItMetAlone()
     {
-        // Two million values, one in two met, over eight million rows, at fourteen lanes: the core pages
-        // the key under a budget three times its pages, which its pending entries pass, and its parts go
-        // to the scratch, then come back into their pages, the values no entry met dropped.
+        // Two million values, one in two met, over eight million rows, at fourteen lanes, each of which numbers the key by its
+        // value: a budget that three such tables pass has them go to the scratch, the values no row met left out.
         const int span = 2_000_000;
         Row[] rows = new Row[8_000_000];
         for (int row = 0; row < rows.Length; row++)
@@ -190,7 +95,7 @@ public sealed partial class SpillTests
         try
         {
             // A value's page takes its record, its key and a number: 16 bytes.
-            QueryMemoryBudget budget = new QueryMemoryBudget(3L * span * 16);
+            QueryMemoryBudget budget = Budgets.Of(3L * span * 16);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 14;
@@ -200,7 +105,6 @@ public sealed partial class SpillTests
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation sums = file.Scan<Row>().GroupBy(r => r.Key).Select(g => (g.Key, g.Sum(x => x.Value)));
-            sums.Plan.Core = true;
             Dictionary<int, long> read = [];
             await foreach (KeySum sum in sums.As<KeySum>().ToRecordsAsync(Ct))
             {
@@ -208,8 +112,7 @@ public sealed partial class SpillTests
             }
 
             Assert.Equal(expected, read);
-            CoreRun run = sums.Plan.LastRun!.Core!;
-            Assert.True(run.Splits == 0 && run.SpilledParts > 0, $"{run}, {run.SpilledParts} parts spilled");
+            Assert.True(sums.Plan.LastSpilledBytes > 0, "no page written");
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
         }
@@ -228,8 +131,8 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, 4);
-            QueryMemoryBudget first = new QueryMemoryBudget(peak / 5);
-            QueryMemoryBudget second = new QueryMemoryBudget(peak / 5);
+            QueryMemoryBudget first = Budgets.Of(peak / 5);
+            QueryMemoryBudget second = Budgets.Of(peak / 5);
             int[] read = await Task.WhenAll(ReadAsync(first), ReadAsync(second));
             Assert.Equal([Keys, Keys], read);
             Assert.Equal(0, first.ReservedBytes);
@@ -260,7 +163,7 @@ public sealed partial class SpillTests
                 count++;
             }
 
-            Assert.True(sums.Metrics.Grouping!.SpilledParts > 0);
+            Assert.True(sums.Metrics.Grouping!.SpilledBytes > 0);
             return count;
         }
     }
@@ -273,7 +176,7 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, 4);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 10);
+            QueryMemoryBudget budget = Budgets.Of(peak / 10);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
@@ -311,17 +214,16 @@ public sealed partial class SpillTests
     [InlineData(14)]
     public async Task AConsumerThatStopsAtItsFirstGroupGivesEverythingBack(int degree)
     {
-        // Part by part, the workers still apply the other parts when the consumer leaves: they stop,
-        // and the query's memory and scratch are given back once they are done. Under a tenth of its
-        // peak, the lanes turn to the core, which spills; under a large budget, the core asked for.
+        // The lanes still merge the other packets when the consumer leaves: they stop, and the query's memory and scratch are
+        // given back once they are done, under a tenth of its peak as with all the room it takes.
         (string path, _) = await WriteAsync();
         string scratch = TestScratch.Create("vorticity-spill-");
         try
         {
             long peak = await PeakAsync(path, degree);
-            foreach ((long ceiling, bool asked) in ((long, bool)[])[(peak / 10, false), (1L << 30, true)])
+            foreach (long ceiling in (long[])[peak / 10, 1L << 30])
             {
-                QueryMemoryBudget budget = new QueryMemoryBudget(ceiling);
+                QueryMemoryBudget budget = Budgets.Of(ceiling);
                 await using VortexSession session = VortexSession.Create(options =>
                 {
                     options.MaxDegreeOfParallelism = degree;
@@ -331,15 +233,11 @@ public sealed partial class SpillTests
 
                 await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
                 Vorticity.Aggregation sums = Sums(file);
-                sums.Plan.Core = asked;
-                sums.Plan.CoreLanes = 1;
-                sums.Plan.CoreCapacity = asked ? 4_096 : null;
                 await foreach (KeySum _ in sums.As<KeySum>().ToRecordsAsync(Ct))
                 {
                     break;
                 }
 
-                Assert.NotNull(sums.Plan.LastRun?.Core);
                 Assert.Equal(0, budget.ReservedBytes);
                 Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
             }
@@ -358,7 +256,7 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, 4);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 10);
+            QueryMemoryBudget budget = Budgets.Of(peak / 10);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
@@ -395,7 +293,7 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, degree);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 5);
+            QueryMemoryBudget budget = Budgets.Of(peak / 5);
             ScratchBudget room = new ScratchBudget(64 * 1024);
             await using VortexSession session = VortexSession.Create(options =>
             {
@@ -438,7 +336,7 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, 4);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 10);
+            QueryMemoryBudget budget = Budgets.Of(peak / 10);
             ScratchBudget room = new ScratchBudget(1L << 30);
             await using VortexSession session = VortexSession.Create(options =>
             {
@@ -483,7 +381,7 @@ public sealed partial class SpillTests
         try
         {
             long peak = await PeakAsync(path, degree);
-            QueryMemoryBudget budget = new QueryMemoryBudget(peak / 5);
+            QueryMemoryBudget budget = Budgets.Of(peak / 5);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -495,7 +393,7 @@ public sealed partial class SpillTests
             List<int> bySum = [.. Enumerable.Range(0, Keys).OrderBy(k => expected[k]).ThenBy(k => k)];
             Aggregation<int> ordered = file.Scan<Row>().With(new ScanOptions { BatchRows = 1_024 }).GroupBy(r => r.Key).OrderBy(g => g.Sum(x => x.Value)).Select(g => g.Key);
             Assert.Equal(bySum, await ordered.ToListAsync(Ct));
-            Assert.True(ordered.Metrics.Grouping!.SpilledParts > 0);
+            Assert.True(ordered.Metrics.Grouping!.SpilledBytes > 0);
 
             List<int> filtered = [.. bySum.Where(k => expected[k] > 300).Reverse().Skip(1_000).Take(50_000)];
             Assert.Equal(
@@ -515,7 +413,7 @@ public sealed partial class SpillTests
     /// <summary>What the query reserves at most at <paramref name="degree"/>, its budget large.</summary>
     private static async Task<long> PeakAsync(string path, int degree)
     {
-        QueryMemoryBudget large = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget large = Budgets.Of(1L << 30);
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = degree;

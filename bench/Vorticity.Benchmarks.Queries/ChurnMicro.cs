@@ -5,15 +5,16 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 
 namespace Vorticity.Benchmarks.Queries;
 
 /// <summary>
 /// <c>--micro churn</c>: the process's budget near its ceiling, as a host whose questions fill it. <c>--threads</c> workers
-/// (8) each rent blocks of the process's pool through an account of the process's budget, a question's worth at a time
+/// (8) each rent blocks of the process's pool in a room of the process's budget, a question's worth at a time
 /// (<c>--hold</c> MiB, 96), from 64 KiB to 32 MiB as a scan of variants rents them, hold them a few milliseconds, give them
 /// back, and start again, for <c>--seconds</c> (10). Then: the slabs made, the full collections and those the budget asked
-/// for, the reservations refused, the questions done. Run under a heap limit (DOTNET_GCHeapHardLimit) that the workers'
+/// for, the questions refused a block, the questions done. Run under a heap limit (DOTNET_GCHeapHardLimit) that the workers'
 /// questions fill: the budget's give-backs and collections are what it measures.
 /// </summary>
 internal static class ChurnMicro
@@ -25,7 +26,6 @@ internal static class ChurnMicro
     internal static int Run(int threads, int holdMiB, int seconds, int largestMiB = 32)
     {
         int[] sizes = [.. Sizes.Where(s => s <= largestMiB << 20)];
-        BudgetAccount account = new BudgetAccount(QueryMemoryBudget.Process, "churn", refuses: true);
         long slabs0 = Slabs.Slab.Made, asked0 = QueryMemoryBudget.CollectionsAsked;
         int gen20 = GC.CollectionCount(2);
         long questions = 0, refused = 0;
@@ -41,6 +41,8 @@ internal static class ChurnMicro
                 BlockOwner?[] held = new BlockOwner?[64];
                 while (!stop.IsCancellationRequested)
                 {
+                    using Work question = QueryMemoryBudget.Process.Engine.Begin(QueryMemoryBudget.Process.Ceiling);
+                    using Room room = question.OpenRoom();
                     long bytes = 0;
                     int n = 0;
                     try
@@ -48,7 +50,7 @@ internal static class ChurnMicro
                         while (bytes < (long)holdMiB << 20 && n < held.Length)
                         {
                             int size = sizes[random.Next(sizes.Length)];
-                            held[n++] = MemoryAccount.Pool.Rent(account, size, 64);
+                            held[n++] = MemoryAccount.Pool.Rent(room.Account, size, 64);
                             bytes += size;
                         }
 

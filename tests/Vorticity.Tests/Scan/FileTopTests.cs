@@ -7,6 +7,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Xunit;
 
@@ -99,19 +100,20 @@ public sealed partial class FileTopTests(FileTopTests.Files files) : IClassFixtu
         await using VortexFile file = await session.OpenAsync(files.Path, cancellationToken: Ct);
         FileScanSource source = new FileScanSource(file);
         long[] best = [.. Enumerable.Range(0, Rows).OrderByDescending(i => files.Calls[i].At).Take(5).Select(static i => (long)i).Order()];
-        using TopKeep top = new TopKeep(session, TopRows.TypeOf(source, "At"), descending: true, keep: 5, memory: null);
+        using Work work = QueryMemoryBudget.Start(session);
+        await using TopKeep top = new TopKeep(session, TopRows.TypeOf(source, "At"), descending: true, keep: 5, work);
         TopFeed feed = new TopFeed(top, "At", descending: true);
 
         // The later half of the rows first, then the earlier half as another source's, whose rows come before.
         RowRange later = new RowRange(Rows / 2, Rows);
         ScanCounters first = new ScanCounters();
-        await TopRows.FillAsync(source, new ScanSpec { Rows = later }, feed.At(1_000), first, Ct);
-        feed.Settle(Ct);
+        await TopRows.FillAsync(source, new ScanSpec { Rows = later, Work = work }, feed.At(1_000), first, Ct);
+        await top.SettleAsync(Ct);
         Assert.True(first.BlocksDecoded > 0);
         ScanCounters second = new ScanCounters();
-        await TopRows.FillAsync(source, new ScanSpec { Rows = new RowRange(0, Rows / 2) }, feed, second, Ct);
+        await TopRows.FillAsync(source, new ScanSpec { Rows = new RowRange(0, Rows / 2), Work = work }, feed, second, Ct);
         Assert.Equal(0, second.BlocksDecoded);
-        Assert.Equal(best.Select(static place => place + 1_000), top.Places(Ct));
+        Assert.Equal(best.Select(static place => place + 1_000), await top.PlacesAsync(Ct));
     }
 
     /// <summary>NaN after every other number, as the order of a column places it.</summary>

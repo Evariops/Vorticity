@@ -225,6 +225,7 @@ public sealed class RecordBatch : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(startRow);
 
         _arena = arena;
+        arena.HandOver();
         _context = context;
         _root = rootCanonicalIndex;
         CarriesStates = false;

@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Buffers;
 using Vorticity.Expressions;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Xunit;
 
@@ -31,14 +32,14 @@ public sealed partial class ExternalSortTests
         string scratch = TestScratch.Create("vorticity-sort-");
         try
         {
-            // What the result holds sorted in memory, under a large budget: the sort reserves it.
-            long whole = await PeakAsync(path, descending, new QueryMemoryBudget(1L << 30), scratch);
-            QueryMemoryBudget budget = new QueryMemoryBudget(whole / 10);
+            QueryMemoryBudget budget = Budgets.Of(4L << 20);
+            ScratchBudget disk = new ScratchBudget(1L << 40);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
                 options.MemoryBudget = budget;
                 options.ScratchDirectory = scratch;
+                options.ScratchBudget = disk;
             });
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
@@ -46,11 +47,11 @@ public sealed partial class ExternalSortTests
             bool spilled = false;
             await foreach (NameValue row in Sorted(file, descending).ToRecordsAsync(Ct))
             {
-                spilled |= sorted.Count == 0 && Directory.EnumerateFileSystemEntries(scratch).Any();
+                spilled |= sorted.Count == 0 && disk.ReservedBytes > 0;
                 sorted.Add(row);
             }
 
-            Assert.True(spilled, "no run written");
+            Assert.True(spilled, "no page written");
             Assert.Equal(Expected(rows, descending), sorted);
             Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes:N0} bytes at most under {budget.CeilingBytes:N0}");
             Assert.Equal(0, budget.ReservedBytes);
@@ -64,45 +65,38 @@ public sealed partial class ExternalSortTests
     }
 
     /// <summary>
-    /// Under a budget two hundred times smaller than the result, the runs number in the hundreds and their cursors' blocks
-    /// pass the budget together: they are merged in passes, as many at a time as the budget holds blocks of, the runs of a
-    /// pass deleted once merged, and the result ends exact within the budget, every file gone.
+    /// Under a budget many times smaller than the result, a page of each run passes it together: the runs are merged in passes,
+    /// as many at a time as it holds pages of, and the result ends exact within the budget, every file gone.
     /// </summary>
     [Fact]
-    public async Task AResultTwoHundredTimesItsBudgetMergesItsRunsInPasses()
+    public async Task AResultManyTimesItsBudgetMergesItsRunsInPasses()
     {
         Row[] rows = Rows_();
         string path = await WriteAsync(rows);
         string scratch = TestScratch.Create("vorticity-sort-");
         try
         {
-            long whole = await PeakAsync(path, descending: false, new QueryMemoryBudget(1L << 30), scratch);
-            QueryMemoryBudget budget = new QueryMemoryBudget(whole / 200);
+            QueryMemoryBudget budget = Budgets.Of(1L << 20);
+            ScratchBudget disk = new ScratchBudget(1L << 40);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
                 options.MemoryBudget = budget;
                 options.ScratchDirectory = scratch;
+                options.ScratchBudget = disk;
             });
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             List<NameValue> sorted = [];
-            int runs = 0;
+            long written = 0;
             await foreach (NameValue row in Sorted(file, descending: false).ToRecordsAsync(Ct))
             {
-                if (sorted.Count == 0)
-                {
-                    // A run's files are named by the run and their number.
-                    runs = Directory.EnumerateFileSystemEntries(scratch, "*", SearchOption.AllDirectories)
-                        .Select(static file => Path.GetFileName(file).Split('.')[0]).Distinct().Count();
-                }
-
+                written = sorted.Count == 0 ? disk.ReservedBytes : written;
                 sorted.Add(row);
             }
 
-            // The sort writes seventeen runs here, and the budget holds the blocks of two: one merge read all seventeen, each
-            // its block and its open file; the levels leave the last merge two to read, a file of each open at a time.
-            Assert.InRange(runs, 1, 4);
+            Assert.True(written > budget.CeilingBytes, $"{written:N0} bytes on the scratch at the first row");
+            Assert.Equal(0, disk.ReservedBytes);
             Assert.Equal(Expected(rows, descending: false), sorted);
             Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes:N0} bytes at most under {budget.CeilingBytes:N0}");
             Assert.Equal(0, budget.ReservedBytes);
@@ -122,9 +116,8 @@ public sealed partial class ExternalSortTests
     /// </summary>
     [Theory]
     [InlineData(3_000, 1 << 30, 2)]
-    [InlineData(3_000, 1 << 30, 5)]
-    [InlineData(60_000, 3 << 20, 5)]
-    [InlineData(60_000, 3 << 20, 40)]
+    [InlineData(60_000, 1 << 20, 5)]
+    [InlineData(60_000, 1 << 20, 40)]
     public async Task ASortRefusedMemoryWhereverItTakesSomeEndsExact(int count, int budgetBytes, int oneIn)
     {
         Row[] rows = Rows_()[..count];
@@ -133,12 +126,14 @@ public sealed partial class ExternalSortTests
         string scratch = TestScratch.Create("vorticity-sort-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(budgetBytes);
+            QueryMemoryBudget budget = Budgets.Of(budgetBytes);
+            ScratchBudget disk = new ScratchBudget(1L << 40);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 2;
                 options.MemoryBudget = budget;
                 options.ScratchDirectory = scratch;
+                options.ScratchBudget = disk;
             });
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
@@ -146,7 +141,7 @@ public sealed partial class ExternalSortTests
             for (int seed = 0; seed < 4; seed++)
             {
                 List<long> sorted = [];
-                using (QueryMemory memory = QueryMemory.Start(session))
+                using (Work memory = QueryMemoryBudget.Start(session))
                 {
                     SortKey key = new SortKey(new ColumnFieldExpr("Value"), file.Schema[2].Type, Descending: false);
                     await using ExternalSort sort = new ExternalSort(session, file.Schema, [key], [0], memory, batchRows: 4_096);
@@ -157,16 +152,14 @@ public sealed partial class ExternalSortTests
                         using InjectedRefusals adding = InjectedRefusals.Arm(budgetBytes < 1 << 30 ? oneIn : int.MaxValue, seed + (100 * batches++));
                         await sort.AddAsync(batch, Ct);
                         refusals += adding.Refused;
-                        Assert.True(memory.Measured >= 0, $"{memory.Measured:N0} bytes measured");
                     }
 
                     using InjectedRefusals delivering = InjectedRefusals.Arm(oneIn, seed);
-                    await using IAsyncEnumerator<RecordBatch> ordered = await sort.SortedAsync(Ct);
-                    Assert.Equal(budgetBytes < 1 << 30, Directory.EnumerateFileSystemEntries(scratch).Any());
+                    await using IAsyncEnumerator<RecordBatch> ordered = sort.SortedAsync(Ct);
+                    Assert.Equal(budgetBytes < 1 << 30, disk.ReservedBytes > 0);
                     while (await ordered.MoveNextAsync())
                     {
                         sorted.AddRange(ordered.Current.Column(0).AsPrimitive<long>().Values);
-                        Assert.True(memory.Measured >= 0, $"{memory.Measured:N0} bytes measured");
                     }
 
                     refusals += delivering.Refused;
@@ -187,27 +180,30 @@ public sealed partial class ExternalSortTests
     }
 
     /// <summary>
-    /// A sort whose query waits for memory holds none: its rows are written as a run, and the blocks they lay in go back,
-    /// those a run written before left it too, however few rows came since.
+    /// A sort laid out in pages holds no block of its own: its rows are a run, and the blocks they lay in go back, those a
+    /// run laid out before left it too, however few rows came since.
     /// </summary>
     [Theory]
     [InlineData(1 << 30, false)]
-    [InlineData(4 << 20, true)]
-    public async Task ASortWhoseQueryWaitsForMemoryHoldsNoBlock(int budgetBytes, bool wrote)
+    [InlineData(1 << 20, true)]
+    public async Task ASortLaidOutInPagesHoldsNoBlock(int budgetBytes, bool wrote)
     {
+        Assert.SkipUnless(Environment.Is64BitProcess || budgetBytes > 8 << 20, "a 32-bit process reads a file by copy, whose blocks are larger than this budget");
         Row[] rows = Rows_()[..60_000];
         string path = await WriteAsync(rows);
         string scratch = TestScratch.Create("vorticity-sort-");
         try
         {
+            ScratchBudget disk = new ScratchBudget(1L << 40);
             await using VortexSession session = VortexSession.Create(options =>
             {
-                options.MemoryBudget = new QueryMemoryBudget(budgetBytes);
+                options.MemoryBudget = Budgets.Of(budgetBytes);
                 options.ScratchDirectory = scratch;
+                options.ScratchBudget = disk;
             });
 
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            using QueryMemory memory = QueryMemory.Start(session);
+            using Work memory = QueryMemoryBudget.Start(session);
             SortKey key = new SortKey(new ColumnFieldExpr("Id"), file.Schema[0].Type, Descending: true);
             await using ExternalSort sort = new ExternalSort(session, file.Schema, [key], [0], memory, batchRows: 4_096);
             await foreach (RecordBatch batch in file.ScanSource.Rows.BatchesAsync(new ScanSpec(), new ScanCounters()).WithCancellation(Ct))
@@ -215,15 +211,14 @@ public sealed partial class ExternalSortTests
                 await sort.AddAsync(batch, Ct);
             }
 
-            Assert.Equal(wrote, Directory.EnumerateFileSystemEntries(scratch).Any());
-            Assert.True(memory.BlocksHeld > 0);
-            await sort.GiveWayAsync(Ct);
-            Assert.Equal(0, memory.BlocksHeld);
-            Assert.Equal(0, memory.Held);
-            Assert.Equal(0, memory.Measured);
+            Assert.Equal(wrote, disk.ReservedBytes > 0);
+            Workspace held = Assert.Single(memory.Spaces);
+            Assert.True(held.Present > 0);
+            await held.EmptyAsync(Ct);
+            Assert.Equal(0, held.Present);
 
             List<long> sorted = [];
-            await using IAsyncEnumerator<RecordBatch> ordered = await sort.SortedAsync(Ct);
+            await using IAsyncEnumerator<RecordBatch> ordered = sort.SortedAsync(Ct);
             while (await ordered.MoveNextAsync())
             {
                 sorted.AddRange(ordered.Current.Column(0).AsPrimitive<long>().Values);
@@ -246,8 +241,7 @@ public sealed partial class ExternalSortTests
         string scratch = TestScratch.Create("vorticity-sort-");
         try
         {
-            long whole = await PeakAsync(path, descending: false, new QueryMemoryBudget(1L << 30), scratch);
-            QueryMemoryBudget budget = new QueryMemoryBudget(whole / 10);
+            QueryMemoryBudget budget = Budgets.Of(4L << 20);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
@@ -272,126 +266,16 @@ public sealed partial class ExternalSortTests
     }
 
     /// <summary>
-    /// A run the system will not delete as the sort ends stays reserved in the scratch budget, since its bytes are still on
-    /// the disk, and is counted; the next sort that writes runs there deletes it once a day old.
-    /// </summary>
-    [Fact]
-    public async Task ARunTheSystemKeepsStaysReservedAndTheNextSortSweepsItADayOld()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            Assert.Skip("Windows keeps a file by its open handles, which the sort closes before it deletes.");
-            return;
-        }
-
-        Row[] rows = Rows_();
-        string path = await WriteAsync(rows);
-        string scratch = TestScratch.Create("vorticity-sort-");
-        using Diagnostics.SwallowedFailuresTests.Counted kept = new Diagnostics.SwallowedFailuresTests.Counted("vortex.files.left_behind", "sort.run");
-        try
-        {
-            long whole = await PeakAsync(path, descending: false, new QueryMemoryBudget(1L << 30), scratch);
-            ScratchBudget disk = new ScratchBudget(1L << 40);
-            await using (VortexSession session = VortexSession.Create(options =>
-            {
-                options.MaxDegreeOfParallelism = 1;
-                options.MemoryBudget = new QueryMemoryBudget(whole / 10);
-                options.ScratchDirectory = scratch;
-                options.ScratchBudget = disk;
-            }))
-            {
-                await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-                await foreach (NameValue _ in Sorted(file, descending: false).ToRecordsAsync(Ct))
-                {
-                    // The runs are written: the scratch turns read-only, and the sort's end may delete none.
-                    System.IO.File.SetUnixFileMode(scratch, UnixFileMode.UserRead | UnixFileMode.UserExecute);
-                    break;
-                }
-            }
-
-            System.IO.File.SetUnixFileMode(scratch, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            string[] left = Directory.GetFiles(scratch);
-            Assert.NotEmpty(left);
-            Assert.True(kept.Count >= left.Length, $"{kept.Count} runs counted kept of the {left.Length} left");
-            Assert.True(disk.ReservedBytes > 0, "the runs left stay reserved");
-
-            foreach (string run in left)
-            {
-                System.IO.File.SetLastWriteTimeUtc(run, DateTime.UtcNow.AddDays(-2));
-            }
-
-            await PeakAsync(path, descending: false, new QueryMemoryBudget(whole / 10), scratch);
-            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
-        }
-        finally
-        {
-            System.IO.File.SetUnixFileMode(scratch, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            Directory.Delete(scratch, recursive: true);
-            System.IO.File.Delete(path);
-        }
-    }
-
-    /// <summary>
-    /// Under a budget whose stores hold a hundred thousand rows, each is cut in a run a lane, sorted and written side by side:
-    /// more runs than stores, their ties still in the order the rows came in, within the budget.
-    /// </summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AStoreOfManyRowsIsWrittenInARunALane(bool descending)
-    {
-        Row[] rows = Rows_();
-        string path = await WriteAsync(rows);
-        string scratch = TestScratch.Create("vorticity-sort-");
-        try
-        {
-            QueryMemoryBudget budget = new QueryMemoryBudget(48L << 20);
-            await using VortexSession session = VortexSession.Create(options =>
-            {
-                options.MaxDegreeOfParallelism = 4;
-                options.MemoryBudget = budget;
-                options.ScratchDirectory = scratch;
-            });
-
-            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            List<NameValue> sorted = [];
-            int runs = 0;
-            await foreach (NameValue row in Sorted(file, descending).ToRecordsAsync(Ct))
-            {
-                if (sorted.Count == 0)
-                {
-                    runs = Directory.EnumerateFileSystemEntries(scratch).Count();
-                }
-
-                sorted.Add(row);
-            }
-
-            Assert.Equal(Expected(rows, descending), sorted);
-
-            // A run of 32 768 rows at the fewest: more of them than stores of a hundred thousand.
-            Assert.InRange(runs, 8, Rows / 32_768);
-            Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes:N0} bytes at most under {budget.CeilingBytes:N0}");
-            Assert.Equal(0, budget.ReservedBytes);
-            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
-        }
-        finally
-        {
-            Directory.Delete(scratch, recursive: true);
-            System.IO.File.Delete(path);
-        }
-    }
-
-    /// <summary>
     /// The runs merged by a key of every kind, in both directions, alone and before another: numbers with nulls, decimals of 64
     /// bits and past them, texts that part within their first eight bytes, after them or by their length alone,
     /// truths and keys the rows nearly come in the order of. Many rows share a key: ties keep the order they came in.
     /// </summary>
     [Theory]
-    [InlineData(24, 1)]
-    [InlineData(4, 1)]
-    [InlineData(24, 4)]
+    [InlineData(8, 1)]
+    [InlineData(8, 4)]
     public async Task RunsMergeInTheOrderOfAKeyOfAnyKind(int budgetOfMegabytesInEighths, int degree)
     {
+        Assert.SkipUnless(Environment.Is64BitProcess, "a 32-bit process reads a file by copy, whose blocks are larger than this budget");
         Wide[] rows = WideRows();
         string directory = Path.Combine(AppContext.BaseDirectory, "external-sort");
         Directory.CreateDirectory(directory);
@@ -405,12 +289,14 @@ public sealed partial class ExternalSortTests
 
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget((long)budgetOfMegabytesInEighths << 17);
+            QueryMemoryBudget budget = Budgets.Of((long)budgetOfMegabytesInEighths << 17);
+            ScratchBudget disk = new ScratchBudget(1L << 40);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
                 options.MemoryBudget = budget;
                 options.ScratchDirectory = scratch;
+                options.ScratchBudget = disk;
             });
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
 
@@ -452,11 +338,11 @@ public sealed partial class ExternalSortTests
                 Scan<Wide> scan = file.Scan<Wide>().Select(r => (r.Id, r.Number, r.Text, r.Price, r.Large, r.Truth, r.Unsigned)).As<Wide>();
                 await foreach (Wide row in sort(scan).ToRecordsAsync(Ct))
                 {
-                    spilled |= sorted.Count == 0 && Directory.EnumerateFileSystemEntries(scratch).Any();
+                    spilled |= sorted.Count == 0 && disk.ReservedBytes > 0;
                     sorted.Add(row);
                 }
 
-                Assert.True(spilled, "no run written");
+                Assert.True(spilled, "no page written");
                 Assert.Equal(expected, sorted);
                 Assert.True(degree > 1 || budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes:N0} bytes at most under {budget.CeilingBytes:N0}");
                 Assert.Equal(0, budget.ReservedBytes);

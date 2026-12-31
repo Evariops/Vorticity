@@ -6,6 +6,7 @@ using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Types;
 using Vorticity.Writing;
 
@@ -129,7 +130,7 @@ internal sealed class RawKeys<TWord> : GroupKeys
 {
     private readonly RawLayout _layout;
     // The first blocks made at their size, as the first arrays were: given back, they join the pool.
-    private Block<TWord> _keys = Buffers.Blocks.Allocate<TWord>(16);
+    private Block<TWord> _keys;
 
     // The groups by open addressing, the slots a power of two at most half full, zero for none: a
     // group's number plus one in the low bits, as many as the slots' (a table at most half full numbers
@@ -137,7 +138,7 @@ internal sealed class RawKeys<TWord> : GroupKeys
     // group's word is read. One array: a new word reads and writes one line of it, where a byte of tag
     // and a group number in two arrays made two lines, the numbers written at random chasing the tags
     // out of the cache.
-    private Block<uint> _slots = Buffers.Blocks.Allocate<uint>(32);
+    private Block<uint> _slots;
 
     // A batch's words, built a column at a time in two halves.
     private ScratchBlock<ulong> _low;
@@ -145,13 +146,11 @@ internal sealed class RawKeys<TWord> : GroupKeys
     private ScratchBlock<TWord> _words;
 
     // Every word a group of its own, no slot looked up (Appending); the account a sub-table's arrays come from (ForTable).
-    private readonly bool _appending;
     private readonly TableArrays _account;
 
-    internal RawKeys(RawLayout layout, bool appending = false, TableArrays? account = null)
+    internal RawKeys(RawLayout layout, TableArrays? account = null)
     {
         _layout = layout;
-        _appending = appending;
         _account = account ?? TableArrays.Uncounted;
     }
 
@@ -159,12 +158,7 @@ internal sealed class RawKeys<TWord> : GroupKeys
     internal override bool Assign(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, Block<int> rowGroups, GroupRanges ranges)
     {
         ReadOnlySpan<TWord> words = Words(arena, nodes, rows);
-        if (_appending)
-        {
-            LookUp(words, selection, 0, rows, rowGroups);
-            return false;
-        }
-
+        Begin();
         Span<int> left = stackalloc int[WordSlots.Window];
         for (int start = 0; start < rows; start += WordSlots.Window)
         {
@@ -213,39 +207,17 @@ internal sealed class RawKeys<TWord> : GroupKeys
 
     internal override GroupKeys Fresh() => new RawKeys<TWord>(_layout);
 
-    internal override GroupKeys ForPart(TableArrays? account = null) => new RawKeys<TWord>(_layout, account: account);
-
     /// <summary>The words of the groups, the slots that find them, and a batch's words.</summary>
     internal override long Footprint =>
         ((long)(_keys.Length + _words.Length) * Unsafe.SizeOf<TWord>()) + ((long)_slots.Length * sizeof(uint))
         + ((long)(_low.Length + _high.Length) * sizeof(ulong));
-
-    internal override void Reserve(int groups)
-    {
-        if (_keys.Length < groups)
-        {
-            Grow(groups);
-        }
-
-        int slots = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(32, groups * 2));
-        if (_slots.Length < slots)
-        {
-            Rehash(slots);
-        }
-    }
-
-    /// <summary>A sub-table of the core: its arrays from the query's account.</summary>
-    internal override GroupKeys ForTable(TableArrays account) => new RawKeys<TWord>(_layout, account: account);
 
     internal override void Release()
     {
         _account.Return(_keys);
         _account.Return(_slots);
         _keys = default;
-
-        // Emptied before the allocation, which may fail: the owner would give back a second time bytes the pool lends again.
         _slots = default;
-        _slots = Buffers.Blocks.Allocate<uint>(32);
         Count = 0;
         Scratch.Return(ref _low);
         Scratch.Return(ref _high);
@@ -275,6 +247,7 @@ internal sealed class RawKeys<TWord> : GroupKeys
     internal override void MergeInto(GroupKeys target, ReadOnlySpan<int> groups, Span<int> map)
     {
         RawKeys<TWord> into = (RawKeys<TWord>)target;
+        into.Begin();
         for (int i = 0; i < groups.Length; i++)
         {
             map[i] = into.Lookup(_keys[groups[i]]);
@@ -283,27 +256,15 @@ internal sealed class RawKeys<TWord> : GroupKeys
         MergeSeen(target);
     }
 
-    internal override void Parts(ulong seed, int shift, Span<byte> parts)
-    {
-        for (int g = 0; g < Count; g++)
-        {
-            parts[g] = (byte)(EntryKeys.Hash(_keys[g], seed) >> shift);
-        }
-    }
-
-    internal override bool Spills => !_appending;
+    internal override bool Spills => true;
 
     internal override GroupKeys ForSpill(TableArrays? account) => new RawKeys<TWord>(_layout, account: account);
-
-    /// <summary>The words' array, and the slots, at most half full.</summary>
-    internal override long GrowthFor(int more) =>
-        TableGrowth.Of(Count, more, _keys.Length, _keys.Length, Unsafe.SizeOf<TWord>()) + TableGrowth.Of(Count, more, _slots.Length, _slots.Length / 2, sizeof(uint));
 
     internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
         for (int i = 0; i < groups.Length; i++)
         {
-            hashes[i] = EntryKeys.Hash(_keys[groups[i]], MergeHash.Seed);
+            hashes[i] = MergeHash.OfKey(_keys[groups[i]]);
         }
     }
 
@@ -319,6 +280,7 @@ internal sealed class RawKeys<TWord> : GroupKeys
 
     internal override void ReadKeys(ref SpillReader reader, Span<int> groups)
     {
+        Begin();
         for (int i = 0; i < groups.Length; i++)
         {
             groups[i] = Lookup(reader.Read<TWord>());
@@ -327,30 +289,6 @@ internal sealed class RawKeys<TWord> : GroupKeys
 
     /// <summary>The word: a tuple's nulls are bits of it, so no group is apart from the others.</summary>
     internal override int EntryBytes => Unsafe.SizeOf<TWord>();
-
-    internal override GroupKeys? Appending(TableArrays? account) => new RawKeys<TWord>(_layout, appending: true, account: account);
-
-    internal override void Scatter(ReadOnlySpan<ulong> records, LaneCore lane) => EntryKeys.Scatter<TWord>(_keys.AsSpan(0, Count), -1, records, lane);
-
-    internal override void CountParts(Span<int> counts, LaneCore lane) => EntryKeys.CountParts<TWord>(_keys.AsSpan(0, Count), -1, counts, lane);
-
-    internal override void PartsOf(PartBatch batch, int first, LaneCore lane, Span<int> parts) => EntryKeys.PartsOf<TWord>(batch, first, lane, parts);
-
-    internal override int CopyEntries(ReadOnlySpan<ulong> records, EntryShape shape, int from, Span<ulong> entries, out int written) =>
-        EntryKeys.Copy<TWord>(_keys.AsSpan(0, Count), -1, records, shape, from, entries, out written);
-
-    internal override void TablesOf(PartBatch batch, EntryShape shape, int shift, int mask, Span<int> tables) =>
-        EntryKeys.TablesOf<TWord>(batch, shape, shift, mask, tables);
-
-    internal override ulong HashAt(PartBatch batch, EntryShape shape, int entry) => EntryKeys.Hash(EntryKeys.KeyAt<TWord>(batch, shape, entry), MergeHash.Seed);
-
-    internal override void GroupsOf(PartBatch batch, EntryShape shape, ReadOnlySpan<int> entries, Span<int> groups, Span<ulong> scratch)
-    {
-        for (int i = 0; i < entries.Length; i++)
-        {
-            groups[i] = Lookup(EntryKeys.KeyAt<TWord>(batch, shape, entries[i]));
-        }
-    }
 
     internal override bool Orders(int component) => !IsFloat(_layout.Shapes[component].PType);
 
@@ -425,17 +363,6 @@ internal sealed class RawKeys<TWord> : GroupKeys
     /// <summary>The group of a word, added when it is new.</summary>
     private int Lookup(TWord word)
     {
-        if (_appending)
-        {
-            if (Count == _keys.Length)
-            {
-                Grow(Doubled(Count));
-            }
-
-            _keys[Count] = word;
-            return Count++;
-        }
-
         // A slot's hash bits first: a new word, nine rows in ten of 1.8M pairs, finds its free slot
         // without reading a word, where it read the word of each group its chain passed.
         Block<uint> slots = _slots;
@@ -466,19 +393,32 @@ internal sealed class RawKeys<TWord> : GroupKeys
 
         if (Count == _keys.Length)
         {
-            Grow(Doubled(Count));
+            Grow(Doubled(Math.Max(Count, 8)));
+        }
+
+        if ((Count + 1) * 2 > slots.Length)
+        {
+            // More slots first, where the word has another home.
+            Rehash(Doubled(slots.Length));
+            return Lookup(word);
         }
 
         int added = Count++;
         _keys[added] = word;
         slots[at] = tagged | (uint)Count;
-        if (Count * 2 > slots.Length)
-        {
-            Rehash(Doubled(slots.Length));
-        }
-
         return added;
     }
+
+    /// <summary>The first slots, made as the first keys come.</summary>
+    private void Begin()
+    {
+        if (_slots.IsDefault)
+        {
+            Rehash(FirstSlots);
+        }
+    }
+
+    private const int FirstSlots = 32;
 
     /// <summary>The slots at <paramref name="length"/>, every group placed again from its word.</summary>
     private void Rehash(int length)

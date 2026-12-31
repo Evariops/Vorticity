@@ -686,12 +686,7 @@ public sealed partial class VortexFileWriter
         _uploadAbandoned = null;
 
         // Last: what the writer's blocks still hold goes back to its budget, and a block a caller returns later is ignored.
-        if (_own is not null)
-        {
-            Account.Reserve!.End();
-        }
-
-        Account.Dispose();
+        _memory.Dispose();
     }
 
     /// <summary>Takes the rows appended to the writer's builder, and seals them once they fill a chunk.</summary>
@@ -730,12 +725,12 @@ public sealed partial class VortexFileWriter
 
             // Short of memory, whole blocks go as they come: the file is the same where its chunks are cut block by block. The
             // rows past them stay where they lie: staged, they would be copied, and their block again for its chunk.
-            return committed >= _rowBlock && _own?.Lacks(root.CommittedBytes) == true
+            return committed >= _rowBlock && _memory.Lacks(root.CommittedBytes)
                 ? HandOffOnLaneAsync(committed / _rowBlock * _rowBlock, seal: !_blocksExactly, cancellationToken)
                 : ValueTask.CompletedTask;
         }
 
-        return committed >= _rowBlock && (root.CommittedBytes >= _blockBytes || _own?.Lacks(root.CommittedBytes) == true)
+        return committed >= _rowBlock && (root.CommittedBytes >= _blockBytes || _memory.Lacks(root.CommittedBytes))
             ? HandOffOnLaneAsync(committed / _rowBlock * _rowBlock, seal: true, cancellationToken)
             : ValueTask.CompletedTask;
     }
@@ -769,7 +764,7 @@ public sealed partial class VortexFileWriter
         }
 
         root.Discard(rows);
-        if (root.Rows == 0 && _own?.Lacks(held) == true)
+        if (root.Rows == 0 && _memory.Lacks(held))
         {
             // The builder's buffers with its rows: its next ones grow others, as long as they are.
             root.Release();

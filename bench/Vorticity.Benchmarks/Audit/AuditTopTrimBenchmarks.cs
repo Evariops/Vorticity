@@ -5,6 +5,7 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 using BenchmarkDotNet.Attributes;
 
@@ -25,31 +26,45 @@ public class AuditTopTrimBenchmarks
 
     private readonly CanonicalArena _arena = new CanonicalArena();
     private DType _type;
+    private DType _rows;
 
     /// <summary>Makes the column's type.</summary>
     [GlobalSetup]
-    public void Setup() => _type = new DTypeArena().Primitive(PType.I64, Nullability.NonNullable);
+    public void Setup()
+    {
+        DTypeArena types = new DTypeArena();
+        _type = types.Primitive(PType.I64, Nullability.NonNullable);
+        _rows = VortexTypes.ToDType(VortexSchema.Create([new VortexField("value", VortexType.Int64)]), types);
+    }
 
     /// <summary>Every batch offered: a batch.</summary>
     [Benchmark(OperationsPerInvoke = Batches)]
-    public long Offer()
+    public async Task<long> Offer()
     {
-        using TopKeep top = new TopKeep(VortexSession.Default, VortexType.Int64, descending: false, keep: 100, memory: null);
+        using Paging.Work work = QueryMemoryBudget.Process.Begin(VortexSession.Default);
+        await using TopKeep top = new TopKeep(VortexSession.Default, VortexType.Int64, descending: false, keep: 100, work);
+        RecordBatch? offered = null;
         for (int batch = 0; batch < Batches; batch++)
         {
-            _arena.ResetKeepingBlocks();
-            VortexBuffer buffer = _arena.AllocateUninitialized(BatchRows * sizeof(long), sizeof(long), out Span<byte> bytes);
-            Span<long> values = MemoryMarshal.Cast<byte, long>(bytes);
-            long first = (long)(Batches - batch) * BatchRows;
-            for (int row = 0; row < BatchRows; row++)
-            {
-                values[row] = first - row;
-            }
-
-            int node = _arena.AddPrimitive(_type, BatchRows, Validity.NonNullable, PType.I64, buffer);
-            top.Add(_arena, node, BatchRows, default, (long)batch * BatchRows, CancellationToken.None);
+            int node = Fill((long)(Batches - batch) * BatchRows);
+            offered = RecordBatch.Over(_arena, _arena.AddStruct(_rows, BatchRows, Validity.NonNullable, [node]), (long)batch * BatchRows, offered);
+            await top.AddAsync(offered, node, offered.StartRow, CancellationToken.None);
         }
 
-        return top.Places(CancellationToken.None)[0];
+        return (await top.PlacesAsync(CancellationToken.None))[0];
+    }
+
+    /// <summary>A batch of the values below <paramref name="first"/>, from the largest: their node.</summary>
+    private int Fill(long first)
+    {
+        _arena.ResetKeepingBlocks();
+        VortexBuffer buffer = _arena.AllocateUninitialized(BatchRows * sizeof(long), sizeof(long), out Span<byte> bytes);
+        Span<long> values = MemoryMarshal.Cast<byte, long>(bytes);
+        for (int row = 0; row < BatchRows; row++)
+        {
+            values[row] = first - row;
+        }
+
+        return _arena.AddPrimitive(_type, BatchRows, Validity.NonNullable, PType.I64, buffer);
     }
 }

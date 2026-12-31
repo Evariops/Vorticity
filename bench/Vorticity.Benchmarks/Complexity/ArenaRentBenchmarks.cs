@@ -70,7 +70,7 @@ public class ArenaRentBenchmarks
     {
         _pool = BlockPool.KeepingAll(32 * 1024 * 1024);
         _original = new ChainedBlocks(_pool);
-        _library = new CanonicalArena(64, QueryMemoryBudget.Process.Account, _pool);
+        _library = new CanonicalArena(64, MemoryAccount.Kept, _pool);
     }
 
     /// <summary>Gives every block back and frees the pool.</summary>
@@ -218,7 +218,7 @@ public class ArenaRentBenchmarks
 
             if (idle is null)
             {
-                return new Block(_pool.Rent(QueryMemoryBudget.Process.Account, length, alignment));
+                return new Block(_pool.Rent(MemoryAccount.Kept, length, alignment));
             }
 
             if (previous is null)

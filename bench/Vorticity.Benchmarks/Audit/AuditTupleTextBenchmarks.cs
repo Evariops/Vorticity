@@ -78,7 +78,6 @@ public partial class AuditTupleTextBenchmarks
     private async Task<long> GroupAsync()
     {
         Vorticity.Aggregation query = _file.Scan<Row>().GroupBy(r => (r.Name, r.A, r.B, r.C, r.D)).Select(g => (g.Key.Item2, g.Key.Item3, g.Key.Item4, g.Key.Item5, g.Key.Item1, g.Count()));
-        query.Plan.CoreLanes = 1;
         long rows = 0;
         await foreach (Columns<Counted> batch in query.As<Counted>())
         {

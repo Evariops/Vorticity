@@ -43,39 +43,21 @@ public sealed class ByteKeyArenaTests
         }
     }
 
-    /// <summary>
-    /// A table that reserved room for its keys takes them with no array of theirs grown, its pages alone added, those it held
-    /// before found under their numbers: nothing is placed again on the way.
-    /// </summary>
+    /// <summary>A table whose one number is a null's has no slot: the first keys looked up there many at a time are new.</summary>
     [Fact]
-    public void ATableThatReservedItsKeysGrowsByTheirBytesAlone()
+    public void TheFirstKeysFoundManyAtATimeMayComeAfterANull()
     {
-        const int Keys = 100_000;
+        ByteKeyTable from = new ByteKeyTable();
+        Assert.Equal(0, from.GetOrAdd("one"u8, out _));
+        Assert.Equal(1, from.GetOrAdd("two"u8, out _));
         ByteKeyTable table = new ByteKeyTable();
-        byte[] key = new byte[24];
-        long reserved = 0;
-        for (int k = 0; k < Keys; k++)
-        {
-            if (k == 5_000)
-            {
-                table.Reserve(Keys, Keys);
-                reserved = table.Footprint;
-            }
+        Assert.Equal(0, table.AddDetached());
 
-            Fill(key, k);
-            Assert.Equal(k, table.GetOrAdd(key, out bool added));
-            Assert.True(added);
-        }
+        int[] numbers = new int[2];
+        table.GetOrAddMany(from, [1, 0], numbers);
 
-        // An entry is its number, a byte of length and its bytes; the first page grows to a whole one, the others come whole.
-        long pages = (((long)Keys * 32 / ByteKeyTable.PageBytes) + 1) * ByteKeyTable.PageBytes;
-        Assert.InRange(table.Footprint - reserved, 1, pages);
-        for (int k = 0; k < Keys; k += 7)
-        {
-            Fill(key, k);
-            Assert.Equal(k, table.GetOrAdd(key, out bool added));
-            Assert.False(added);
-        }
+        Assert.Equal([1, 2], numbers);
+        Assert.True(table.KeyOf(2).SequenceEqual("one"u8));
     }
 
     /// <summary>

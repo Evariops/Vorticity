@@ -152,7 +152,7 @@ public sealed partial class VariantPathsTests
         DatasetScanCounters metrics = new DatasetScanCounters();
         PathTally tally = new PathTally();
         await dataset.ScanBuilder().WithMetrics(metrics)
-            .TallyPathsAsync(new PathsQuestion([new PathColumn(new ColumnFieldExpr(nameof(Event.Attributes)), tally)], Exact: false, Memory: null), Ct);
+            .TallyPathsAsync(new PathsQuestion([new PathColumn(new ColumnFieldExpr(nameof(Event.Attributes)), tally)], Exact: false, Work: null), Ct);
         Assert.Equal(0, metrics.ObjectsOpened);
         Assert.True(metrics.ObjectsCounted > 1, $"{metrics.ObjectsCounted} objects counted");
         Assert.Equal(Sorted(Truth(rows, r => r.Attributes)), Sorted(tally.ToPaths(nameof(Event.Attributes)).ToDictionary(Key, path => path.Rows)));
@@ -184,7 +184,7 @@ public sealed partial class VariantPathsTests
         DatasetScanCounters metrics = new DatasetScanCounters();
         PathTally tally = new PathTally();
         await dataset.ScanBuilder().WithMetrics(metrics)
-            .TallyPathsAsync(new PathsQuestion([new PathColumn(new ColumnFieldExpr(nameof(Event.Attributes)), tally)], Exact: false, Memory: null), Ct);
+            .TallyPathsAsync(new PathsQuestion([new PathColumn(new ColumnFieldExpr(nameof(Event.Attributes)), tally)], Exact: false, Work: null), Ct);
         VariantPaths found = tally.ToPaths(nameof(Event.Attributes));
         Assert.True(found.Exact && found.Complete);
         Assert.Equal(Sorted(Truth(rows, r => r.Attributes)), Sorted(found.ToDictionary(Key, path => path.Rows)));

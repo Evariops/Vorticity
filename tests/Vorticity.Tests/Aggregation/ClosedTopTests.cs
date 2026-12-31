@@ -177,7 +177,7 @@ public sealed partial class ClosedTopTests
             IdCount[] expected = [.. rows.GroupBy(r => r.Id).OrderByDescending(g => g.Sum(r => r.Value)).ThenBy(g => g.Key).Take(10).Select(g => new IdCount(g.Key, g.Count()))];
             foreach (int kilobytes in new[] { 512, 1_024, 2_048, 4_096, 8_192, 16_384 })
             {
-                QueryMemoryBudget budget = new QueryMemoryBudget(kilobytes << 10);
+                QueryMemoryBudget budget = Budgets.Of(kilobytes << 10);
                 await using VortexSession session = VortexSession.Create(options =>
                 {
                     options.MaxDegreeOfParallelism = degree;

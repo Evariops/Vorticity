@@ -90,7 +90,7 @@ internal sealed class KeyResultColumn : ResultColumn
     /// <summary>A list's order, which its column has none of, from the index: its keys' bytes order the lists element by element.</summary>
     internal override ColumnOrder? OrderOf(AggregationOutcome outcome, ReadOnlySpan<int> groups, bool descending) =>
         Type.NonNullable.Kind == VortexTypeKind.List && outcome.Keys is { } keys && keys.Orders(_component)
-            ? ColumnOrder.ForKeys(keys, groups, _component, descending, outcome.Memory)
+            ? ColumnOrder.ForKeys(keys, groups, _component, descending, outcome.Account)
             : null;
 }
 
@@ -152,9 +152,9 @@ internal sealed class ValueResultColumn<T> : ResultColumn
         }
 
         // Read straight into the block of their keys, which they become where they lie.
-        Block<long> keys = ValuesOrder.Rent<T>(outcome.Memory, groups.Length);
+        Block<long> keys = ValuesOrder.Rent<T>(outcome.Account, groups.Length);
         Read(outcome, groups, ValuesOrder.Values<T>(keys, groups.Length));
-        return ValuesOrder.Over<T>(keys, groups.Length, descending, outcome.Memory);
+        return ValuesOrder.Over<T>(keys, groups.Length, descending, outcome.Account);
     }
 
     /// <summary>The aggregate's slot, or else its reader, bound once per run, not per batch: the same for every batch.</summary>

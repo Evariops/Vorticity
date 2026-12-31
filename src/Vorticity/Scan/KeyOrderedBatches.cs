@@ -9,6 +9,7 @@ using Vorticity.Compute;
 using Vorticity.Indexes;
 using Vorticity.Keys;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 
 namespace Vorticity.Scanning;
 
@@ -30,6 +31,10 @@ namespace Vorticity.Scanning;
 /// key order correlates with file order -- on a sorted column a window is a contiguous read, while
 /// over an uncorrelated column a window of n entries can touch n splits -- and the metrics sink
 /// counts the windows and the splits they touched so a caller can tell which case it is in.
+/// </para>
+/// <para>
+/// A window the memory has no room for beside what the other questions hold is read again, once there is: whole, or a half of
+/// it at a time when there will never be as much, the rows after them its next batches.
 /// </para>
 /// <para>
 /// The rows of a sorted column lie in its order already: its walk takes a few windows, then reads the rows left as a scan in
@@ -91,11 +96,11 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
     internal IRowExclusion? Excluded { get; init; }
 
     /// <summary>
-    /// A scan of a range of rows whose order is the walk's, in the blocks a mask leaves and from the segments the walk holds:
+    /// A scan of a range of rows whose order is the walk's, in the blocks a mask leaves, from the segments the walk holds and in its work:
     /// what the walk of a sorted column goes on as once it has taken <see cref="WindowsFirst"/> windows. Null for a walk that
     /// keeps to its windows.
     /// </summary>
-    internal Func<RowRange, BlockMask?, ScanSegments, IAsyncEnumerable<RecordBatch>>? InRowOrder { get; init; }
+    internal Func<RowRange, BlockMask?, ScanSegments, Work, IAsyncEnumerable<RecordBatch>>? InRowOrder { get; init; }
 
     /// <summary>
     /// The windows a walk of a sorted column takes one after another before the rows left are read as a scan in file order
@@ -253,9 +258,13 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         private int _windows;
         private bool _disposed;
 
-        // Whom the walk's blocks are counted for: its question's account, or its own, closed once it is disposed.
-        private readonly Buffers.MemoryAccount _account;
-        private readonly Buffers.WorkAccount? _ownAccount;
+        // Where the walk's blocks are counted: in its question's work, or in its own, which ends once it is disposed.
+        private readonly WorkOwner? _owned;
+        private readonly Room _room;
+        private Work.Visit _away;
+
+        // The rows of the last window left for the next batches, the first of the window's rows.
+        private int _over;
 
         // The window's batch, current while `_hasCurrent`, and once released kept for the next
         // window to bind again, as the scan underneath keeps its own.
@@ -273,15 +282,8 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             _read = _scan.ReadProjection.RootMask;
             _keep = _scan.Projection.RootMask;
             _token = token;
-            if (_scan.Account is { } account)
-            {
-                _account = account;
-            }
-            else
-            {
-                _ownAccount = new Buffers.WorkAccount(QueryMemoryBudget.Of(_scan.File.Session), "scan", refuses: false);
-                _account = _ownAccount;
-            }
+            _owned = _scan.Work is null ? new WorkOwner(QueryMemoryBudget.Start(_scan.File.Session)) : null;
+            _room = (_scan.Work ?? _owned!.Work).OpenRoom();
 
             // What the windows read and decode is held across them, and shared with the key source
             // that walks the same column: a window of a sorted key is the next window of the same
@@ -321,7 +323,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         /// <summary>A context of the process's pool bound to the scan's file, counting into its metrics.</summary>
         private ScanContext Lent()
         {
-            ScanContext context = ScanContexts.Shared.Rent(_scan.File, _account);
+            ScanContext context = ScanContexts.Shared.Rent(_scan.File, _room.Account);
             context.Metrics = _scan.Metrics;
             return context;
         }
@@ -332,6 +334,15 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         public async ValueTask<bool> MoveNextAsync()
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            _away.Dispose();
+            _away = default;
+            bool more = await MoveAsync().ConfigureAwait(false);
+            _away = _owned?.Work.AtCaller() ?? default;
+            return more;
+        }
+
+        private async ValueTask<bool> MoveAsync()
+        {
             Release();
             if (_tail is not null)
             {
@@ -360,7 +371,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                 // Everything the window reads, its key source's zones included, is numbered from
                 // here: once the window is executed, what nothing from here on used is released.
                 _first = _held.NextTicket();
-                int count = await CollectAsync().ConfigureAwait(false);
+                int count = _over > 0 ? _over : await CollectAsync().ConfigureAwait(false);
                 if (count == 0)
                 {
                     return await MoveInTailAsync().ConfigureAwait(false);
@@ -368,7 +379,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
 
                 try
                 {
-                    (int root, long first) = await ExecuteAsync(count).ConfigureAwait(false);
+                    (int root, long first) = await FitAsync(count).ConfigureAwait(false);
                     _held.Release(_first);
                     _retained.Release(_first);
                     if (_context.Canonical.GetNode(root).Length > 0)
@@ -406,6 +417,8 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                 return false;
             }
 
+            // A scan of its own, which finds nothing of the walk's in its way.
+            LetGo();
             _tail = _owner._nulls.GetAsyncEnumerator(_token);
             return await _tail.MoveNextAsync().ConfigureAwait(false);
         }
@@ -416,14 +429,14 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         /// </summary>
         private bool GoesOnInRowOrder()
         {
-            if (_windows < WindowsFirst || !_positioned || _slice != _slices.Count - 1 || _left < (long)WindowsFirst * _owner._window
+            if (_windows < WindowsFirst || _over > 0 || !_positioned || _slice != _slices.Count - 1 || _left < (long)WindowsFirst * _owner._window
                 || _owner.InRowOrder is not { } scan || !TellsRows)
             {
                 return false;
             }
 
             RowRange left = _owner._descending ? new RowRange(_next + 1 - _left, _next + 1) : new RowRange(_next, _next + _left);
-            _rest = scan(left, _live, _held).GetAsyncEnumerator(_token);
+            _rest = scan(left, _live, _held, _room.Work).GetAsyncEnumerator(_token);
             return true;
         }
 
@@ -455,6 +468,8 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             }
 
             _disposed = true;
+            _away.Dispose();
+            _away = default;
             Release();
             if (_rest is not null)
             {
@@ -488,7 +503,8 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             Blocks.Return(_at);
 
             // Last: what the walk's blocks still hold goes back to its budget; a batch the caller keeps is the caller's.
-            _ownAccount?.Dispose();
+            _room.Dispose();
+            _owned?.Dispose();
         }
 
         /// <summary>Drops the current batch and everything the lanes decoded for it.</summary>
@@ -754,6 +770,53 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
         }
 
         /// <summary>
+        /// Executes the window's first <paramref name="count"/> rows (<see cref="ExecuteAsync"/>): again, once there is room for
+        /// all they lacked, when the memory is short; the first half of them, as many times as it must, when it will never have
+        /// that much, those after them left for the next batches (<see cref="_over"/>).
+        /// </summary>
+        /// <exception cref="VortexMemoryException">The memory will never have the room for one row, or for a block of the file it is read from.</exception>
+        private async ValueTask<(int Root, long First)> FitAsync(int count)
+        {
+            int rows = count;
+            while (true)
+            {
+                if (!await _room.FitAsync(_token).ConfigureAwait(false))
+                {
+                    rows = _room.Halve(rows);
+                    continue;
+                }
+
+                try
+                {
+                    (int Root, long First) window = await ExecuteAsync(rows).ConfigureAwait(false);
+                    _over = count - rows;
+                    _rows.AsSpan(rows, _over).CopyTo(_rows.AsSpan());
+                    _room.Settle();
+                    return window;
+                }
+                catch (VortexMemoryException refused) when (refused.Asked > 0 && _room.IsRefused)
+                {
+                    // Nothing is held while it waits: what the windows before left is read again.
+                    LetGo();
+                }
+            }
+        }
+
+        /// <summary>Lets go of all that is held of the file, no batch being built.</summary>
+        private void LetGo()
+        {
+            Release();
+            _context.LetKeptGo();
+            foreach (ScanContext lane in _lanes ?? [])
+            {
+                lane.LetKeptGo();
+            }
+
+            _held.Forget(-1);
+            _retained.Forget();
+        }
+
+        /// <summary>
         /// Reads the window's rows, filters them, and lays them out in key order; the root, and the
         /// smallest file row the batch was read from.
         /// </summary>
@@ -974,9 +1037,18 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
 
                 _held.Publish(context.Segments, ticket);
             }
-            catch
+            catch (Exception failure)
             {
-                _held.Abandon(ticket);
+                if (failure is VortexMemoryException { Asked: > 0 })
+                {
+                    // Asked again, once there is room.
+                    _held.Withdraw(ticket);
+                }
+                else
+                {
+                    _held.Abandon(ticket);
+                }
+
                 throw;
             }
 

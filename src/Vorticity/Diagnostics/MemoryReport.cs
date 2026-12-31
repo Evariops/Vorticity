@@ -21,10 +21,10 @@ public sealed record MemoryReport
     /// <summary>The limit the process is held to: the collector's, the container's or the one the host set (<see cref="VortexMemory"/>), less a margin.</summary>
     public long LimitBytes { get; init; }
 
-    /// <summary>What the reservations of every question and job may reach now: the limit, less the rest of the process.</summary>
+    /// <summary>What the questions and the jobs may hold now, together: the limit, less the rest of the process.</summary>
     public long CeilingBytes { get; init; }
 
-    /// <summary>What the questions and the jobs reserved, every budget's together.</summary>
+    /// <summary>What the questions and the jobs hold, every budget's together.</summary>
     public long ReservedBytes { get; init; }
 
     /// <summary>The bytes of the blocks in use: rented out of the pool and not given back yet.</summary>
@@ -59,7 +59,7 @@ public sealed record MemoryReport
     /// <summary>The full collections the library asked for since the process started, to give its work the room a collection gives back, or to hand back the heap of a process at rest.</summary>
     public long CollectionsAsked { get; init; }
 
-    /// <summary>The reservations refused to the work since the process started: a query failed, or a job's step gave way.</summary>
+    /// <summary>The times a work asked for more than its memory will ever have since the process started: a query failed, or a compaction ended early.</summary>
     public long Refusals { get; init; }
 
     /// <summary>The dataset handles open.</summary>

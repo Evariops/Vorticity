@@ -444,18 +444,21 @@ public sealed class PathAllocationTests
         // open's two tables 16 bytes more, the file's and not the path's (2026-11-30).
         // Vortex 0.99.0 registers 50: vortex.binned, vortex.fixed_size_binary, vortex.piecewise-sequence, vortex.pivco and the
         // three vortex.patched ids joined, the open's two tables 72 bytes more, the file's again (2026-12-28).
-        ("scan, fastlanes.delta", "encodings/fastlanes_delta", 3_200, FullScan),
+        // A scan of no question is a work of its own under the session's budget, with the room its lane decodes in and what
+        // gives both back when its reader forgets to, once a scan. The four ceilings below are what a Ryzen 9 7950X measured,
+        // which reads some 200 bytes past the runner on these files (2026-12-31).
+        ("scan, fastlanes.delta", "encodings/fastlanes_delta", 3_760, FullScan),
         // The page sizes are read in place from the node's metadata rather than into a list a
         // chunk, and the chunk metadata with its ANS tables and the latent states are kept from one
         // decode to the next rather than built by each: 1 536 bytes less on this file's one chunk,
         // and on a column of many chunks of many-bin tables a few hundred kilobytes a chunk.
         // The lane's notes and the enumerable's handover, 40 bytes, as above (2026-11-17).
-        ("scan, vortex.pco", "encodings/pco", 3_040, FullScan),
+        ("scan, vortex.pco", "encodings/pco", 3_600, FullScan),
         // A node's frames go through one ManagedCompressions.Zstd decompressor rather than one each,
         // and the decompressor is the process's, taken for each decode and given back after it,
         // so a warm scan builds none: its tables and buffers are 160 KB at least.
         // The lane's notes and the enumerable's handover, 40 bytes, as above (2026-11-17).
-        ("scan, vortex.zstd", "encodings/zstd", 3_040, FullScan),
+        ("scan, vortex.zstd", "encodings/zstd", 3_600, FullScan),
         // The tail an open reads is 64 KiB, which puts this file's tail at an offset the mapping can
         // lend as it is: the open holds a 48-byte owner of the view where it would copy the tail.
         // The walk of the reads along is behind a reference of the enumerator, 8 bytes, as on every
@@ -463,7 +466,7 @@ public sealed class PathAllocationTests
         // The 64 bytes every axis that scans took above, as the runner measured (2026-11-02): this
         // machine's figure less its allowance, which read 48 bytes under it on this file alone.
         ("scan, vortex.map", "encodings/map", 3_728, FullScan),
-        ("scan, vortex.variant", "encodings/variant", 3_368, FullScan),
+        ("scan, vortex.variant", "encodings/variant", 3_600, FullScan),
     ];
 
     [Fact]

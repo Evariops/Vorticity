@@ -32,7 +32,7 @@ namespace Vorticity.Buffers;
 /// The pool frees nothing: it lets go, and the collector takes. It keeps every block given back, and the registry of
 /// kept memory (<see cref="HeldMemory"/>) takes back what it keeps above its floors: after each collection of the
 /// oldest generation and at each turn of the registry's slow timer, the blocks of each class that sat kept since the
-/// time before; everything above the floors when a reservation needs the room or the machine's memory load is high.
+/// time before; everything above the floors when the work needs the room or the machine's memory load is high.
 /// </para>
 /// </remarks>
 internal static class Blocks
@@ -297,104 +297,6 @@ internal static class Blocks
     }
 
     /// <summary>
-    /// A block of <paramref name="length"/> elements for the little a result is put in order with beside the groups it holds
-    /// already, counted under <paramref name="memory"/> when its bytes reach a page: past what the budget grants rather than
-    /// fail the question that holds them (<see cref="QueryMemory.HoldOn"/>).
-    /// </summary>
-    internal static Block<T> RentOn<T>(QueryMemory? memory, int length)
-        where T : unmanaged
-    {
-        if (TryRent(memory, length, out Block<T> block))
-        {
-            return block;
-        }
-
-        block = Rent<T>(length);
-        memory!.HoldOn(BytesFor<T>(length));
-        return block;
-    }
-
-    /// <summary><see cref="RentOn{T}(QueryMemory?, int)"/>, from what <paramref name="step"/> holds ahead first.</summary>
-    internal static Block<T> RentOn<T>(QueryMemory? memory, MemoryStep? step, int length)
-        where T : unmanaged
-    {
-        long bytes = BytesFor<T>(length);
-        if (memory is null || step is null || bytes < LeastCounted || !step.TryGrow(bytes))
-        {
-            return RentOn<T>(memory, length);
-        }
-
-        memory.Measure(bytes);
-        try
-        {
-            return Rent<T>(length);
-        }
-        catch
-        {
-            memory.LetGo(bytes);
-            throw;
-        }
-    }
-
-    /// <summary>
-    /// A block of <paramref name="length"/> elements, reserved first under <paramref name="memory"/> at the bytes it holds, when
-    /// they reach a page. For a caller that has a way of its own when the budget does not grant the block, or the heap has no
-    /// room for it: false then, nothing reserved and <paramref name="block"/> empty.
-    /// </summary>
-    internal static bool TryRent<T>(QueryMemory? memory, int length, out Block<T> block)
-        where T : unmanaged
-    {
-        long bytes = BytesFor<T>(length);
-        if (memory is null || bytes < LeastCounted)
-        {
-            block = Rent<T>(length);
-            return true;
-        }
-
-        if (!memory.TryGrow(bytes))
-        {
-            block = default;
-            return false;
-        }
-
-        memory.Measure(bytes);
-        try
-        {
-            block = Rent<T>(length);
-        }
-        catch (OutOfMemoryException)
-        {
-            // The heap refused what the budget granted: a refusal as the budget's own, for a caller that has a way of its own.
-            memory.Shrink(bytes);
-            memory.Measure(-bytes);
-            block = default;
-            return false;
-        }
-        catch
-        {
-            // The heap or the longest array refused what the budget granted: the bytes go back with the failure.
-            memory.Shrink(bytes);
-            memory.Measure(-bytes);
-            throw;
-        }
-
-        return true;
-    }
-
-    /// <summary>A block <see cref="TryRent{T}(QueryMemory?, int, out Block{T})"/> handed out, given back, its bytes given back to <paramref name="memory"/>.</summary>
-    internal static void Return<T>(QueryMemory? memory, Block<T> block)
-        where T : unmanaged
-    {
-        if (memory is not null && block.Bytes is { Length: >= (int)LeastCounted } bytes)
-        {
-            memory.Shrink(bytes.Length);
-            memory.Measure(-bytes.Length);
-        }
-
-        Return(block);
-    }
-
-    /// <summary>
     /// A block of <paramref name="length"/> elements counted in <paramref name="account"/> at the bytes it holds, when they
     /// reach a page, until <see cref="Return{T}(MemoryAccount, Block{T})"/> gives it back: what a writer's builders grow
     /// their records in, refused as the account refuses rather than failing the heap. Counted nowhere, the entries of a
@@ -426,6 +328,43 @@ internal static class Blocks
             account.Give(bytes);
             throw;
         }
+    }
+
+    /// <summary>
+    /// <see cref="Rent{T}(MemoryAccount, int)"/> for what its renter can do without: <see langword="false"/>, and nothing to
+    /// wait for, when <paramref name="account"/> has no room to spare (<see cref="MemoryAccount.TrySpare"/>).
+    /// </summary>
+    internal static bool TryRent<T>(MemoryAccount account, int length, out Block<T> block)
+        where T : unmanaged
+    {
+        long bytes = BytesFor<T>(length);
+        if (bytes >= LeastCounted && !account.TrySpare(bytes))
+        {
+            block = default;
+            return false;
+        }
+
+        bool isRented = false;
+        block = default;
+        try
+        {
+            block = Rent<T>(length);
+            isRented = true;
+        }
+        catch (OutOfMemoryException)
+        {
+            // The heap refused what the account granted: its renter does without it.
+            return false;
+        }
+        finally
+        {
+            if (!isRented && bytes >= LeastCounted)
+            {
+                account.Give(bytes);
+            }
+        }
+
+        return true;
     }
 
     /// <summary>A block <see cref="Rent{T}(MemoryAccount, int)"/> handed out, given back, its bytes given back to <paramref name="account"/>.</summary>

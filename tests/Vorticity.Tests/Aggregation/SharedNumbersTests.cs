@@ -33,7 +33,6 @@ public sealed partial class SharedNumbersTests
             await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 4);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation grouped = file.Scan<Row>().GroupBy(r => r.Key).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)));
-            grouped.Plan.MergeInParts = false;
             Dictionary<int, long> totals = [];
             await foreach (Total group in grouped.As<Total>().ToRecordsAsync(Ct))
             {

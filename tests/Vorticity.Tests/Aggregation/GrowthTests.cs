@@ -250,7 +250,7 @@ public sealed partial class GrowthTests
         string path = await WriteAsync(rows);
         try
         {
-            QueryMemoryBudget large = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget large = Budgets.Of(1L << 30);
             await using (VortexSession measure = VortexSession.Create(options => { options.MaxDegreeOfParallelism = 1; options.MemoryBudget = large; }))
             await using (VortexFile file = await measure.OpenAsync(path, cancellationToken: Ct))
             {
@@ -263,7 +263,7 @@ public sealed partial class GrowthTests
                 System.IO.Directory.CreateDirectory(scratch);
                 try
                 {
-                    QueryMemoryBudget budget = new QueryMemoryBudget(large.PeakBytes / 100 * percent);
+                    QueryMemoryBudget budget = Budgets.Of(large.PeakBytes / 100 * percent);
                     await using VortexSession session = VortexSession.Create(options =>
                     {
                         options.MaxDegreeOfParallelism = 4;
@@ -272,11 +272,10 @@ public sealed partial class GrowthTests
                     });
                     await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
                     Vorticity.Aggregation growths = Growths(file);
-                    growths.Plan.LanesRetire = false;
                     Check(await ListAsync(growths.As<Grown>()));
                     Assert.Equal(0, budget.ReservedBytes);
                     AggregationPlan plan = growths.Plan;
-                    Assert.True(plan.LastRun!.SpilledRuns > 0, $"at {percent} %, nothing spilled");
+                    Assert.True(plan.LastSpilledBytes > 0, $"at {percent} %, nothing spilled");
                     Assert.True(plan.LastGroupsReadAgain > 0, $"at {percent} %, no group read again");
                 }
                 finally

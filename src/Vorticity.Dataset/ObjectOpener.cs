@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.IO;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 
 namespace Vorticity.Dataset;
@@ -11,7 +12,7 @@ namespace Vorticity.Dataset;
 /// <summary>
 /// Opens a question's objects ahead of the readers that come to them: the one way a dataset's objects are opened before
 /// their turn. As many opens are held at once as the session reads at once, while what they hold stays within what a pass
-/// reads ahead (<see cref="AggregationEngine.ReadAheadTarget"/>), reserved in the question's memory. A reader takes over the
+/// reads ahead (<see cref="AggregationEngine.ReadAheadTarget"/>), or a quarter of the question's memory. A reader takes over the
 /// lease of an object opened for it (<see cref="TakeAsync"/>), and an open that failed is the failure of the reader that takes it
 /// alone; one nobody takes is given back with the opener (<see cref="DisposeAsync"/>). The opens are waits on the store: they
 /// take no lane. For a question that says what it reads of an object, its first segments are read as part of its open, into
@@ -48,7 +49,7 @@ namespace Vorticity.Dataset;
 internal sealed class ObjectOpener : IAsyncDisposable
 {
     private readonly DatasetSnapshot _version;
-    private readonly QueryMemory.Reservation _reserved;
+    private readonly long _bound;
     private readonly ScanCounters? _counters;
     private readonly CancellationToken _cancellationToken;
     private readonly long _wholeBytes;
@@ -80,11 +81,11 @@ internal sealed class ObjectOpener : IAsyncDisposable
     private bool _answersAtOnce;
 
     private ObjectOpener(
-        DatasetSnapshot version, QueryMemory.Reservation reserved, ScanCounters? counters, int most, CostProfile profile,
+        DatasetSnapshot version, long bound, ScanCounters? counters, int most, CostProfile profile,
         Func<PositionedObject, ObjectLease, CancellationToken, ValueTask<FirstReads?>>? first, CancellationToken cancellationToken)
     {
         _version = version;
-        _reserved = reserved;
+        _bound = bound;
         _counters = counters;
         Most = most;
         _wholeBytes = ObjectCache.WholeBytesUnder(profile);
@@ -103,19 +104,19 @@ internal sealed class ObjectOpener : IAsyncDisposable
         {
             lock (_gate)
             {
-                return _holding < AggregationEngine.ReadAheadTarget;
+                return _holding < _bound;
             }
         }
     }
 
     /// <summary>
-    /// An opener of <paramref name="version"/>'s objects under <paramref name="memory"/>, the question's, or a memory of its own
-    /// for a scan of no question, noting its opens in flight in <paramref name="counters"/>; null over a store whose profile
-    /// prices a request at no latency, or when the memory grants nothing: the objects are then opened at their turn.
+    /// An opener of <paramref name="version"/>'s objects for the question of <paramref name="work"/>, or a scan of no question
+    /// when it is null, noting its opens in flight in <paramref name="counters"/>; null over a store whose profile prices a
+    /// request at no latency: the objects are then opened at their turn.
     /// <paramref name="first"/> gives the first reads the question makes of an object once open, null for none.
     /// </summary>
     internal static ObjectOpener? Start(
-        VortexDataset dataset, DatasetSnapshot version, QueryMemory? memory, ScanCounters? counters, CancellationToken cancellationToken,
+        VortexDataset dataset, DatasetSnapshot version, Work? work, ScanCounters? counters, CancellationToken cancellationToken,
         Func<PositionedObject, ObjectLease, CancellationToken, ValueTask<FirstReads?>>? first = null)
     {
         if (dataset.Profile.Store.Latency <= TimeSpan.Zero)
@@ -123,26 +124,15 @@ internal sealed class ObjectOpener : IAsyncDisposable
             return null;
         }
 
-        QueryMemory held = memory ?? QueryMemory.Start(dataset.Session);
-        if (!held.TryGrow(AggregationEngine.ReadAheadTarget))
-        {
-            if (memory is null)
-            {
-                held.Dispose();
-            }
-
-            return null;
-        }
-
-        // The first reads hold as much again, and are left to the lanes when the memory does not grant it.
-        bool reads = first is not null && dataset.Profile.AlwaysWaits && held.TryGrow(AggregationEngine.ReadAheadTarget);
+        // What the opens hold is the caches': how far ahead they go follows from the memory there may be, and is owed nothing.
+        long limit = work?.Limit ?? QueryMemoryBudget.Of(dataset.Session).LeastCeiling;
         return new ObjectOpener(
             version,
-            new QueryMemory.Reservation(held, reads ? 2 * AggregationEngine.ReadAheadTarget : AggregationEngine.ReadAheadTarget, owned: memory is null),
+            Math.Min(AggregationEngine.ReadAheadTarget, limit / 4),
             counters,
             Math.Max(1, dataset.Session.Options.MaxConcurrentReads),
             dataset.Profile,
-            reads ? first : null,
+            dataset.Profile.AlwaysWaits ? first : null,
             cancellationToken);
     }
 
@@ -231,7 +221,7 @@ internal sealed class ObjectOpener : IAsyncDisposable
         await lease.DisposeAsync().ConfigureAwait(false);
     }
 
-    /// <summary>Ends the opener: what no reader took is given back, its reservation goes, and its most opens in flight are noted.</summary>
+    /// <summary>Ends the opener: what no reader took is given back, and its most opens in flight are noted.</summary>
     public async ValueTask DisposeAsync()
     {
         List<Task<ObjectLease>> left;
@@ -262,7 +252,6 @@ internal sealed class ObjectOpener : IAsyncDisposable
         }
 
         _counters?.NoteOpensInFlight(Volatile.Read(ref _mostInFlight));
-        _reserved.Dispose();
     }
 
     /// <summary>Starts the next planned opens while there is room: one at least while none is held.</summary>
@@ -273,7 +262,7 @@ internal sealed class ObjectOpener : IAsyncDisposable
             return;
         }
 
-        while (_next < planned.Count && !_answersAtOnce && (_opened.Count == 0 || (_opened.Count < Most && _holding < AggregationEngine.ReadAheadTarget)))
+        while (_next < planned.Count && !_answersAtOnce && (_opened.Count == 0 || (_opened.Count < Most && _holding < _bound)))
         {
             PlannedOpen next = planned[_next++];
             if (_reached?.Contains(next.Held.Entry.Key) != true)
@@ -396,7 +385,7 @@ internal sealed class ObjectOpener : IAsyncDisposable
     private void GrantLocked()
     {
         int granted = 0;
-        for (; granted < _waiting.Count && (_reading == 0 || _reading + _waiting[granted].Reads <= AggregationEngine.ReadAheadTarget); granted++)
+        for (; granted < _waiting.Count && (_reading == 0 || _reading + _waiting[granted].Reads <= _bound); granted++)
         {
             Opening next = _waiting[granted];
             _reading += next.Reads;

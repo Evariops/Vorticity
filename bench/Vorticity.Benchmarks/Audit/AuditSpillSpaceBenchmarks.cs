@@ -1,11 +1,10 @@
-// What reading the free space of a spill's directory costs, which the core's spill paid before each page it
-// appended (64 KiB to a few MiB): a walk of the system's mounts and a query of the drive.
+// What reading the free space of the directory of the pages costs, which a page that goes to disk may pay: a walk of the system's mounts and a query of the drive.
 using System;
 using System.IO;
 
 using BenchmarkDotNet.Attributes;
 
-using Vorticity.Aggregating;
+using Vorticity.Paging;
 
 namespace Vorticity.Benchmarks.Audit;
 
@@ -18,5 +17,5 @@ public class AuditSpillSpaceBenchmarks
 
     /// <summary>The free space read once.</summary>
     [Benchmark]
-    public long? Free() => GroupCore.Free(_directory);
+    public long? Free() => DiskSpace.Free(_directory);
 }

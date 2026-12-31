@@ -69,17 +69,21 @@ public sealed class PlannerBudgetTests : IClassFixture<DatasetPlannerTests.Fixtu
     /// wrote any more, and the version the questions open did not write its tree's top, which a cold question now reads
     /// where it lies, one page in one request. Each commit of the dataset writes that page less.
     /// </para>
+    /// <para>
+    /// The count by service, the aligned window and the quantiles raised on 2026-12-31 to 2 % above what they measured: what
+    /// every question now takes its memory by, a work, a state and a room for each of its lanes.
+    /// </para>
     /// </summary>
     private static readonly Dictionary<string, Budget> Ceilings = new(StringComparer.Ordinal)
     {
-        ["count by service"] = new(7, 40732, 0, 0, 54664),
+        ["count by service"] = new(7, 40732, 0, 0, 56541),
         ["count by service and hour"] = new(7, 40988, 0, 0, 61837),
         ["measures by service"] = new(7, 41751, 0, 0, 74436),
         ["count by day"] = new(7, 41751, 0, 0, 67263),
         ["count by hour, one service"] = new(7, 41751, 0, 0, 79895),
-        ["count by service, an aligned window"] = new(3, 6003, 0, 0, 46047),
+        ["count by service, an aligned window"] = new(3, 6003, 0, 0, 52828),
         ["measures by service, an unaligned window"] = new(6, 402466, 2, 270920, 93375),
-        ["quantiles by service"] = new(7, 74441, 0, 0, 69401),
+        ["quantiles by service"] = new(7, 74441, 0, 0, 71253),
         ["distinct services by hour"] = new(7, 40988, 0, 0, 63526),
         ["count by route and day"] = new(7, 54088, 0, 0, 62669),
     };

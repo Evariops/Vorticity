@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Dataset;
 using Vorticity.IO;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Tests.Dataset;
 using Xunit;
@@ -206,27 +207,28 @@ public sealed partial class SegmentsAheadTests
             options.ObjectStores.Add("mem://t", memory);
         });
         await using VortexFile file = await session.OpenAsync("mem://t/rows.vortex", cancellationToken: Ct);
-        TestAccount account = new TestAccount();
+        QueryMemoryBudget budget = Budgets.Of(256L << 20, process: null);
+        using Work question = budget.Engine.Begin(budget.Ceiling);
         RowRange[] ranges = [new RowRange(0, Rows / 2), new RowRange(Rows / 2, Rows)];
-        SegmentsAhead reads = file.ScanBuilder().Project(nameof(Row.Amount)).WithAccount(account).ReadsAhead(ranges, lanes: 2, places: 4, live: null, pool: null, Ct)!;
+        SegmentsAhead reads = file.ScanBuilder().Project(nameof(Row.Amount)).WithWork(question).ReadsAhead(ranges, lanes: 2, places: 4, live: null, pool: null, Ct)!;
         await using (reads)
         {
             // The window the first lane came to and four ahead, then as many once it left three behind.
             SegmentsAhead.Range lane = reads.Of(ranges[0])!;
             lane.Enter(new RowRange(0, 8_192));
-            long five = await SettledAsync(account);
+            long five = await SettledAsync();
             Assert.InRange(five, 5 * ChunkRows * 20 / 8, long.MaxValue);
             RowRange further = new RowRange(3 * ChunkRows, (3 * ChunkRows) + 8_192);
             lane.Enter(further);
-            Assert.InRange(await SettledAsync(account), five + 1, long.MaxValue);
+            Assert.InRange(await SettledAsync(), five + 1, long.MaxValue);
             lane.Past(further, delivered: 1);
-            Assert.Equal(five, await SettledAsync(account));
+            Assert.Equal(five, await SettledAsync());
         }
 
-        Assert.Equal(0, account.Held);
+        Assert.Equal(0, question.Taken);
 
         // What the blocks hold once the reads begun have landed.
-        async Task<long> SettledAsync(TestAccount account)
+        async Task<long> SettledAsync()
         {
             foreach (SegmentsAhead.Held held in ranges.SelectMany(range => reads.Of(range)!.Windows).SelectMany(window => window.Needs))
             {
@@ -236,7 +238,7 @@ public sealed partial class SegmentsAheadTests
                 }
             }
 
-            return account.Held;
+            return question.Rooms.Sum(static room => room.Out);
         }
     }
 
@@ -319,7 +321,7 @@ public sealed partial class SegmentsAheadTests
     private static VortexSession Session(IObjectStore store, int degree) => VortexSession.Create(options =>
     {
         options.MaxDegreeOfParallelism = degree;
-        options.MemoryBudget = new QueryMemoryBudget(1L << 30);
+        options.MemoryBudget = Budgets.Of(1L << 30);
         options.ObjectStores.Add("mem://t", store);
     });
 

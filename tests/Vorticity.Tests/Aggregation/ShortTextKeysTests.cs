@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Expressions;
+using Vorticity.Paging;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -28,7 +29,7 @@ public sealed partial class ShortTextKeysTests
     ];
 
     [Fact]
-    public void WordsAndBytesHashAndCutAKeyAlike()
+    public void WordsAndBytesHashAKeyAlike()
     {
         string?[] shorts = [.. Values.Where(v => v is null || Encoding.UTF8.GetByteCount(v) <= 12)];
         ShortTextKeys words = Keys(shorts);
@@ -41,15 +42,6 @@ public sealed partial class ShortTextKeysTests
         words.Hashes(groups, wordHashes);
         bytes.Hashes(groups, byteHashes);
         Assert.Equal(byteHashes, wordHashes);
-
-        byte[] wordParts = new byte[words.Count];
-        byte[] byteParts = new byte[bytes.Count];
-        words.Parts(MergeHash.Seed, 60, wordParts);
-        bytes.Parts(MergeHash.Seed, 60, byteParts);
-        Assert.Equal(byteParts, wordParts);
-        words.Parts(12345, 58, wordParts);
-        bytes.Parts(12345, 58, byteParts);
-        Assert.Equal(byteParts, wordParts);
     }
 
     [Fact]
@@ -78,12 +70,12 @@ public sealed partial class ShortTextKeysTests
         string?[] shorts = [.. Values.Where(v => v is null || Encoding.UTF8.GetByteCount(v) <= 12)];
         ShortTextKeys words = Keys(shorts);
         int[] groups = [.. Enumerable.Range(0, words.Count).Reverse()];
-        SpillBuffer run = SpillBuffer.Writing(memory: null);
+        SpillBuffer run = new SpillBuffer();
         words.WriteKeys(groups, run);
 
         ShortTextKeys back = new ShortTextKeys(Shape(), sorted: false);
         int[] read = new int[groups.Length];
-        SpillReader reader = new SpillReader(run.Written.Span);
+        SpillReader reader = new SpillReader(run.Chunk);
         back.ReadKeys(ref reader, read);
         Assert.True(back.Words);
         Func<int, string> original = words.Reader<string>(0);
@@ -94,8 +86,9 @@ public sealed partial class ShortTextKeysTests
         }
 
         // The same run read by a table of bytes, as a lane of bytes reads a lane of words' run.
-        BytesKeys bytes = new BytesKeys(Shape(), sorted: false);
-        SpillReader asBytes = new SpillReader(run.Written.Span);
+        ShortTextKeys bytes = Keys(["a value longer than twelve bytes"]);
+        Assert.False(bytes.Words);
+        SpillReader asBytes = new SpillReader(run.Chunk);
         bytes.ReadKeys(ref asBytes, read);
         Func<int, string> asText = bytes.Reader<string>(0);
         for (int i = 0; i < groups.Length; i++)
@@ -255,7 +248,7 @@ public sealed partial class ShortTextKeysTests
     {
         BytesKeys keys = new BytesKeys(Shape(), sorted: false);
         SpillBuffer run = Run(values);
-        SpillReader reader = new SpillReader(run.Written.Span);
+        SpillReader reader = new SpillReader(run.Chunk[1..]);
         keys.ReadKeys(ref reader, new int[values.Length]);
         return keys;
     }
@@ -263,14 +256,15 @@ public sealed partial class ShortTextKeysTests
     private static void AddKeys(GroupKeys keys, string?[] values)
     {
         SpillBuffer run = Run(values);
-        SpillReader reader = new SpillReader(run.Written.Span);
+        SpillReader reader = new SpillReader(run.Chunk);
         keys.ReadKeys(ref reader, new int[values.Length]);
     }
 
-    /// <summary>A run of <paramref name="values"/>, as a table of bytes writes one: the null's place, then each key's hash and bytes.</summary>
+    /// <summary>A run of <paramref name="values"/>, as a lane whose table is one of bytes writes one: so, the null's place, then each key's hash and bytes.</summary>
     private static SpillBuffer Run(string?[] values)
     {
-        SpillBuffer run = SpillBuffer.Writing(memory: null);
+        SpillBuffer run = new SpillBuffer();
+        run.Write(false);
         run.Write(Array.IndexOf(values, null));
         foreach (string? value in values)
         {

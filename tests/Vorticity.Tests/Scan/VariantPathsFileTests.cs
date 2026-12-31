@@ -104,7 +104,7 @@ public sealed partial class VariantPathsFileTests
         string path = await WriteAsync(rows, directory: false);
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1 << 20);
+            QueryMemoryBudget budget = Budgets.Of(1 << 20);
             await using VortexSession small = VortexSession.Create(options => options.MemoryBudget = budget);
             await using VortexFile file = await small.OpenAsync(path, cancellationToken: Ct);
             VariantPaths found = await file.Scan<Item>().PathsAsync(r => r.Attributes, cancellationToken: Ct);
@@ -130,7 +130,7 @@ public sealed partial class VariantPathsFileTests
         string path = await WriteAsync(rows, directory: true);
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1 << 20);
+            QueryMemoryBudget budget = Budgets.Of(1 << 20);
             await using VortexSession small = VortexSession.Create(options => options.MemoryBudget = budget);
             await using VortexFile narrow = await small.OpenAsync(path, cancellationToken: Ct);
             await using VortexFile wide = await VortexFile.OpenAsync(path, Ct);
@@ -154,7 +154,7 @@ public sealed partial class VariantPathsFileTests
         string path = await WriteAsync(rows, directory: false);
         try
         {
-            await using VortexSession large = VortexSession.Create(options => options.MemoryBudget = new QueryMemoryBudget(256 << 20));
+            await using VortexSession large = VortexSession.Create(options => options.MemoryBudget = Budgets.Of(256 << 20));
             await using VortexFile wide = await large.OpenAsync(path, cancellationToken: Ct);
             VariantPaths found = await wide.Scan<Item>().PathsAsync(r => r.Attributes, cancellationToken: Ct);
             Assert.False(found.Complete);

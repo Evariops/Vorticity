@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using Vorticity.Aggregating;
 using Vorticity.Arrays;
+using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.Scanning;

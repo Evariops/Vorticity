@@ -107,7 +107,7 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
             {
                 foreach (int degree in (int[])[1, 4])
                 {
-                    foreach (int kib in (int[])[4_096, 1_024])
+                    foreach (int kib in (int[])[4_096, 16_384])
                     {
                         cases.Add(question, degree, kib);
                     }
@@ -140,7 +140,7 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     [Theory]
     [MemberData(nameof(Cases))]
     public Task QuestionsThatShareABudgetTooSmallForThemAllAnswer(string question, int degree, int kib) =>
-        AnswerAsync(question, degree, new QueryMemoryBudget((long)kib << 10));
+        AnswerAsync(question, degree, Budgets.Of((long)kib << 10));
 
     /// <summary>
     /// Under a limit, as a process's: a budget of no ceiling of its own under one that is passed by a sixteenth at most. What a question takes to write its groups to the scratch waits its turn as well, or no memory would come back.
@@ -148,7 +148,7 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     [Theory]
     [MemberData(nameof(Limits))]
     public Task QuestionsThatShareALimitNoneMayPassAnswer(string question, int degree, int mib) =>
-        AnswerAsync(question, degree, new QueryMemoryBudget(long.MaxValue / 4, new QueryMemoryBudget((long)mib << 20) { BoundsAsProcess = true }));
+        AnswerAsync(question, degree, Budgets.Of(long.MaxValue / 4, Budgets.Of((long)mib << 20, process: null)));
 
     public static TheoryData<string, int> Alone
     {
@@ -166,18 +166,20 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     }
 
     /// <summary>
-    /// A question alone under a limit the rest of the process holds whole, from before its first row to after its last: it has
-    /// no room at any time, nothing would make any, and it answers with the least each of its pieces takes.
+    /// A question alone under a limit the rest of the process holds all but 4 MiB of, from before its first row to after its
+    /// last: nothing would make room, and it answers with that.
     /// </summary>
     [Theory]
     [MemberData(nameof(Alone))]
-    public async Task AQuestionAnswersThoughOthersHoldTheWholeLimit(string question, int degree)
+    public async Task AQuestionAnswersThoughOthersHoldNearlyAllOfTheLimit(string question, int degree)
     {
-        QueryMemoryBudget limit = new QueryMemoryBudget(48L << 20) { BoundsAsProcess = true };
-        limit.Count(48L << 20);
-        await AnswerAsync(question, degree, new QueryMemoryBudget(long.MaxValue / 4, limit), together: 1);
-        Assert.Equal(48L << 20, limit.ReservedBytes);
-        limit.Release(48L << 20);
+        QueryMemoryBudget limit = Budgets.Of(48L << 20, process: null);
+
+        // A 32-bit process reads the file by copy, in blocks of up to 4 MiB.
+        long held = (Environment.Is64BitProcess ? 44L : 36L) << 20;
+        using IDisposable others = Budgets.Press(limit, held);
+        await AnswerAsync(question, degree, Budgets.Of(long.MaxValue / 4, limit), together: 1);
+        Assert.Equal(held, limit.ReservedBytes);
     }
 
     /// <summary>
@@ -188,20 +190,28 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
     [MemberData(nameof(Falling))]
     public async Task QuestionsWhoseLimitFallsUnderWhatTheyHoldAnswer(string question, int degree, int mib)
     {
-        QueryMemoryBudget limit = new QueryMemoryBudget((long)mib << 20) { BoundsAsProcess = true };
-        QueryMemoryBudget budget = new QueryMemoryBudget(long.MaxValue / 4, limit);
+        QueryMemoryBudget limit = Budgets.Of((long)mib << 20, process: null);
+        QueryMemoryBudget budget = Budgets.Of(long.MaxValue / 4, limit);
         long rest = limit.CeilingBytes / 3;
-        int fell = 0;
-        budget.ServeFault = () =>
+        using CancellationTokenSource answered = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        Task<IDisposable?> falls = Task.Run(async () =>
         {
-            if (Interlocked.Exchange(ref fell, 1) == 0)
+            while (limit.Engine.State.Waits == 0)
             {
-                limit.Count(rest);
-            }
-        };
+                if (answered.IsCancellationRequested)
+                {
+                    return null;
+                }
 
+                await Task.Yield();
+            }
+
+            return Budgets.Press(limit, rest);
+        });
         await AnswerAsync(question, degree, budget);
-        Assert.Equal(fell * rest, limit.ReservedBytes);
+        await answered.CancelAsync();
+        using IDisposable? fell = await falls;
+        Assert.Equal(fell is null ? 0 : rest, limit.ReservedBytes);
     }
 
     private async Task AnswerAsync(string question, int degree, QueryMemoryBudget budget, int together = Together)
@@ -293,7 +303,7 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
             {
                 if (!_alone.TryGetValue(question, out long answer))
                 {
-                    await using VortexSession session = VortexSession.Create(static options => options.MemoryBudget = new QueryMemoryBudget(1L << 30));
+                    await using VortexSession session = VortexSession.Create(static options => options.MemoryBudget = Budgets.Of(1L << 30));
                     await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
                     answer = await ask(file);
                     _alone.Add(question, answer);

@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Types;
 
 namespace Vorticity.Aggregating;
@@ -393,11 +394,8 @@ internal interface IGrowthRuns
     /// <summary>The rows of the source each run of <paramref name="group"/> lies between, from its first to its last.</summary>
     void Spans(int group, List<(long First, long Last)> into);
 
-    /// <summary>
-    /// What gathers the points of groups read again, and settles each from them, at most <paramref name="most"/> bytes of them
-    /// in <paramref name="memory"/> and the rest in <paramref name="scope"/>'s scratch.
-    /// </summary>
-    GrowthPoints Points(QueryMemory? memory, SpillScope? scope, long most);
+    /// <summary>What gathers the points of groups read again, in the memory of <paramref name="work"/>, and settles each from them.</summary>
+    GrowthPoints Points(Work? work);
 }
 
 /// <summary>
@@ -430,6 +428,9 @@ internal sealed class GrowthSlot<TWide, TSum, TGrowth, TResult>(PType values, PT
     private int _held;
 
     private TableArrays _account = TableArrays.Uncounted;
+
+    // The row the slot is at, which it goes on from when it is refused room there.
+    private int _row;
     private WideColumn<TWide> _values;
     private WideColumn<long> _orders;
     private PointMask _mask;
@@ -450,7 +451,24 @@ internal sealed class GrowthSlot<TWide, TSum, TGrowth, TResult>(PType values, PT
         _groups = Math.Max(_groups, groups);
     }
 
+    internal override bool Grows => true;
+
     internal override void StepRange(in BatchInput input, int start, int end, int group)
+    {
+        _row = start;
+        try
+        {
+            FoldOne(input, start, end, group);
+        }
+        catch (NoRoomException)
+        {
+            // The rows before are folded: the batch goes on from there.
+            Folded = _row;
+            throw;
+        }
+    }
+
+    private void FoldOne(in BatchInput input, int start, int end, int group)
     {
         ReadOnlySpan<TWide> points = _values.Of(input.Arena, input.Batch, input.Node, values, out ReadOnlySpan<ulong> valueValid);
         ReadOnlySpan<long> order = _orders.Of(input.Arena, input.Batch, input.OrderNode, orders, out ReadOnlySpan<ulong> orderValid);
@@ -465,6 +483,20 @@ internal sealed class GrowthSlot<TWide, TSum, TGrowth, TResult>(PType values, PT
 
     /// <summary>The ranges of a batch, its columns read once: those whose every row is a candidate a stretch at a time.</summary>
     internal override void StepRanges(in BatchInput input, GroupRanges ranges)
+    {
+        _row = 0;
+        try
+        {
+            FoldEach(input, ranges);
+        }
+        catch (NoRoomException)
+        {
+            Folded = _row;
+            throw;
+        }
+    }
+
+    private void FoldEach(in BatchInput input, GroupRanges ranges)
     {
         ReadOnlySpan<TWide> points = _values.Of(input.Arena, input.Batch, input.Node, values, out ReadOnlySpan<ulong> valueValid);
         ReadOnlySpan<long> order = _orders.Of(input.Arena, input.Batch, input.OrderNode, orders, out ReadOnlySpan<ulong> orderValid);
@@ -485,7 +517,19 @@ internal sealed class GrowthSlot<TWide, TSum, TGrowth, TResult>(PType values, PT
         }
     }
 
-    internal override void StepRows(in BatchInput input, ReadOnlySpan<int> groups) => Fold(input, input.Start, input.End, groups, 0);
+    internal override void StepRows(in BatchInput input, ReadOnlySpan<int> groups)
+    {
+        _row = input.Start;
+        try
+        {
+            Fold(input, input.Start, input.End, groups, 0);
+        }
+        catch (NoRoomException)
+        {
+            Folded = _row;
+            throw;
+        }
+    }
 
     /// <summary>
     /// Folds rows [<paramref name="start"/>, <paramref name="end"/>) of one group, every one of which holds an order and a
@@ -506,6 +550,7 @@ internal sealed class GrowthSlot<TWide, TSum, TGrowth, TResult>(PType values, PT
 
             value = TGrowth.Kept(value);
             long at = order[row - 1];
+            _row = row - 1;
             Step(ref state, at, value, first + row - 1, piece);
             if ((state.Flags & GrowthSlots.Spread) != 0)
             {
@@ -576,6 +621,7 @@ internal sealed class GrowthSlot<TWide, TSum, TGrowth, TResult>(PType values, PT
                 continue;
             }
 
+            _row = row;
             Step(ref states[groups.IsEmpty ? group : groups[row]], order[row], TGrowth.Kept(value), first + row, piece);
         }
     }
@@ -691,25 +737,36 @@ internal sealed class GrowthSlot<TWide, TSum, TGrowth, TResult>(PType values, PT
         state.Closed++;
     }
 
-    /// <summary>A run of the arrays, one let go or the next past those taken.</summary>
+    /// <summary>The place of a run: a free one, or the next.</summary>
+    /// <exception cref="NoRoomException">There is no room for one more: nothing changed.</exception>
     private int Take()
     {
-        _held++;
         if (_free != 0)
         {
             int at = _free - 1;
             _free = _next[at];
+            _held++;
             return at;
         }
 
-        if (_used == _runs.Length)
+        Fit(1);
+        _held++;
+        return _used++;
+    }
+
+    /// <summary>Room for <paramref name="more"/> runs, which <see cref="Take"/> then gives without fail.</summary>
+    private void Fit(int more)
+    {
+        // Each against its own length: refused between the two, the second is still to grow.
+        if (_used + more > _runs.Length)
         {
-            int capacity = Scratch.Capacity(_used + 1, _runs.Length);
-            TableArrays.Resize(_account, ref _runs, capacity);
-            TableArrays.Resize(_account, ref _next, capacity);
+            TableArrays.Resize(_account, ref _runs, Scratch.Capacity(_used + more, _runs.Length));
         }
 
-        return _used++;
+        if (_used + more > _next.Length)
+        {
+            TableArrays.Resize(_account, ref _next, Scratch.Capacity(_used + more, _next.Length));
+        }
     }
 
     /// <summary>Lets a group's chain go.</summary>
@@ -756,13 +813,24 @@ internal sealed class GrowthSlot<TWide, TSum, TGrowth, TResult>(PType values, PT
     internal override void MergeFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into)
     {
         GrowthSlot<TWide, TSum, TGrowth, TResult> theirs = (GrowthSlot<TWide, TSum, TGrowth, TResult>)other;
-        for (int i = 0; i < from.Length; i++)
+        int at = 0;
+        try
         {
-            ref GrowthState<TWide, TSum> state = ref theirs._states[from[i]];
-            if ((state.Flags & GrowthSlots.Has) != 0)
+            for (; at < from.Length; at++)
             {
-                Absorb(ref _states[into[i]], in state, theirs);
+                ref GrowthState<TWide, TSum> state = ref theirs._states[from[at]];
+                if ((state.Flags & GrowthSlots.Has) != 0)
+                {
+                    // All the runs it may take first: a group is merged whole or not at all.
+                    Fit(state.Closed + 1);
+                    Absorb(ref _states[into[at]], in state, theirs);
+                }
             }
+        }
+        catch (NoRoomException)
+        {
+            Folded += at;
+            throw;
         }
     }
 
@@ -898,8 +966,7 @@ internal sealed class GrowthSlot<TWide, TSum, TGrowth, TResult>(PType values, PT
         }
     }
 
-    public GrowthPoints Points(QueryMemory? memory, SpillScope? scope, long most) =>
-        new GrowthPoints<TWide, TSum, TGrowth, TResult>(values, orders, memory, scope, most);
+    public GrowthPoints Points(Work? work) => new GrowthPoints<TWide, TSum, TGrowth, TResult>(values, orders, work);
 
     /// <summary>
     /// A group's points read again, in order: the group's state made of the first, the last, and the
@@ -1002,22 +1069,6 @@ internal sealed class GrowthSlot<TWide, TSum, TGrowth, TResult>(PType values, PT
 
     internal override long Footprint => ((long)_states.Length * StateSize) + ((long)_runs.Length * RunSize);
 
-    /// <summary>A state a new group, and a run a row at most: a run closes where a row starts another.</summary>
-    internal override long GrowthFor(int more) => StatesFor(more) + RunsFor(more);
-
-    /// <summary>A state a new group, and the runs of the other's groups, each open run closed here.</summary>
-    internal override long GrowthFor(AggregateSlot from, int groups)
-    {
-        GrowthSlot<TWide, TSum, TGrowth, TResult> theirs = (GrowthSlot<TWide, TSum, TGrowth, TResult>)from;
-        return StatesFor(groups) + RunsFor(theirs._held + theirs._groups);
-    }
-
-    private long StatesFor(int more) =>
-        _groups + (long)more > _states.Length ? (long)Scratch.Capacity((int)Math.Min(int.MaxValue, _groups + (long)more), _states.Length) * StateSize : 0;
-
-    private long RunsFor(long more) =>
-        _free == 0 && _used + more > _runs.Length ? (long)Scratch.Capacity((int)Math.Min(int.MaxValue, _used + more), _runs.Length) * RunSize : 0;
-
     internal override bool SpillsStates => true;
 
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
@@ -1062,18 +1113,15 @@ internal abstract class GrowthPoints
     /// </summary>
     internal abstract ReadOnlySpan<ulong> Rows(CanonicalArena arena, long batch, int valueNode, int orderNode, int rows, ReadOnlySpan<ulong> selection);
 
+    /// <summary>The space of the points, within a step of which they are added; null outside a query's memory.</summary>
+    internal abstract Workspace? Space { get; }
+
     /// <summary>
     /// Adds the points of rows <paramref name="rows"/> of the batch <see cref="Rows"/> read, row <c>rows[i]</c> to target
-    /// <c>targets[i]</c>: false, none of them added, when the query's memory does not hold them beside those gathered,
-    /// which <see cref="WriteAsync"/> then writes aside.
+    /// <c>targets[i]</c>.
     /// </summary>
-    internal abstract bool Add(CanonicalArena arena, long batch, int valueNode, int orderNode, ReadOnlySpan<int> rows, ReadOnlySpan<int> targets);
-
-    /// <summary>Writes the points gathered to the scratch, and makes room for <paramref name="count"/> more.</summary>
-    internal abstract ValueTask WriteAsync(int count, CancellationToken cancellationToken);
-
-    /// <summary>Puts the points held in order, once the last is added.</summary>
-    internal abstract void Sort();
+    /// <exception cref="NoRoomException">There is no room for them now: none was added.</exception>
+    internal abstract void Add(CanonicalArena arena, long batch, int valueNode, int orderNode, ReadOnlySpan<int> rows, ReadOnlySpan<int> targets);
 
     /// <summary>Settles each target's group from its points, those of every one of <paramref name="lanes"/>, this one among them.</summary>
     internal abstract ValueTask SettleAsync(GrowthPoints[] lanes, (AggregateSlot Slot, int Group)[] targets, CancellationToken cancellationToken);
@@ -1083,12 +1131,12 @@ internal abstract class GrowthPoints
 }
 
 /// <summary>The points of groups read again, as (target, order, value), in order under the query's memory and past it in its scratch.</summary>
-internal sealed class GrowthPoints<TWide, TSum, TGrowth, TResult>(PType values, PType orders, QueryMemory? memory, SpillScope? scope, long most) : GrowthPoints
+internal sealed class GrowthPoints<TWide, TSum, TGrowth, TResult>(PType values, PType orders, Work? work) : GrowthPoints
     where TWide : unmanaged, INumber<TWide>
     where TSum : unmanaged
     where TGrowth : IGrowth<TWide, TSum>
 {
-    private readonly OrderedSpill<GrowthPoint<TWide>, GrowthPointOrder<TWide>> _points = new(memory, scope, most);
+    private readonly OrderedSpill<GrowthPoint<TWide>, GrowthPointOrder<TWide>> _points = new(work);
     private WideColumn<TWide> _values;
     private WideColumn<long> _orders;
     private ScratchBlock<ulong> _rows;
@@ -1140,32 +1188,24 @@ internal sealed class GrowthPoints<TWide, TSum, TGrowth, TResult>(PType values, 
         }
     }
 
-    internal override bool Add(CanonicalArena arena, long batch, int valueNode, int orderNode, ReadOnlySpan<int> rows, ReadOnlySpan<int> targets)
+    internal override void Add(CanonicalArena arena, long batch, int valueNode, int orderNode, ReadOnlySpan<int> rows, ReadOnlySpan<int> targets)
     {
         ReadOnlySpan<TWide> value = _values.Of(arena, batch, valueNode, values, out _);
         ReadOnlySpan<long> order = _orders.Of(arena, batch, orderNode, orders, out _);
-        if (!_points.TryAdd(rows.Length, out Span<GrowthPoint<TWide>> into))
-        {
-            return false;
-        }
-
+        Span<GrowthPoint<TWide>> into = _points.Add(rows.Length);
         for (int i = 0; i < rows.Length; i++)
         {
             int row = rows[i];
             into[i] = new GrowthPoint<TWide>(targets[i], order[row], TGrowth.Kept(value[row]));
         }
-
-        return true;
     }
 
-    internal override ValueTask WriteAsync(int count, CancellationToken cancellationToken) => _points.WriteAsync(count, cancellationToken);
-
-    internal override void Sort() => _points.Sort();
+    internal override Workspace? Space => _points.Space;
 
     internal override async ValueTask SettleAsync(GrowthPoints[] lanes, (AggregateSlot Slot, int Group)[] targets, CancellationToken cancellationToken)
     {
         using OrderedEntries<GrowthPoint<TWide>, GrowthPointOrder<TWide>> points = await OrderedEntries<GrowthPoint<TWide>, GrowthPointOrder<TWide>>.OpenAsync(
-            Array.ConvertAll(lanes, static lane => ((GrowthPoints<TWide, TSum, TGrowth, TResult>)lane)._points), memory, scope, cancellationToken).ConfigureAwait(false);
+            Array.ConvertAll(lanes, static lane => ((GrowthPoints<TWide, TSum, TGrowth, TResult>)lane)._points), work, cancellationToken).ConfigureAwait(false);
         Folding folding = new Folding(targets);
         while (await points.NextAsync(cancellationToken).ConfigureAwait(false))
         {

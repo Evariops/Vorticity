@@ -9,6 +9,7 @@ using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Types;
 using Vorticity.Writing;
@@ -110,8 +111,9 @@ internal sealed class ConvertedColumn<T>(string name, VortexType type, FieldExpr
 
         VortexSessionOptions options = session.Options;
         ResultValues.Copy(null, arena, node, source, options.Extensions, _values, null);
-        // Under the account of the batches it builds into: the scan's.
-        _store ??= ColumnStores.Create(VortexTypes.ToDType(Type, new DTypeArena()), arena.Account, options.Extensions);
+
+        // As the batch it is built into, its reader's from now on.
+        _store ??= ColumnStores.Create(VortexTypes.ToDType(Type, new DTypeArena()), MemoryAccount.Kept, options.Extensions);
         _store.Truncate(0);
         ResultValues.Append(_store, _values, rows, null);
         return _store.Build(arena, rows);
@@ -186,11 +188,11 @@ internal sealed class ProjectionQuery : ResultQuery
     internal override IAsyncEnumerator<RecordBatch> BatchesAsync(CancellationToken cancellationToken) => new ProjectedBatches(this, cancellationToken);
 
     /// <summary>
-    /// The projected rows, read under <paramref name="memory"/>, the question's that sorts them, when one is given; and handed
+    /// The projected rows, read in the memory of <paramref name="work"/>, the question that sorts them, when one is given; and handed
     /// over to <paramref name="handover"/>'s consumer when every column of them lies in the source's own batch.
     /// </summary>
-    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(Aggregating.QueryMemory? memory, BatchHandover? handover, CancellationToken cancellationToken) =>
-        new ProjectedBatches(this, cancellationToken, memory, Array.TrueForAll(Columns, column => column is ReadColumn) ? handover : null);
+    internal override IAsyncEnumerator<RecordBatch> BatchesAsync(Work? work, BatchHandover? handover, CancellationToken cancellationToken) =>
+        new ProjectedBatches(this, cancellationToken, work, Array.TrueForAll(Columns, column => column is ReadColumn) ? handover : null);
 
     internal override ValueTask<ScanPlan> ExplainAsync(bool analyze, CancellationToken cancellationToken) =>
         Host.Source.PlanAsync(SourceSpec(keepEncodings: true, out _), analyze, cancellationToken);
@@ -306,12 +308,12 @@ internal sealed class ProjectedBatches : IAsyncEnumerator<RecordBatch>
     private bool _projected;
 
     internal ProjectedBatches(
-        ProjectionQuery query, CancellationToken cancellationToken, Aggregating.QueryMemory? memory = null, BatchHandover? handover = null)
+        ProjectionQuery query, CancellationToken cancellationToken, Work? work = null, BatchHandover? handover = null)
     {
         _query = query;
         _cancellationToken = cancellationToken;
         ScanSpec spec = query.SourceSpec(keepEncodings: true, out bool narrowed);
-        spec = memory is null ? spec : spec.Under(memory);
+        spec = work is null ? spec : spec.Under(work);
         _spec = handover is null ? spec : spec with { Handover = handover };
         _skip = narrowed ? 0 : query.Skip;
         _end = narrowed || query.Take == long.MaxValue ? long.MaxValue : query.Skip + query.Take;

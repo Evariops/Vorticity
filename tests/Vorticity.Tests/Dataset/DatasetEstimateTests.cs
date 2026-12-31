@@ -175,7 +175,7 @@ public sealed partial class DatasetEstimateTests
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
         await (await FilledAsync(store)).DisposeAsync();
-        QueryMemoryBudget budget = new QueryMemoryBudget(4L << 30);
+        QueryMemoryBudget budget = Budgets.Of(4L << 30);
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = degree;

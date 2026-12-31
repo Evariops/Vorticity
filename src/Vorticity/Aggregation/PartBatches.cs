@@ -4,52 +4,43 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
+using Vorticity.Scanning;
 using Vorticity.Types;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
 
 /// <summary>
-/// The batches of the parts of a core's result, each built where its part is applied: the operators on
-/// its groups applied, its chosen rows fetched, its
-/// groups written into stores of the result's columns while they are in the cache of the core that
-/// applied them, then the part let go. The result's reader hands the batches out, in the order the
-/// parts come, and gives each store back once its batch is done with.
+/// How the groups of a result become its batches: the operators that apply to one table alone, and the columns their groups
+/// are written in. One for a query, whose lanes each build with one of their own (<see cref="PartLane"/>).
 /// </summary>
-/// <remarks>
-/// A result's columns keep what they read a batch with: each worker builds with a set of its own,
-/// taken from a pool as it starts a part. The stores are pooled too, a batch each: the parts built
-/// ahead of the reader hold as many as the bound on them allows.
-/// </remarks>
 internal sealed class PartBuilder
 {
     private readonly AggregationQuery _query;
-    private readonly int _batchRows;
-    private readonly ScanSpec _spec;
-
-    // The column sets the workers build with, one taken at a time under the gate: a concurrent bag made a
-    // queue and a slot for each thread that gave one back, two dozen objects a query.
-    private readonly Stack<ResultColumn[]> _columns = [];
     private readonly Lock _gate = new Lock();
-    private readonly Stack<PartSlate> _slates = [];
     private DType _dtype;
-    private bool _released;
-
-    // The rows the parts are gathered into, when their result is.
     private PartRows? _rows;
     private bool _formed;
 
     internal PartBuilder(AggregationQuery query, int batchRows)
     {
         _query = query;
-        _batchRows = batchRows;
-        _spec = query.Host.Spec(query.RowFilter);
+        BatchRows = batchRows;
+        Spec = query.Host.Spec(query.RowFilter);
     }
 
+    internal AggregationQuery Query => _query;
+
+    /// <summary>The scan of the query, its row filter with it.</summary>
+    internal ScanSpec Spec { get; }
+
+    /// <summary>The rows of a batch at most.</summary>
+    internal int BatchRows { get; }
+
     /// <summary>
-    /// The rows each part is built into when its result is gathered (<see cref="AggregationQuery.GathersParts"/>), after the
-    /// filters they leave the parts; null when a part is built as the result. Decided by the first to ask, the reader or a
-    /// worker that builds a part before the pass is over: every part takes the one form.
+    /// The rows of the parts the operators past each part's own read, the columns they read with them; null when the parts
+    /// are the result's as they come.
     /// </summary>
     internal PartRows? Rows()
     {
@@ -57,7 +48,7 @@ internal sealed class PartBuilder
         {
             if (!_formed)
             {
-                _rows = _query.GathersParts ? new PartRows(_query, _spec, _batchRows) : null;
+                _rows = _query.GathersParts ? new PartRows(_query, Spec, BatchRows) : null;
                 _formed = true;
             }
 
@@ -65,122 +56,230 @@ internal sealed class PartBuilder
         }
     }
 
-    /// <summary>
-    /// The batches of the groups of <paramref name="outcome"/>, a part's, its operators keep, each of
-    /// the result's batch at most; the groups the part found, before its operators, counted.
-    /// </summary>
-    internal async ValueTask<PartResult> BuildAsync(AggregationOutcome outcome, CancellationToken cancellationToken)
+    /// <summary>The type of the batches: the result's; with <paramref name="rows"/>, theirs.</summary>
+    internal DType TypeOf(PartRows? rows)
     {
-        // The result's window is the reader's, over every part: each part's chosen rows are read for
-        // every group its operators keep, unless they are read once every part is gathered.
-        PartRows? rows = Rows();
-        (Block<int> groups, int count) = await GroupSelection.ApplyAsync(
-            _query, outcome, _spec, cancellationToken, windowed: false, until: rows?.InParts, late: rows is { Late: true }).ConfigureAwait(false);
-        PartResult result = new PartResult(outcome.Count);
-        bool topped = TryTop(rows, outcome, groups, count, out Block<int> top, out int kept, cancellationToken);
-        if (topped)
-        {
-            (groups, count) = (top, kept);
-        }
-
-        ResultColumn[]? columns;
         lock (_gate)
         {
-            _columns.TryPop(out columns);
-        }
-
-        try
-        {
-            columns ??= rows?.PartColumns() ?? _query.NewColumns();
-            long most = outcome.Memory?.BatchBytes ?? long.MaxValue;
-            for (int from = 0; from < count;)
+            if (_dtype.IsDefault)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                PartSlate slate = Take(QueryMemory.AccountOf(outcome.Memory));
-                result.Slates.Add(slate);
-                from += slate.Build(columns, outcome, groups.AsSpan(from, Math.Min(_batchRows, count - from)), most);
-            }
-        }
-        catch
-        {
-            Give(result);
-            throw;
-        }
-        finally
-        {
-            if (columns is not null)
-            {
-                lock (_gate)
-                {
-                    _columns.Push(columns);
-                }
+                _dtype = VortexTypes.ToDType(rows?.PartSchema ?? _query.Schema, new DTypeArena());
             }
 
-            if (topped)
-            {
-                GroupSelection.LetGo(outcome.Memory, top, kept);
-            }
-
-            outcome.LetChosen();
+            return _dtype;
         }
+    }
+}
 
-        return result;
+/// <summary>
+/// One lane that turns tables into batches: its room, its columns, which keep what they read a batch with, and the stores its
+/// batches lie in, which its reader gives back.
+/// </summary>
+/// <remarks>
+/// A batch the room has no place for is undone, and built again once the lane has waited for it; of fewer rows when the
+/// memory has no more to give.
+/// </remarks>
+internal sealed class PartLane : IDisposable
+{
+    private readonly PartBuilder _builder;
+    private readonly PartRows? _rows;
+    private readonly bool _whole;
+    private readonly WindowsLeft? _windows;
+
+    // The counts of a stream's windows, for the table being chosen among (Left).
+    private WindowsLeft? _left;
+    private readonly Room _room;
+    private readonly Lock _gate = new Lock();
+    private readonly Stack<PartSlate> _slates = [];
+    private ResultColumn[]? _columns;
+
+    // Up to where the chosen rows of the groups given now were read.
+    private int _fetched;
+    private bool _released;
+
+    /// <summary>
+    /// A lane of <paramref name="work"/>'s that builds as <paramref name="builder"/> says. With <paramref name="whole"/>, its
+    /// one table is the whole result: every operator applies to it. With <paramref name="windows"/>, so are its tables one
+    /// after the other, a stream's.
+    /// </summary>
+    internal PartLane(PartBuilder builder, Work work, bool whole, WindowsLeft? windows = null)
+    {
+        _windows = windows;
+        _builder = builder;
+        _whole = whole;
+        _rows = whole ? null : builder.Rows();
+        _room = work.OpenRoom();
+        _room.Yields = true;
+        _room.LetAheadGo = () =>
+        {
+            LetReadyGo?.Invoke();
+            LetIdleGo();
+        };
     }
 
     /// <summary>
-    /// The first groups of a part in the order its result is sorted in runs by, as many as the order's
-    /// windows reach: no other of the part is among the result's, whatever the other parts hold, its
-    /// ties broken by the key here as they are by the sort. The rows of the others are neither built,
-    /// nor sorted, nor written to a run. False, every group left to the sort, when the windows reach
-    /// more than half of the part's, which ranking them first would hardly spare; when the ranking would
-    /// build a column, which the workers building other parts would share; or when the query's memory does
-    /// not grant the ranking's scratch, less than the rows of the part it spares.
+    /// Lets go of the batch made ready ahead of the reader, for whoever lacks the room, on any flow: with the stores no batch
+    /// lies in, all the lane has that can be made again. Null for a lane that makes none ready.
     /// </summary>
-    private bool TryTop(PartRows? rows, AggregationOutcome outcome, Block<int> groups, int count, out Block<int> top, out int kept, CancellationToken cancellationToken)
+    internal Action? LetReadyGo { get; set; }
+
+    /// <summary>What the lane waits for memory by.</summary>
+    internal Room Room => _room;
+
+    /// <summary>The groups of <paramref name="table"/>, pinned, for the lane to read.</summary>
+    /// <exception cref="VortexMemoryException">The memory will never have room for their order beside the table.</exception>
+    internal ValueTask<AggregationOutcome> ReadAsync(AggregationPartition table, CancellationToken cancellationToken) =>
+        _room.DoAsync(static on => on.Table.Outcome(on.Room), (Table: table, Room: _room), cancellationToken);
+
+    /// <summary>
+    /// The groups of <paramref name="outcome"/> to give, in their order, and the first of them and the one past the last: the
+    /// operators applied, unless they were (<paramref name="chosen"/>). The groups are the outcome's.
+    /// </summary>
+    /// <exception cref="VortexMemoryException">The memory will never have room for what the operators read beside the table.</exception>
+    internal async ValueTask<(Block<int> Groups, int From, int To)> ChooseAsync(AggregationOutcome outcome, bool chosen, CancellationToken cancellationToken)
     {
-        top = default;
-        kept = 0;
-        if (rows is null || rows.Reach > count / 2)
+        AggregationQuery query = _builder.Query;
+        _fetched = -1;
+        outcome.Room ??= _room;
+        if (chosen)
         {
-            return false;
+            await GroupSelection.SettleAsync(query, outcome, _builder.Spec, new BlockSlice<int>(outcome.Order, 0, outcome.Count), cancellationToken).ConfigureAwait(false);
+            return (outcome.Order, 0, outcome.Count);
         }
 
-        GroupOrder order = (GroupOrder)_query.Operators[rows.InParts];
-        if (!GroupSelection.RanksApart(_query, outcome, order))
+        if (_whole)
         {
-            return false;
+            // Counted once they are chosen: given up midway, they are chosen again, or by another.
+            WindowsLeft left = Left(query);
+            (Block<int> kept, int all) = await GroupSelection.ApplyAsync(query, outcome, _builder.Spec, left, query.Operators.Length, cancellationToken).ConfigureAwait(false);
+            (int first, int last) = left.Cut(query.Operators.Length, all);
+            _windows?.Set(left);
+            return (kept, first, last);
         }
 
-        try
+        (Block<int> groups, int count) = await GroupSelection.ApplyAsync(
+            query, outcome, _builder.Spec, windows: null, _rows?.InParts ?? query.Operators.Length, cancellationToken).ConfigureAwait(false);
+        if (_rows is { } rows && rows.Reach <= count / 2 && (GroupOrder)query.Operators[rows.InParts] is { } order && GroupSelection.RanksApart(query, outcome, order))
         {
-            (top, kept) = GroupSelection.Order(_query, outcome, order, groups, count, rows.Reach, cancellationToken);
-            return true;
+            // The first of an order over every part are among the first of each: the others' rows are never built.
+            (groups, count) = await GroupSelection.OrderAsync(query, outcome, order, groups, count, rows.Reach, cancellationToken).ConfigureAwait(false);
         }
-        catch (VortexMemoryException)
+
+        return (groups, 0, count);
+    }
+
+    /// <summary>What the windows have left before the table, in counts of the lane's own.</summary>
+    private WindowsLeft Left(AggregationQuery query)
+    {
+        if (_windows is null)
         {
-            return false;
+            return new WindowsLeft(query);
+        }
+
+        _left ??= _windows.Copy();
+        _left.Set(_windows);
+        return _left;
+    }
+
+    /// <summary>
+    /// The next batch of <paramref name="groups"/>, from <paramref name="from"/>, <paramref name="to"/> at most: as many as a
+    /// batch takes, or, when it <paramref name="cuts"/>, as there is room for.
+    /// </summary>
+    /// <exception cref="VortexMemoryException">The memory will never have room for the batch beside the table; for one group when it cuts.</exception>
+    internal async ValueTask<PartSlate> BuildAsync(AggregationOutcome outcome, Block<int> groups, int from, int to, bool cuts, CancellationToken cancellationToken)
+    {
+        // The rows the result reads of the chosen ones, unless they are read once every part is in the order of their places.
+        if (_builder.Query.Plan.Chosen.Length > 0 && _rows is not { Late: true } && !outcome.ChosenRead)
+        {
+            if (from >= _fetched)
+            {
+                _fetched = from + await FetchAsync(outcome, new BlockSlice<int>(groups, from, to - from), cuts, cancellationToken).ConfigureAwait(false);
+            }
+
+            to = _fetched;
+        }
+
+        int rows = Math.Min(_builder.BatchRows, to - from);
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!await _room.FitAsync(cancellationToken).ConfigureAwait(false))
+            {
+                rows = Fewer(rows, cuts);
+                continue;
+            }
+
+            PartSlate? slate = null;
+            try
+            {
+                slate = Take();
+                _columns ??= _rows?.PartColumns() ?? _builder.Query.NewColumns();
+                slate.Build(_columns, outcome, groups.AsSpan(from, rows), _room.Work.BatchBytes);
+                PartSlate built = slate;
+                slate = null;
+                _room.Settle();
+                return built;
+            }
+            catch (VortexMemoryException) when (_room.IsRefused)
+            {
+                // Built again, once the lane has waited for the room it lacked.
+                continue;
+            }
+            finally
+            {
+                slate?.Release();
+            }
         }
     }
 
-    /// <summary>The stores of a part's batches back in the pool: delivered, or never to be.</summary>
-    internal void Give(PartResult result)
+    /// <summary>Reads the chosen rows of the first of <paramref name="groups"/>, as many as there is room for: how many.</summary>
+    private async ValueTask<int> FetchAsync(AggregationOutcome outcome, BlockSlice<int> groups, bool cuts, CancellationToken cancellationToken)
     {
-        foreach (PartSlate slate in result.Slates)
+        AggregationHost host = _builder.Query.Host;
+        int rows = groups.Length;
+        while (true)
         {
-            Give(slate);
-        }
+            // The rows read before were built into batches.
+            outcome.LetChosen();
+            if (!await _room.FitAsync(cancellationToken).ConfigureAwait(false))
+            {
+                rows = Fewer(rows, cuts);
+                continue;
+            }
 
-        result.Slates.Clear();
+            try
+            {
+                await ChosenFetch.FetchAsync(outcome, host.Source, _builder.Spec, host.Counters, groups[..rows], cancellationToken).ConfigureAwait(false);
+                return rows;
+            }
+            catch (VortexMemoryException) when (_room.IsRefused || (cuts && rows > 1))
+            {
+                // Read again, once the lane has waited for the room it lacked; fewer, when the read has none beside them.
+                rows = _room.IsRefused ? rows : Fewer(rows, cuts);
+            }
+        }
     }
 
-    /// <summary>A store back in the pool once its batch is done with; let go once the result is.</summary>
+    /// <summary>Half of the <paramref name="rows"/> the memory will never have room for, when they can be cut.</summary>
+    private int Fewer(int rows, bool cuts)
+    {
+        if (cuts)
+        {
+            LetIdleGo();
+        }
+
+        return _room.Halve(cuts ? rows : 1);
+    }
+
+    /// <summary>A batch comes back, read: its store serves the next one, unless others wait for its room.</summary>
     internal void Give(PartSlate slate)
     {
         lock (_gate)
         {
-            if (!_released)
+            if (!_released && !_room.Engine.IsShort(_room.Work))
             {
                 _slates.Push(slate);
+                _room.HoldAhead();
                 return;
             }
         }
@@ -188,15 +287,32 @@ internal sealed class PartBuilder
         slate.Release();
     }
 
-    /// <summary>The stores no batch lies in let go, their blocks given back: what the result keeps for its next parts and can do without while it waits for memory.</summary>
-    internal void LetIdleGo()
+    /// <summary>The lane builds no more: its stores go, and those its reader still holds go as they come back.</summary>
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _released = true;
+        }
+
+        LetIdleGo();
+        foreach (ResultColumn column in _columns ?? [])
+        {
+            column.Release();
+        }
+
+        _columns = null;
+        _room.Dispose();
+    }
+
+    private void LetIdleGo()
     {
         while (true)
         {
             PartSlate? idle;
             lock (_gate)
             {
-                if (_released || !_slates.TryPop(out idle))
+                if (!_slates.TryPop(out idle))
                 {
                     return;
                 }
@@ -206,82 +322,28 @@ internal sealed class PartBuilder
         }
     }
 
-    /// <summary>Every store in the pool let go, their buffers back in the library's pool: the result is done.</summary>
-    internal void Release()
+    private PartSlate Take()
     {
-        lock (_gate)
-        {
-            _released = true;
-        }
-
-        // Past the flag, no store comes back to the pool: the ones on it are the last. The workers are done
-        // building: their columns' scratch goes back to the pool.
-        foreach (PartSlate slate in _slates)
-        {
-            slate.Release();
-        }
-
-        _slates.Clear();
-        foreach (ResultColumn[] columns in _columns)
-        {
-            foreach (ResultColumn column in columns)
-            {
-                column.Release();
-            }
-        }
-
-        _columns.Clear();
-    }
-
-    /// <summary>A store of the pool, or a new one under <paramref name="account"/>: the question's, which its result's batches count in until it is delivered.</summary>
-    private PartSlate Take(MemoryAccount account)
-    {
-        DType dtype;
         lock (_gate)
         {
             if (_slates.TryPop(out PartSlate? slate))
             {
                 return slate;
             }
-
-            if (_dtype.IsDefault)
-            {
-                _dtype = VortexTypes.ToDType(_rows?.PartSchema ?? _query.Schema, new DTypeArena());
-            }
-
-            dtype = _dtype;
         }
 
-        VortexSessionOptions options = _query.Session.Options;
-        return new PartSlate((StructStore)ColumnStores.Create(dtype, account, options.Extensions), new CanonicalArena(64, account));
-    }
-}
-
-/// <summary>A part's batches, built, and the groups the part found before its operators.</summary>
-internal sealed class PartResult(long groups)
-{
-    /// <summary>The part's batches, in order.</summary>
-    internal List<PartSlate> Slates { get; } = [];
-
-    internal long Groups { get; } = groups;
-
-    /// <summary>The bytes of the part's batches, whose rows their stores accept: a store counts no other.</summary>
-    internal long Commit()
-    {
-        long bytes = 0;
-        foreach (PartSlate slate in Slates)
-        {
-            slate.Store.Commit();
-            bytes += slate.Store.CommittedBytes;
-        }
-
-        return bytes;
+        MemoryAccount account = _room.Account;
+        VortexSessionOptions options = _builder.Query.Session.Options;
+        return new PartSlate(this, (StructStore)ColumnStores.Create(_builder.TypeOf(_rows), account, options.Extensions), new CanonicalArena(64, account));
     }
 }
 
 /// <summary>A store of the result's columns and the arena its batch is built in: a batch of a part, pooled.</summary>
-internal sealed class PartSlate(StructStore store, CanonicalArena arena)
+internal sealed class PartSlate(PartLane lane, StructStore store, CanonicalArena arena)
 {
+    /// <summary>Gives the batch back, read, to the lane that built it.</summary>
+    internal void Give() => lane.Give(this);
+
     internal StructStore Store { get; } = store;
 
     internal CanonicalArena Arena { get; } = arena;
@@ -291,9 +353,6 @@ internal sealed class PartSlate(StructStore store, CanonicalArena arena)
 
     /// <summary>The batch's groups.</summary>
     internal int Rows { get; private set; }
-
-    /// <summary>What the query's memory holds for the batch while it waits to be read; 0 when nothing.</summary>
-    internal long Held { get; set; }
 
     /// <summary>
     /// The values of the first of <paramref name="groups"/> of <paramref name="outcome"/> written in the store, as many as weigh

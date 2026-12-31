@@ -538,18 +538,21 @@ internal static class PathTrees
     /// <c>m</c> of the table is measure <c>measureOf[m]</c> of the tree. <paramref name="numbers"/> keeps the numbers of the
     /// elements from one tree of <paramref name="counts"/> to the next.
     /// </summary>
-    internal static void Fold(PrefixTable table, int root, PathCounts counts, PathTree tree, ReadOnlySpan<int> measureOf, ref PathNumbers numbers) =>
-        _ = Fold(table, root, counts, tree, measureOf, ref numbers, first: 0, room: null, out _);
+    internal static void Fold(PrefixTable table, int root, PathCounts counts, PathTree tree, ReadOnlySpan<int> measureOf, ref PathNumbers numbers)
+    {
+        int folded = 0;
+        Fold(table, root, counts, tree, measureOf, ref numbers, ref folded);
+    }
 
     /// <summary>
     /// <see cref="Fold(PrefixTable, int, PathCounts, PathTree, ReadOnlySpan{int}, ref PathNumbers)"/> from node
-    /// <paramref name="first"/> on, those before it folded into another table, as far as <paramref name="room"/> lets the table
-    /// grow: the node to go on from, the tree's count once done, and what the table lacked otherwise.
+    /// <paramref name="folded"/> on, those before it folded already, into this table or into another. A table refused memory in
+    /// between takes the nodes from there once it is asked again.
     /// </summary>
-    internal static int Fold(
-        PrefixTable table, int root, PathCounts counts, PathTree tree, ReadOnlySpan<int> measureOf, ref PathNumbers numbers, int first, PrefixRoom? room, out long lacked)
+    internal static void Fold(
+        PrefixTable table, int root, PathCounts counts, PathTree tree, ReadOnlySpan<int> measureOf, ref PathNumbers numbers, ref int folded)
     {
-        lacked = 0;
+        int first = folded;
         int nodes = tree.Count;
         int measures = measureOf.Length;
         int kept = tree.Measures;
@@ -593,10 +596,6 @@ internal static class PathTrees
         for (int start = first; start < nodes; start += FoldedNodes)
         {
             int stop = Math.Min(start + FoldedNodes, nodes);
-            if (room is not null && !HasRoom(table, counts, tree, paths, start, stop, room, out lacked))
-            {
-                return start;
-            }
 
             // The nodes that lead to these, folded into another table, are made in this one as they are met.
             for (int node = Math.Max(start, 1); first > 0 && node < stop; node++)
@@ -606,6 +605,8 @@ internal static class PathTrees
                     Lead(table, counts, tree, map, tree.Parent[node], ref numbers);
                 }
             }
+
+            Reserve(table, counts, tree, paths, start, stop);
 
             for (int node = Math.Max(start, 1); node < stop; node++)
             {
@@ -626,18 +627,16 @@ internal static class PathTrees
                 table.Add(map[node], tree.EndingRows[node], ending.AsSpan(0, measures), ending: true);
             }
 
-            room?.Taken();
+            folded = stop;
         }
-
-        return nodes;
     }
 
     /// <summary>
-    /// Whether <paramref name="table"/> has the room for nodes [<paramref name="start"/>, <paramref name="stop"/>) of
-    /// <paramref name="tree"/>, or for those it does not hold, looked for once there is not for all of them; the hashes of their
+    /// Makes the room in <paramref name="table"/> for nodes [<paramref name="start"/>, <paramref name="stop"/>) of
+    /// <paramref name="tree"/>: for those it does not hold, looked for once there is not for all of them, the hashes of their
     /// paths then in <paramref name="paths"/>.
     /// </summary>
-    private static bool HasRoom(PrefixTable table, PathCounts counts, PathTree tree, ulong[] paths, int start, int stop, PrefixRoom room, out long lacked)
+    private static void Reserve(PrefixTable table, PathCounts counts, PathTree tree, ulong[] paths, int start, int stop)
     {
         long bytes = 0;
         for (int node = Math.Max(start, 1); node < stop; node++)
@@ -645,10 +644,9 @@ internal static class PathTrees
             bytes += counts.Element(tree.Element[node]).Length;
         }
 
-        if (room.For(table.GrowthFor(stop - start, stop - start, bytes)))
+        if (table.HasRoom(stop - start, stop - start, bytes))
         {
-            lacked = 0;
-            return true;
+            return;
         }
 
         int elements = 0;
@@ -666,8 +664,7 @@ internal static class PathTrees
         }
 
         int first = Math.Max(start, 1);
-        lacked = table.GrowthFor(first < stop ? table.NotHeld(paths.AsSpan(first, stop - first)) : 0, elements, bytes);
-        return room.For(lacked);
+        table.Reserve(first < stop ? table.NotHeld(paths.AsSpan(first, stop - first)) : 0, elements, bytes);
     }
 
     /// <summary>The nodes of the path that leads to <paramref name="node"/>, itself the last, made in <paramref name="table"/> where they are not mapped yet, with no row.</summary>
@@ -925,7 +922,7 @@ internal sealed class PathMerge(int mostNodes)
         if (_shape is not { } shape)
         {
             _shape = counts;
-            _table = new PrefixTable(counts.MeasureFields.Length, (QueryMemory?)null);
+            _table = new PrefixTable(counts.MeasureFields.Length, MemoryAccount.Kept);
         }
         else if (shape.End != counts.End || !shape.ByFields.AsSpan().SequenceEqual(counts.ByFields)
             || !shape.ListFields.AsSpan().SequenceEqual(counts.ListFields) || !shape.MeasureFields.AsSpan().SequenceEqual(counts.MeasureFields))

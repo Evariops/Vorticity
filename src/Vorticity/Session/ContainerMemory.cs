@@ -25,7 +25,7 @@ namespace Vorticity;
 /// </remarks>
 /// <remarks>
 /// Read once when the process's budget is made, then again by its slow timer (<see cref="QueryMemoryBudget"/>), never on
-/// a thread that reserves: a read of three small files costs microseconds, which a reservation for each block a scan
+/// a thread that takes memory: a read of three small files costs microseconds, which counting each block a scan
 /// reads would pay.
 /// </remarks>
 /// <param name="Limit">The container's limit in bytes.</param>

@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -101,8 +102,7 @@ internal readonly struct TextWord : IEquatable<TextWord>, IComparable<TextWord>
 /// (<see cref="FixedKeys{TValue}"/>, whose slots hold the words while the groups are few, and their hash
 /// past that). The first value longer than that turns the lane's table into one of bytes for good, every
 /// group of the words added again in its order, so that each keeps its number (<see cref="BytesKeys"/>). A
-/// merge, its parts, a spill's sections and its runs read the keys as bytes, hashed as a table of bytes
-/// hashes them, so that a key falls in the same part in every lane whatever its table: lanes of words and
+/// short key falls in the same packet in every lane, whichever its table holds it as: lanes of words and
 /// lanes of bytes merge.
 /// </summary>
 /// <remarks>
@@ -119,7 +119,7 @@ internal readonly struct TextWord : IEquatable<TextWord>, IComparable<TextWord>
 /// ×0.814, 10⁶ names ×0.753 and ×0.924, q10 ×0.948 and ×0.971; the state by <c>id3</c> ×0.66 and ×0.71,
 /// by 10⁶ names ×1.54 at one lane, whose first rows, all new, foretold twice as many, and ×1.01 at
 /// fourteen. A lane whose first rows are all new reserves the keys for half its rows, which brings the
-/// names' state to ×1.00 of the bytes' at one lane (<see cref="GroupKeys.ReserveAllNew"/>).
+/// names' state to ×1.00 of the bytes' at one lane.
 /// </para>
 /// <para>
 /// Kept to the lanes' tables: the core, which holds a key's entries apart from any lane, stays with the
@@ -465,6 +465,27 @@ internal sealed class ShortTextKeys : GroupKeys
     {
         FixedKeys<TextWord> words = _words!;
         BytesKeys bytes = new BytesKeys(_shape, _sorted, _account);
+        try
+        {
+            Copy(words, bytes);
+        }
+        catch
+        {
+            // Refused room halfway: the words are as they were.
+            bytes.Release();
+            throw;
+        }
+
+        words.Release();
+        _words = null;
+        _bytes = bytes;
+        Scratch.Return(ref _block);
+        Renumbered();
+    }
+
+    /// <summary>Every key of <paramref name="words"/>, in the order of its groups, in <paramref name="bytes"/>, which has none.</summary>
+    private static void Copy(FixedKeys<TextWord> words, BytesKeys bytes)
+    {
         Span<byte> buffer = stackalloc byte[16];
         int nullGroup = words.NullNumber;
         for (int g = 0; g < words.Count; g++)
@@ -475,12 +496,6 @@ internal sealed class ShortTextKeys : GroupKeys
                 throw new InvalidOperationException($"A short text key's group {g} became {added} in its table of bytes.");
             }
         }
-
-        words.Release();
-        _words = null;
-        _bytes = bytes;
-        Scratch.Return(ref _block);
-        Renumbered();
     }
 
     /// <summary>The bytes a word holds, written into <paramref name="buffer"/> of 16 bytes.</summary>
@@ -514,17 +529,9 @@ internal sealed class ShortTextKeys : GroupKeys
 
     internal override GroupKeys Fresh() => new ShortTextKeys(_shape, _sorted, _probeAhead, aheadBytes: _aheadBytes);
 
-    internal override GroupKeys ForPart(TableArrays? account = null) => new ShortTextKeys(_shape, _sorted, _probeAhead, account, _aheadBytes);
-
-    internal override GroupKeys ForTable(TableArrays account) => new ShortTextKeys(_shape, sorted: false, _probeAhead, account);
-
     internal override GroupKeys ForSpill(TableArrays? account) => new ShortTextKeys(_shape, sorted: false, _probeAhead, account);
 
     internal override long Footprint => (_words?.Footprint ?? _bytes!.Footprint) + ((long)_block.Length * 16);
-
-    internal override long GrowthFor(int more) => _words?.GrowthFor(more) ?? _bytes!.GrowthFor(more);
-
-    internal override bool Squeeze(int more) => _words?.Squeeze(more) ?? false;
 
     internal override int NullNumber => _words?.NullNumber ?? _bytes!.NullNumber;
 
@@ -534,19 +541,6 @@ internal sealed class ShortTextKeys : GroupKeys
         _bytes?.Release();
         Scratch.Return(ref _block);
         ReleaseCodes();
-    }
-
-    /// <summary>Room for <paramref name="groups"/> groups, foretold by a lane's first rows, in the table the keys are in.</summary>
-    internal override void Reserve(int groups)
-    {
-        _words?.Reserve(groups);
-        _bytes?.Reserve(groups);
-    }
-
-    internal override void ReserveAllNew(int groups)
-    {
-        _words?.ReserveAllNew(groups);
-        _bytes?.ReserveAllNew(groups);
     }
 
     internal override void Keep(ReadOnlySpan<int> groups) => Keep(groups, carry: false);
@@ -614,25 +608,11 @@ internal sealed class ShortTextKeys : GroupKeys
         MergeSeen(target);
     }
 
-    /// <summary>Each group's part by the hash of its bytes, as a table of bytes cuts them: the same part for a key in every lane, of words or of bytes.</summary>
-    internal override void Parts(ulong seed, int shift, Span<byte> parts)
-    {
-        if (_bytes is { } bytes)
-        {
-            bytes.Parts(seed, shift, parts);
-            return;
-        }
-
-        Span<byte> buffer = stackalloc byte[16];
-        int nullGroup = NullNumber;
-        for (int g = 0; g < Count; g++)
-        {
-            parts[g] = g == nullGroup ? (byte)0 : (byte)(MergeHash.Of(KeyOf(g, buffer), seed) >> shift);
-        }
-    }
-
     internal override bool Spills => true;
 
+    internal override void TryReserve(int groups) => _words?.TryReserve(groups);
+
+    /// <summary>The hash of a key's bytes, whichever the lane holds it as: a table of bytes keeps it, and reads no key again for it.</summary>
     internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
         if (_bytes is { } bytes)
@@ -649,58 +629,67 @@ internal sealed class ShortTextKeys : GroupKeys
         }
     }
 
-    /// <summary>As a table of bytes writes them: the null group's place, then each key's hash and bytes, whatever the lane held them as.</summary>
+    /// <summary>Whether the keys are words, then the null group's place, -1 for none, and the words; or the keys as a table of bytes writes them.</summary>
     internal override void WriteKeys(ReadOnlySpan<int> groups, SpillBuffer buffer)
     {
-        if (_bytes is { } bytes)
+        buffer.Write(_words is not null);
+        if (_words is { } words)
         {
-            bytes.WriteKeys(groups, buffer);
+            words.WriteKeys(groups, buffer);
             return;
         }
 
-        int nullGroup = NullNumber;
-        buffer.Write(nullGroup < 0 ? -1 : groups.IndexOf(nullGroup));
-        Span<byte> scratch = stackalloc byte[16];
-        foreach (int group in groups)
-        {
-            if (group != nullGroup)
-            {
-                ReadOnlySpan<byte> key = KeyOf(group, scratch);
-                buffer.Write(MergeHash.Of(key, MergeHash.Seed));
-                buffer.WriteBytes(key);
-            }
-        }
+        _bytes!.WriteKeys(groups, buffer);
     }
 
     internal override void ReadKeys(ref SpillReader reader, Span<int> groups)
     {
+        bool isWords = reader.Read<bool>();
+        if (isWords && _words is { } words)
+        {
+            words.ReadKeys(ref reader, groups);
+            Count = words.Count;
+            return;
+        }
+
         int nullAt = reader.Read<int>();
+        Span<byte> buffer = stackalloc byte[16];
         for (int i = 0; i < groups.Length; i++)
         {
-            if (i == nullAt)
+            if (isWords)
+            {
+                // Into a table of bytes.
+                TextWord word = reader.Read<TextWord>();
+                groups[i] = i == nullAt ? _bytes!.NullGroup() : _bytes!.Lookup(BytesOf(word, buffer));
+            }
+            else if (i == nullAt)
             {
                 groups[i] = _words?.NullGroup() ?? _bytes!.NullGroup();
-                Count = _words?.Count ?? _bytes!.Count;
-                continue;
             }
-
-            reader.Read<ulong>();
-            ReadOnlySpan<byte> key = reader.Bytes();
-            if (_words is { } words && TryWord(key, out TextWord word))
+            else
             {
-                groups[i] = words.Lookup(word);
-                Count = words.Count;
-                continue;
+                groups[i] = GroupOf(reader.Read<ulong>(), reader.Bytes());
             }
-
-            if (_words is not null)
-            {
-                Demote();
-            }
-
-            groups[i] = _bytes!.Lookup(key);
-            Count = _bytes.Count;
         }
+
+        Count = _words?.Count ?? _bytes!.Count;
+    }
+
+    /// <summary>The group of <paramref name="key"/>, of hash <paramref name="hash"/>: the first that no word holds turns the table into one of bytes.</summary>
+    private int GroupOf(ulong hash, ReadOnlySpan<byte> key)
+    {
+        if (_words is { } words)
+        {
+            if (TryWord(key, out TextWord word))
+            {
+                return words.Lookup(word);
+            }
+
+            Count = words.Count;
+            Demote();
+        }
+
+        return _bytes!.Lookup(key, hash);
     }
 
     internal override bool Orders(int component) => true;

@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -186,49 +185,39 @@ internal sealed class DistinctBits(TableArrays account)
         return added;
     }
 
-    /// <summary>
-    /// The values that one at least of <paramref name="lanes"/> holds for its group <paramref name="rows"/>, -1 for one that
-    /// has none, among the <paramref name="words"/> words of values from <paramref name="low"/>.
-    /// </summary>
-    internal static long CountOfAny(ReadOnlySpan<DistinctBits> lanes, ReadOnlySpan<int> rows, long low, long words)
-    {
-        const int Block = 256;
-        Span<ulong> any = stackalloc ulong[Block];
-        long count = 0;
-        for (long at = 0; at < words; at += Block)
-        {
-            int length = (int)Math.Min(Block, words - at);
-            Span<ulong> block = any[..length];
-            block.Clear();
-            for (int p = 0; p < lanes.Length; p++)
-            {
-                if (rows[p] < 0 || rows[p] >= lanes[p]._groups)
-                {
-                    continue;
-                }
-
-                ReadOnlySpan<ulong> theirs = lanes[p].Row(rows[p], low + (at << WordBits), length, out int first);
-                Span<ulong> into = block[first..];
-                for (int w = 0; w < theirs.Length; w++)
-                {
-                    into[w] |= theirs[w];
-                }
-            }
-
-            foreach (ulong word in block)
-            {
-                count += BitOperations.PopCount(word);
-            }
-        }
-
-        return count;
-    }
-
     /// <summary>The words of every group, one row after the other.</summary>
     internal ReadOnlySpan<ulong> Words => _words.AsSpan();
 
     /// <summary>The words of <paramref name="group"/>, whose bits are the values from <see cref="Low"/>.</summary>
     internal Span<ulong> Row(int group) => group < _groups ? _words.AsSpan(group << (_shift - WordBits), Stride) : default;
+
+    /// <summary>
+    /// Copies into <paramref name="into"/>, 64 values long at least, those of <paramref name="group"/> that
+    /// <paramref name="share"/> holds, from the word <paramref name="at"/>: 0 to begin, -1 once the last is copied.
+    /// </summary>
+    /// <returns>The values copied.</returns>
+    internal int CopyShare<TValue>(int group, HashShare share, ref long at, Span<TValue> into)
+        where TValue : unmanaged, IEquatable<TValue>
+    {
+        Span<ulong> row = Row(group);
+        int copied = 0;
+        while (at < row.Length && into.Length - copied >= 64)
+        {
+            for (ulong word = row[(int)at]; word != 0; word &= word - 1)
+            {
+                TValue value = IntegerValues.Of<TValue>(_low + (at << WordBits) + BitOperations.TrailingZeroCount(word));
+                if (share.Bits == 0 || share.Holds(DistinctValues<TValue>.Hash(value)))
+                {
+                    into[copied++] = value;
+                }
+            }
+
+            at++;
+        }
+
+        at = at < row.Length ? at : -1;
+        return copied;
+    }
 
     /// <summary>
     /// The words of <paramref name="group"/> that lie among the <paramref name="words"/> words of values from
@@ -291,12 +280,12 @@ internal sealed class DistinctBits(TableArrays account)
     }
 
     /// <summary>
-    /// Every value <c>v</c> held, of a span that starts at 0, become <c>numbers[v]</c>, each lesser than or equal to <c>v</c>
-    /// and no two alike: a row at a time, read from <paramref name="row"/>, a copy of it.
+    /// Every value <c>v</c> held, a number from 0, becomes <c>numbers[v]</c>, no two alike and none past how many they are:
+    /// fewer than a row has bits for, so that the span starts at 0 from then on. A row at a time, read from
+    /// <paramref name="row"/>, a copy of it.
     /// </summary>
     internal void Renumber(ReadOnlySpan<int> numbers, Span<ulong> row)
     {
-        Debug.Assert(_low == 0, "The values are numbers from 0.");
         long most = long.MinValue;
         for (int group = 0; group < _groups; group++)
         {
@@ -307,13 +296,14 @@ internal sealed class DistinctBits(TableArrays account)
             {
                 for (ulong word = row[w]; word != 0; word &= word - 1)
                 {
-                    int number = numbers[(w << WordBits) + BitOperations.TrailingZeroCount(word)];
+                    int number = numbers[(int)(_low + ((long)w << WordBits) + BitOperations.TrailingZeroCount(word))];
                     most = Math.Max(most, number);
                     words[number >> WordBits] |= 1UL << number;
                 }
             }
         }
 
+        _low = 0;
         _least = Count > 0 ? 0 : long.MaxValue;
         _most = most;
     }
@@ -336,21 +326,6 @@ internal sealed class DistinctBits(TableArrays account)
         _words = default;
         _groups = 0;
         Clear();
-    }
-
-    /// <summary>
-    /// The bytes of the block the bits would take for <paramref name="groups"/> groups and the values from
-    /// <paramref name="least"/> to <paramref name="most"/> too, none when the first is the greater, and half as many when both
-    /// grow, one after the other; 0 when they have them.
-    /// </summary>
-    internal long GrowthFor(int groups, long least, long most)
-    {
-        least = Math.Min(least, _least);
-        most = Math.Max(most, _most);
-        bool covered = Count == 0 && least > most;
-        covered |= least >= _low && (ulong)(most - _low) >> _shift == 0;
-        long bytes = covered && groups <= _groups ? 0 : covered ? (long)Grown(groups) << (_shift - 3) : BytesFor(Grown(groups), least, most);
-        return covered || groups <= _groups || bytes == long.MaxValue ? bytes : bytes + (bytes / 2);
     }
 
     /// <summary>The rows of bits made for <paramref name="groups"/> groups: twice those there were at least, so that groups that come a few at a time are not each a copy.</summary>

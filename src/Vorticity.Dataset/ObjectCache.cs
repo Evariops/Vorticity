@@ -898,7 +898,7 @@ internal sealed class ObjectCache : IAsyncDisposable
 
         if (closing is not null)
         {
-            // Asked by a reservation or a sweep, which must not wait for files to close: the cache keeps the close, which
+            // Asked by who lacks room or by a sweep, which must not wait for files to close: the cache keeps the close, which
             // counts its own failure, and awaits it as it is disposed.
             Task closed = Execution.Waits.StartAsync(() => CloseCountedAsync(closing));
             lock (_gate)

@@ -6,7 +6,7 @@ namespace Vorticity.Writing;
 /// <summary>
 /// The spare instances of a scratch the writer reuses, an FSST trainer's tables, an OnPair trainer, a
 /// chunk's columns or a compression lane: one stack a type, under one lock, that the registry of kept memory empties of those no
-/// writer took since its last turn, and of every one when a reservation needs the room
+/// writer took since its last turn, and of every one when the work needs the room
 /// (<see cref="KeptObjects{T}"/>). An instance that is <see cref="IDisposable"/> is disposed as it goes.
 /// </summary>
 /// <typeparam name="T">The scratch.</typeparam>

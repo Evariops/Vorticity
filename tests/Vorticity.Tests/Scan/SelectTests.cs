@@ -124,7 +124,7 @@ public sealed partial class SelectTests
         try
         {
             await using VortexFile file = await VortexFile.OpenAsync(path, Ct);
-            Assert.Equal(rows.Select(r => r.City).Distinct(), await file.Scan<Trip>().Select(r => r.City).Distinct().ToListAsync(Ct));
+            Assert.Equal(rows.Select(r => r.City).Distinct().Order(), (await file.Scan<Trip>().Select(r => r.City).Distinct().ToListAsync(Ct)).Order());
             Assert.Equal(rows.Select(r => r.Fare).Distinct().Order(), (await file.Scan<Trip>().Select(r => r.Fare).Distinct().ToListAsync(Ct)).Order());
             Assert.Equal(Rows, (await file.Scan<Trip>().Select(r => r.Id).Distinct().ToListAsync(Ct)).Count);
 
@@ -132,9 +132,13 @@ public sealed partial class SelectTests
             Assert.Equal(rows.Select(r => new CityDay(r.City, r.Day)).Distinct().OrderBy(p => p.City, StringComparer.Ordinal).ThenBy(p => p.Day),
                 pairs.OrderBy(p => p.City, StringComparer.Ordinal).ThenBy(p => p.Day));
 
-            // The first three cities met, without reading past the rows that hold them.
-            Aggregation<string> three = file.Scan<Trip>().Select(r => r.City).Distinct().Take(3);
-            Assert.Equal(rows.Select(r => r.City).Distinct().Take(3), await three.ToListAsync(Ct));
+            // Three cities, without reading past the batch that holds them, on one lane.
+            await using VortexSession alone = VortexSession.Create(static options => options.MaxDegreeOfParallelism = 1);
+            await using VortexFile again = await alone.OpenAsync(path, cancellationToken: Ct);
+            Aggregation<string> three = again.Scan<Trip>().Select(r => r.City).Distinct().Take(3);
+            List<string> met = await three.ToListAsync(Ct);
+            Assert.Equal(3, met.Distinct().Count());
+            Assert.Subset(rows.Select(r => r.City).ToHashSet(), met.ToHashSet());
             Assert.Equal(1, three.Metrics.Batches);
         }
         finally

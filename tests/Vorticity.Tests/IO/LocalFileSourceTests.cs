@@ -343,7 +343,7 @@ public sealed class LocalFileSourceTests
 
         // A disk's file system takes such reads on Linux; one in memory refuses them, for its files alone. A 32-bit
         // process makes none of the calls NativeFile makes directly.
-        bool inMemory = Vorticity.Aggregating.GroupCore.InMemory(System.IO.Path.GetDirectoryName(file.Path_)!);
+        bool inMemory = Vorticity.Paging.DiskSpace.InMemory(System.IO.Path.GetDirectoryName(file.Path_)!);
         Assert.Equal(OperatingSystem.IsLinux() && Environment.Is64BitProcess && !inMemory, source.ReadsWithoutWaiting);
     }
 

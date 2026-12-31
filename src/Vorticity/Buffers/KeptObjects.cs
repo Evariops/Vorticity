@@ -5,7 +5,7 @@ namespace Vorticity.Buffers;
 /// <summary>
 /// Objects kept from one operation to the next, up to a bound, as a holder of the registry of kept memory
 /// (<see cref="HeldMemory"/>): those that sat unused since the registry last asked go to the collector, after each
-/// collection of the oldest generation and at each turn of its slow timer, and every one of them when a reservation needs
+/// collection of the oldest generation and at each turn of its slow timer, and every one of them when the work needs
 /// the room. Kept outside the registry, a process held to a low limit never had them back.
 /// </summary>
 /// <typeparam name="T">What is kept: an object that holds nothing a release must give back, or one its release gives back.</typeparam>
@@ -102,7 +102,7 @@ internal sealed class KeptObjects<T> : IHeldMemory
         }
     }
 
-    /// <summary>Lets go of every object kept when a reservation needs room: they rebuild without a request, as blocks do.</summary>
+    /// <summary>Lets go of every object kept when the work needs room: they rebuild without a request, as blocks do.</summary>
     public long GiveBack(KeptKind kind, long bytes)
     {
         if (kind == KeptKind.Blocks)

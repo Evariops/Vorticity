@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
 using Vorticity.IO;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Dataset;
@@ -59,20 +60,20 @@ internal sealed class PartitionPostings : IDisposable
     /// <summary>
     /// The postings of <paramref name="identifiers"/>, a place of each the blocks <paramref name="unitBlocks"/> gives in the
     /// same order (spec C, 5), and where the values of the columns <paramref name="columns"/> names by place lie, their runs
-    /// sealed in the scratch when <paramref name="seal"/> asks.
+    /// sealed in the scratch when <paramref name="seal"/> asks; what they hold in memory, in <paramref name="work"/>, the job's.
     /// </summary>
-    internal PartitionPostings(IReadOnlyList<string> identifiers, IReadOnlyList<int> unitBlocks, IReadOnlyList<string> columns, bool seal, QueryMemoryBudget budget)
+    internal PartitionPostings(IReadOnlyList<string> identifiers, IReadOnlyList<int> unitBlocks, IReadOnlyList<string> columns, bool seal, Work work)
     {
         _identifiers = [.. identifiers];
         _unitBlocks = [.. unitBlocks];
         _columns = [.. columns];
         _scratch = new RunScratch(ScratchMemoryBytes, null, seal);
-        _account = new WorkAccount(budget, "partition postings", refuses: false);
+        _room = work.OpenRoom();
     }
 
     // What the taps' pairs hold before their runs go to the scratch, up to 32 MiB an object and identifier: the job's,
-    // counted in its budget, and given back whole when the postings are disposed.
-    private readonly WorkAccount _account;
+    // counted in its work, and given back whole when the postings are disposed.
+    private readonly Room _room;
 
     /// <summary>The taps of the object of uid <paramref name="uid"/>, by identifier: what its writer hands its hashes to.</summary>
     internal Func<string, IHashTap?> TapsOf(UInt128 uid)
@@ -238,7 +239,7 @@ internal sealed class PartitionPostings : IDisposable
             string key = CommitKey.ForData(identity.ToString("N", System.Globalization.CultureInfo.InvariantCulture));
             // Given up as the scope ends unless it was committed: an upload it streams is stopped and awaited.
             PendingObject pending = new PendingObject(
-                dataset.Store, key, QueryMemoryBudget.JobsOf(dataset.Session), ObjectSegmentSink.DefaultStreamedFromBytes, bound: -1);
+                dataset.Store, key, new WriterMemory(_room.Work), ObjectSegmentSink.DefaultStreamedFromBytes, bound: -1);
             await using ConfiguredAsyncDisposable givenUp = pending.ConfigureAwait(false);
             using PartitionIndex.Writer writer = new PartitionIndex.Writer(new ObjectSegmentSink(pending));
             for (int i = 0; i < _identifiers.Length; i++)
@@ -683,7 +684,7 @@ internal sealed class PartitionPostings : IDisposable
 
         _scratch.Dispose();
         _gate.Dispose();
-        _account.Dispose();
+        _room.Dispose();
     }
 
     /// <summary>A sorted run of an object's pairs for an entry, an identifier's or a located column's, where it lies in the scratch.</summary>
@@ -819,7 +820,7 @@ internal sealed class PartitionPostings : IDisposable
             {
                 _bytes = null;
                 _count = 0;
-                Blocks.Return(owner._account, new Block<byte>(bytes, bytes.Length));
+                Blocks.Return(owner._room.Owing, new Block<byte>(bytes, bytes.Length));
             }
         }
 
@@ -841,11 +842,11 @@ internal sealed class PartitionPostings : IDisposable
 
         private void Grow()
         {
-            byte[] grown = Blocks.Rent<byte>(owner._account, Math.Max(64 << 10, (_bytes?.Length ?? 0) * 2)).Array();
+            byte[] grown = Blocks.Rent<byte>(owner._room.Owing, Math.Max(64 << 10, (_bytes?.Length ?? 0) * 2)).Array();
             if (_bytes is { } held)
             {
                 held.AsSpan(0, _count * PairBytes).CopyTo(grown);
-                Blocks.Return(owner._account, new Block<byte>(held, held.Length));
+                Blocks.Return(owner._room.Owing, new Block<byte>(held, held.Length));
             }
 
             _bytes = grown;

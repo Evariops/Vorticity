@@ -14,7 +14,7 @@ using Xunit;
 
 namespace Vorticity.Tests.Dataset;
 
-[Collection(nameof(CorePressureCollection))]
+[Collection(nameof(MemoryPeaksCollection))]
 [Trait("Category", "RunsAlone")]
 public sealed partial class DatasetPartsBudgetTests
 {
@@ -26,7 +26,7 @@ public sealed partial class DatasetPartsBudgetTests
 
     /// <summary>
     /// 800 000 rows over keys 0 to 600 000 at random, by key, with a count, a sum and a greatest: under a sixth of what the
-    /// whole question holds granted everything, every part and the merge hold back groups, through the core or a spill,
+    /// whole question holds granted everything, every part and the merge hold back groups,
     /// and the merge of the three parts answers every group as the whole question does.
     /// </summary>
     [Fact]
@@ -34,14 +34,14 @@ public sealed partial class DatasetPartsBudgetTests
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
         await FillAsync(store);
-        QueryMemoryBudget large = new QueryMemoryBudget(4L << 30);
+        QueryMemoryBudget large = Budgets.Of(4L << 30);
         List<KeyTotal> expected = await AskAsync(store, large, null, async question => await question.As<KeyTotal>().ToRecordsAsync(Ct).ToListAsync(Ct));
         Assert.True(expected.Count > Keys / 2, $"{expected.Count} groups");
 
         string scratch = TestScratch.Create("vorticity-dataset-parts-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(large.PeakBytes / 6);
+            QueryMemoryBudget budget = Budgets.Of(large.PeakBytes / 6);
             RowRange[] parts = await AskAsync(store, budget, scratch, question => question.PartsAsync(3, Ct).AsTask());
             Assert.Equal(3, parts.Length);
             List<AggregationPartial> partials = [];
@@ -50,7 +50,7 @@ public sealed partial class DatasetPartsBudgetTests
                 partials.Add(await AskAsync(store, budget, scratch, async question =>
                 {
                     AggregationPartial partial = await question.PartialAsync(Ct);
-                    Assert.True(question.Plan.LastRun is { SpilledRuns: > 0 } or { Core: not null }, "the budget held nothing of a part back");
+                    Assert.True(question.Plan.LastSpilledBytes > 0, "the budget held nothing of a part back");
                     return partial;
                 }, part));
             }
@@ -59,7 +59,7 @@ public sealed partial class DatasetPartsBudgetTests
             {
                 Vorticity.Aggregation merge = question.Merge(partials);
                 List<KeyTotal> answers = await merge.As<KeyTotal>().ToRecordsAsync(Ct).ToListAsync(Ct);
-                Assert.True(merge.Plan.LastRun is { SpilledRuns: > 0 } or { Core: not null }, "the budget held nothing of the merge back");
+                Assert.True(merge.Plan.LastSpilledBytes > 0, "the budget held nothing of the merge back");
                 return answers;
             });
 
@@ -82,7 +82,7 @@ public sealed partial class DatasetPartsBudgetTests
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
         await FillAsync(store);
-        QueryMemoryBudget budget = new QueryMemoryBudget(4L << 30);
+        QueryMemoryBudget budget = Budgets.Of(4L << 30);
         List<KeyTotal> expected = await AskAsync(store, budget, null, async question => await question.As<KeyTotal>().ToRecordsAsync(Ct).ToListAsync(Ct));
         RowRange[] parts = await AskAsync(store, budget, null, question => question.PartsAsync(3, Ct).AsTask());
         List<AggregationPartial> partials = await PartialsAsync(parts);

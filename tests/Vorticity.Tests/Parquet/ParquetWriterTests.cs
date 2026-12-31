@@ -46,7 +46,9 @@ public sealed partial class ParquetWriterTests
         using TempPath path = new();
         int rows = Environment.Is64BitProcess ? 1_024 : 256;
         string wide = new('a', 64 << 10);
-        await using ParquetFileWriter writer = VortexSession.Default.CreateParquetWriter(
+        QueryMemoryBudget jobs = Budgets.Of(1L << 30);
+        await using VortexSession session = VortexSession.Create(options => options.JobMemoryBudget = jobs);
+        await using ParquetFileWriter writer = session.CreateParquetWriter(
             path.Value, [("text", VortexType.Utf8)], new ParquetWriteOptions
             {
                 Compression = ParquetCompression.Zstd,
@@ -60,10 +62,10 @@ public sealed partial class ParquetWriterTests
             builder.Column<string>(0).Append(wide + row);
         }
 
-        long built = writer.Account.Held;
+        long built = jobs.ReservedBytes;
         await writer.WriteAsync(builder, Ct);
-        long staged = writer.Account.Held - built;
-        Assert.True(staged >= (long)rows * wide.Length, $"The writer's account holds {staged} bytes more with {(rows * wide.Length) >> 20} MiB of values staged.");
+        long staged = jobs.ReservedBytes - built;
+        Assert.True(staged >= (long)rows * wide.Length, $"The writer holds {staged} bytes more with {(rows * wide.Length) >> 20} MiB of values staged.");
         await writer.CompleteAsync(Ct);
     }
 

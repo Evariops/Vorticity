@@ -79,14 +79,13 @@ public sealed partial class ExecutionShapeTests
 
     /// <summary>
     /// The callers that take a lane to hand it over to the work they start beside them (<c>Lanes.RunOnAsync</c>), the one
-    /// exception to a helper taking its own as it starts: these eight, so that a ninth is a decision a review sees.
+    /// exception to a helper taking its own as it starts: these seven, so that an eighth is a decision a review sees.
     /// </summary>
     [Fact]
     public void TheCallersThatHandALaneOverAreThese() =>
         Assert.Equal(
             [
                 "Vorticity.Dataset/SlicedMerge.cs",
-                "Vorticity/Aggregation/AggregationEngine.cs",
                 "Vorticity/Aggregation/GrowthReads.cs",
                 "Vorticity/Scan/BatchAsyncEnumerable.cs",
                 "Vorticity/Scan/KeyOrderedBatches.cs",

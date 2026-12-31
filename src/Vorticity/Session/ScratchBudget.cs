@@ -5,8 +5,8 @@ using Vorticity.Execution;
 namespace Vorticity;
 
 /// <summary>
-/// The bytes the queries of the sessions that share it may hold in their scratch at once: the parts a
-/// group by spills past its memory budget, the runs of a sort its memory does not hold. A host makes
+/// The bytes the queries of the sessions that share it may hold in their scratch at once: what they write there for want of
+/// memory, the groups of a group by, the rows of a sort. A host makes
 /// one and gives it to each session it shares through <see cref="VortexSessionOptions.ScratchBudget"/>.
 /// </summary>
 /// <remarks>
@@ -19,7 +19,7 @@ namespace Vorticity;
 /// <para>
 /// A query that needs more scratch than the budget grants fails with a
 /// <see cref="VortexMemoryException"/>, its files gone and everything it held given back. Without a
-/// budget, the spills of a process keep a tenth of their directory's free space, as they do with one.
+/// budget, the queries of a process keep a tenth of their directory's free space, as they do with one.
 /// </para>
 /// </remarks>
 public sealed class ScratchBudget

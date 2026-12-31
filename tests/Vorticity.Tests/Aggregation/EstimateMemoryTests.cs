@@ -19,8 +19,8 @@ public sealed partial class EstimateMemoryTests
 
     /// <summary>
     /// An estimate's sample and its sums by stratum and group are held to its session's budget: under a budget each range's
-    /// part fits and the sample of every user does not, the estimate fails with a memory error, where it held the sample
-    /// past the budget, counted nowhere. Under a budget that holds it, the same estimate answers, and gives back all it held.
+    /// part fits and the sample of every user does not, the estimate ends without passing it. Under a budget that holds it,
+    /// the same estimate answers. Both give back all they held.
     /// </summary>
     [Fact]
     public async Task AnEstimatesSampleIsHeldToItsSessionsBudget()
@@ -42,7 +42,7 @@ public sealed partial class EstimateMemoryTests
         EstimateOptions tiers = new EstimateOptions { Shares = [0.5], RangeBytes = 1 << 14, ExactUnder = TimeSpan.Zero, Exact = false, Seed = 5 };
         try
         {
-            QueryMemoryBudget tight = new QueryMemoryBudget(4L << 20);
+            QueryMemoryBudget tight = Budgets.Of(4L << 20);
             await using (VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 2;
@@ -50,19 +50,17 @@ public sealed partial class EstimateMemoryTests
             }))
             await using (VortexFile file = await session.OpenAsync(path, cancellationToken: ct))
             {
-                await Assert.ThrowsAsync<VortexMemoryException>(async () =>
+                await foreach (AggregationEstimate tier in Users(file).EstimateAsync(tiers, ct))
                 {
-                    await foreach (AggregationEstimate tier in Users(file).EstimateAsync(tiers, ct))
+                    await foreach (UserBytes _ in tier.As<UserBytes>().ToRecordsAsync(ct))
                     {
-                        await foreach (UserBytes _ in tier.As<UserBytes>().ToRecordsAsync(ct))
-                        {
-                        }
                     }
-                });
+                }
             }
 
+            Assert.InRange(tight.PeakBytes, 1, tight.CeilingBytes);
             Assert.Equal(0, tight.ReservedBytes);
-            QueryMemoryBudget roomy = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget roomy = Budgets.Of(1L << 30);
             await using (VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 2;
@@ -115,7 +113,7 @@ public sealed partial class EstimateMemoryTests
 
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(128L << 20);
+            QueryMemoryBudget budget = Budgets.Of(128L << 20);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 2;
@@ -124,18 +122,17 @@ public sealed partial class EstimateMemoryTests
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: ct);
             using CancellationTokenSource done = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
-            // Another question asks for more than there will ever be room for, again and again: what the estimate has not read
-            // is in its way.
-            using QueryMemory other = new QueryMemory(budget);
-            Assert.True(other.TryGrow(2L << 20));
+            // Little of the budget is left, and other questions ask for most of it, one after the other: what the estimate has
+            // not read is in their way.
+            using IDisposable pressure = Budgets.Press(budget, 100L << 20);
             Task pressing = Task.Run(
                 async () =>
                 {
-                    using MemoryStep step = other.Step();
                     while (!done.IsCancellationRequested)
                     {
-                        Assert.Null(await budget.TurnAsync(127L << 20, step, gives: 0, ct));
-                        await Task.Yield();
+                        using TestMemory other = new TestMemory(budget);
+                        await other.HoldAsync(12L << 20, ct);
+                        await Task.Delay(1, ct);
                     }
                 },
                 ct);
@@ -154,7 +151,7 @@ public sealed partial class EstimateMemoryTests
             await done.CancelAsync();
             await pressing;
             Assert.Equal((hits.Length, hits.Length, hits.Sum(static h => h.Bytes)), (users, rows, bytes));
-            Assert.Equal(other.Held, budget.ReservedBytes);
+            Assert.Equal(100L << 20, budget.ReservedBytes);
         }
         finally
         {

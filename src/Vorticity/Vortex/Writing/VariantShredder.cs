@@ -944,7 +944,7 @@ internal static class VariantShredder
         /// What the largest leaves of those <see cref="PrepareLeaves"/> listed lay out before they are compressed
         /// (<see cref="WriteLeafApart"/>), each the values its node took of the chunk, as a column: the largest first,
         /// as many as <paramref name="into"/> holds. The rows' metadata is read where it lies, and lays out nothing.
-        /// What a writer reserves for the leaves it writes at once: as many of them never lay out more than as many of
+        /// What a writer has lent for the leaves it writes at once: as many of them never lay out more than as many of
         /// the largest, each at its own size.
         /// </summary>
         /// <returns>How many it listed: fewer than <paramref name="into"/> holds when fewer leaves lay anything out.</returns>

@@ -32,18 +32,15 @@ done
 # The classes whose tests hold hundreds of megabytes each.
 large=(
   Aggregation.DistinctLanesTests
-  Aggregation.FanTests
-  Aggregation.GroupCoreTests
   Aggregation.GrowthTests
   Aggregation.LaidPairsTests
-  Aggregation.SpreadTurnTests
   Aggregation.WideKeyTableTests
   Dataset.DatasetGranuleReadsTests
   Dataset.DatasetPrefixRunsTests
   Dataset.DatasetTwoPhaseTests
   Dataset.DatasetVariantGranulesTests
   Dataset.DatasetWhereTests
-  Dataset.JobReserveTests
+  Dataset.JobRoomTests
   Dataset.JobScratchTests
   Dataset.SpanReaderTests
   Types.Variants.ShreddedVariantBlockTests

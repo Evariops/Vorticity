@@ -2,10 +2,9 @@ using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Threading;
-using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -157,26 +156,6 @@ internal abstract class AggregateSlot
     internal abstract void MergeFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into);
 
     /// <summary>
-    /// As <see cref="MergeFrom(AggregateSlot, ReadOnlySpan{int}, ReadOnlySpan{int})"/>, from a partition read no more once
-    /// merged, its groups each merged into one table only: a group this one holds no state of yet may take the other's as
-    /// it is, which the other then holds no more.
-    /// </summary>
-    internal virtual void MoveFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into) => MergeFrom(other, from, into);
-
-    /// <summary>
-    /// The groups of several partitions merged apart, read as one: group <c>g</c> is group
-    /// <c>g - offsets[p]</c> of <c>parts[p]</c>, <c>p</c> the last whose offset is at or below it.
-    /// </summary>
-    internal abstract AggregateSlot Joined(AggregateSlot[] parts, int[] offsets);
-
-    /// <summary>The slot that holds <paramref name="group"/>'s state, and its number there: this one, or the part of a joined slot.</summary>
-    internal virtual AggregateSlot PartOf(int group, out int local)
-    {
-        local = group;
-        return this;
-    }
-
-    /// <summary>
     /// Keeps the states of <paramref name="groups"/> alone, group <c>groups[i]</c> becoming group
     /// <c>i</c>: the groups a streaming group by has not closed. <paramref name="groups"/> ascend.
     /// </summary>
@@ -242,49 +221,11 @@ internal abstract class AggregateSlot
     }
 
     /// <summary>
-    /// Reserves, or chooses the form of, what its first <paramref name="rows"/> rows foretell for the
-    /// <paramref name="expected"/> rows its partition expects, in <paramref name="groups"/> groups by then, as
-    /// <paramref name="memory"/> grants it on each of <paramref name="lanes"/> lanes at once, which foretell together.
-    /// Nothing for a slot whose state does not grow with the values it meets. With <paramref name="whole"/>, nothing reads
-    /// the slot's states before the last row is folded: they may take a form that only the end of the pass makes an answer
-    /// of (<see cref="Settle"/>, <see cref="IPairedSlot.Laid"/>).
-    /// </summary>
-    internal virtual void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes, bool whole)
-    {
-    }
-
-    /// <summary>
-    /// Gives the states back the form every reader knows, when the end of the pass was to make an answer of them
-    /// (<see cref="Foretell"/>); nothing for a slot whose states have no other. Lanes that merge a slot side by side read it
-    /// settled.
-    /// </summary>
-    internal virtual void Settle()
-    {
-    }
-
-    /// <summary>
     /// The bytes the slot holds apart from the records it shares (<see cref="Bound"/>): its arrays at
     /// their capacity and, for a state of a variable size, the bytes it counts as it takes them. Zero for
     /// a slot whose states all lie in records.
     /// </summary>
     internal virtual long Footprint => 0;
-
-    /// <summary>
-    /// The bytes the slot's arrays would take more were <paramref name="more"/> rows to come, a new group
-    /// or a new value each at most: what a lane whose table spills asks the budget for before a batch.
-    /// Nothing for a slot whose states lie in the records, which its partition asks.
-    /// </summary>
-    internal virtual long GrowthFor(int more) => 0;
-
-    /// <summary>
-    /// The bytes the slot's arrays would take more merging <paramref name="from"/>'s states, the same
-    /// aggregate's of another lane, <paramref name="groups"/> of its groups new here: its growth for the
-    /// new groups, unless its states hold more than a value a group.
-    /// </summary>
-    internal virtual long GrowthFor(AggregateSlot from, int groups) => GrowthFor(groups);
-
-    /// <summary>Whether a group's state is a sketch, which a merge walks whole, where another's is a few words.</summary>
-    internal virtual bool HoldsSketches => false;
 
     /// <summary>
     /// Whether the slot's states go to a lane's spill with its keys and come back: in the records, as
@@ -311,58 +252,110 @@ internal abstract class AggregateSlot
     }
 
     /// <summary>
-    /// Whether the slot counts distinct (group, value) pairs, which a merge of spilled parts can take in passes
-    /// (<see cref="PairPass"/>): a group's pairs need not fit its budget at once, its count the sum of the passes'.
+    /// Whether the states grow with the values they meet, and may lack room in the middle of a batch: folding one, or a merge,
+    /// is then done again, and gives what it would have the first time. The others take all their room with their groups
+    /// (<see cref="EnsureGroups"/>).
+    /// </summary>
+    /// <remarks>
+    /// Either what a state holds already is not new to it, a set's values, an extreme; or it counts how far it went
+    /// (<see cref="Folded"/>), and goes on from there.
+    /// </remarks>
+    internal virtual bool Grows => false;
+
+    /// <summary>
+    /// The rows of the batch, or the groups of the merge, that a state which does not fold twice took before it was refused room;
+    /// its partition sets it back to 0 once the batch is folded.
+    /// </summary>
+    internal int Folded { get; set; }
+
+    /// <summary>
+    /// Whether the states merged into the slot's are to stay as they are in the other's, which others read beside it. Refused
+    /// room halfway, such a merge is not gone on with: the slot is let go of, and it begins again.
+    /// </summary>
+    internal bool LeavesOther { get; set; }
+
+    /// <summary>
+    /// Goes on from where <paramref name="gone"/> stopped, the slot of the same aggregate that went to pages in the middle of a
+    /// batch or of a merge: what it took of it went with it.
+    /// </summary>
+    internal virtual void GoOn(AggregateSlot gone) => Folded = gone.Folded;
+
+    /// <summary>
+    /// Whether the slot counts distinct values, each group's of which are counted a share at a time when no memory holds them
+    /// all at once (<see cref="HashShare"/>): its count is the sum of the shares'.
     /// </summary>
     internal virtual bool CountsPairs => false;
 
-    /// <summary>The bytes <paramref name="group"/>'s distinct pairs take written to the scratch, or nearly; nothing for a slot that counts none.</summary>
+    /// <summary>The bytes <paramref name="group"/>'s distinct values take in a page, or nearly; nothing for a slot that counts none.</summary>
     internal virtual long PairBytes(int group) => 0;
 
-    /// <summary>
-    /// <see cref="WriteStates(ReadOnlySpan{int}, SpillBuffer)"/> for one of the shares a table goes to the scratch in: a group
-    /// whose pairs take more than <paramref name="most"/> bytes writes the values of <paramref name="share"/> alone, and any
-    /// other goes whole with the first.
-    /// </summary>
-    internal virtual void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer, PairPass share, long most) => WriteStates(groups, buffer);
+    /// <summary>The distinct values <paramref name="group"/> has here, of a slot that <see cref="CountsPairs"/>.</summary>
+    internal virtual long ValuesOf(int group) => 0;
 
     /// <summary>
-    /// <see cref="ReadStates(ref SpillReader, int)"/>, a slot that counts pairs keeping the values of <paramref name="pass"/>
-    /// alone, the others read past; any other slot reads its states whole.
+    /// Writes the distinct values of <paramref name="group"/> that <paramref name="share"/> holds, from where
+    /// <paramref name="cursor"/> left them, <paramref name="most"/> bytes of them or a little more: 0 to begin, -1 once the last
+    /// is written. Read back as any state is (<see cref="ReadStates"/>).
     /// </summary>
-    internal virtual void ReadStates(ref SpillReader reader, int count, PairPass pass) => ReadStates(ref reader, count);
+    internal virtual void WriteSome(int group, SpillBuffer buffer, HashShare share, int most, ref long cursor) =>
+        throw new NotSupportedException("This aggregate counts no distinct value.");
 
     /// <summary>
-    /// A pass of a merge in passes done (<see cref="CountsPairs"/>): the pairs forgotten and the counts kept, for the next
-    /// pass to count its own; after the <paramref name="last"/>, the pairs' arrays given back, the counts all that answers.
+    /// Whether the values are laid by part, as the rows gave them (<see cref="LaidPairs{TValue}"/>): no group has its count
+    /// before the shares of all the lanes are counted.
     /// </summary>
-    internal virtual void PassDone(bool last)
+    internal virtual bool IsLaid => false;
+
+    /// <summary>
+    /// Lets the slot lay its values by part once nearly every row brings a new one: when <paramref name="takes"/>, asked then,
+    /// says that the lanes' values are to be counted a share at a time. Null once it may no more.
+    /// </summary>
+    internal virtual void MayLay(Func<bool>? takes)
+    {
+    }
+
+    /// <summary>Lists what the slot holds by part of the values' hash, for its shares to be taken where they are (<see cref="MergeShare"/>).</summary>
+    /// <exception cref="Paging.NoRoomException">There is no room for the list: nothing changed.</exception>
+    internal virtual void CutByPart()
+    {
+    }
+
+    /// <summary>The slot counts shares, one after the other: the values of one are held apart from the counts until it is done (<see cref="PassDone"/>).</summary>
+    /// <param name="isOne">Whether they are of the one group of no key.</param>
+    internal virtual void CountShares(bool isOne)
     {
     }
 
     /// <summary>
-    /// Whether the slot spills on its own when its partition's budget holds it no more
-    /// (<see cref="SpillAsync"/>): a distinct count over the whole scan, whose set is all that grows.
+    /// Adds the values of <paramref name="other"/> that <paramref name="share"/> holds, a lane's slot listed by part
+    /// (<see cref="CutByPart"/>), its group <c>g</c> as <c>map[g]</c>.
     /// </summary>
-    internal virtual bool SpillsAlone => false;
+    /// <exception cref="Paging.NoRoomException">The share is let go of (<see cref="DropShare"/>), and taken again.</exception>
+    internal virtual void MergeShare(AggregateSlot other, ReadOnlySpan<int> map, HashShare share) =>
+        throw new NotSupportedException("This aggregate counts no distinct value.");
 
-    /// <summary>Whether the slot wrote a run on its own (<see cref="SpillsAlone"/>).</summary>
-    internal virtual bool Spilled => false;
+    /// <summary>Lets go of the values of the share being counted.</summary>
+    internal virtual void DropShare()
+    {
+    }
 
-    /// <summary>The bytes the slot may take more folding <paramref name="rows"/> rows, a set that would double; 0 when it would not grow (<see cref="SpillsAlone"/>).</summary>
-    internal virtual long GrowthAhead(int rows) => 0;
+    /// <summary>What comes next is written a share at a time, this one now (<see cref="WriteSome"/>), group after group.</summary>
+    internal virtual void BeginShare(HashShare share)
+    {
+    }
 
-    /// <summary>The slot's values written to its lane's scratch as a run, the slot emptied and its arrays given back (<see cref="SpillsAlone"/>).</summary>
-    internal virtual ValueTask SpillAsync(SpillScope scope, SpillBuffer buffer, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("This aggregate does not spill on its own.");
+    /// <summary>The values to come are of one share, <paramref name="bits"/> bits of their hash the same. Of a slot that holds none.</summary>
+    internal virtual void ShareFrom(int bits)
+    {
+    }
 
     /// <summary>
-    /// The answer over every lane's slot of <paramref name="lanes"/>, this one among them, once one of them
-    /// spilled: their runs read back part by part with what each holds still, under
-    /// <paramref name="memory"/>, the answer left in this slot and the others emptied.
+    /// A share of the values is counted (<see cref="CountsPairs"/>): they are forgotten and their count kept, for the next share
+    /// to add its own. After the <paramref name="last"/> the counts are all there is, and all the slot reads, writes and merges.
     /// </summary>
-    internal virtual Task MergeSpilledAsync(AggregateSlot[] lanes, SpillScope scope, Execution.Spread spread, QueryMemory memory, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("This aggregate does not spill on its own.");
+    internal virtual void PassDone(bool last)
+    {
+    }
 
     /// <summary>The bytes <paramref name="slots"/> hold, the records they share counted once.</summary>
     internal static long FootprintOf(ReadOnlySpan<AggregateSlot> slots)
@@ -396,8 +389,6 @@ internal abstract class AggregateSlot<TResult> : AggregateSlot
             into[i] = Result(groups[i]);
         }
     }
-
-    internal override AggregateSlot Joined(AggregateSlot[] parts, int[] offsets) => new JoinedSlot<TResult>(parts, offsets);
 }
 
 /// <summary>
@@ -474,632 +465,6 @@ internal static class Numbers
 
         return numbers;
     }
-}
-
-/// <summary>
-/// The answers of an aggregate merged in parts, read as one slot: each group's answer from the part
-/// that holds it, a mean too where the parts hold one.
-/// </summary>
-internal sealed class JoinedSlot<TResult>(AggregateSlot[] parts, int[] offsets) : AggregateSlot<TResult>, IMeanSlot, IBytesResults
-{
-    public bool HoldsBytes => parts.Length > 0 && parts[0] is IBytesResults { HoldsBytes: true };
-
-    /// <summary>The bytes of the groups' answers, a run at a time of one part, as <see cref="Results"/> reads them.</summary>
-    public void AppendBytes(VarBinStore store, ReadOnlySpan<int> groups)
-    {
-        Block<int> local = Blocks.Rent<int>(groups.Length);
-        try
-        {
-            int start = 0;
-            while (start < groups.Length)
-            {
-                int part = JoinedParts.PartOf(offsets, groups[start]);
-                int low = offsets[part];
-                int high = part + 1 < offsets.Length ? offsets[part + 1] : int.MaxValue;
-                int end = start;
-                while (end < groups.Length && groups[end] >= low && groups[end] < high)
-                {
-                    local[end] = groups[end] - low;
-                    end++;
-                }
-
-                ((IBytesResults)parts[part]).AppendBytes(store, local.AsSpan(start, end - start));
-                start = end;
-            }
-        }
-        finally
-        {
-            Blocks.Return(local);
-        }
-    }
-    internal override TResult Result(int group)
-    {
-        int part = JoinedParts.PartOf(offsets, group);
-        return ((AggregateSlot<TResult>)parts[part]).Result(group - offsets[part]);
-    }
-
-    internal override AggregateSlot PartOf(int group, out int local)
-    {
-        int part = JoinedParts.PartOf(offsets, group);
-        return parts[part].PartOf(group - offsets[part], out local);
-    }
-
-    /// <summary>
-    /// The groups a run at a time of one part, their numbers in it: a batch in delivery order comes in
-    /// long runs. The numbers in a buffer of the read's own, which the chunks of a top-k read at once.
-    /// </summary>
-    internal override void Results(ReadOnlySpan<int> groups, Span<TResult> into)
-    {
-        Block<int> local = Blocks.Rent<int>(groups.Length);
-        try
-        {
-            int start = 0;
-            while (start < groups.Length)
-            {
-                int part = JoinedParts.PartOf(offsets, groups[start]);
-                int low = offsets[part];
-                int high = part + 1 < offsets.Length ? offsets[part + 1] : int.MaxValue;
-                int end = start;
-                while (end < groups.Length && groups[end] >= low && groups[end] < high)
-                {
-                    local[end] = groups[end] - low;
-                    end++;
-                }
-
-                ((AggregateSlot<TResult>)parts[part]).Results(local.AsSpan(start, end - start), into[start..end]);
-                start = end;
-            }
-        }
-        finally
-        {
-            Blocks.Return(local);
-        }
-    }
-
-    /// <summary>The groups' states a run at a time of one part, their numbers in it, as <see cref="Results"/> reads them.</summary>
-    internal override void ExportStates(ReadOnlySpan<int> groups, in StateExport into)
-    {
-        Block<int> local = Blocks.Rent<int>(groups.Length);
-        try
-        {
-            int start = 0;
-            while (start < groups.Length)
-            {
-                int part = JoinedParts.PartOf(offsets, groups[start]);
-                int low = offsets[part];
-                int high = part + 1 < offsets.Length ? offsets[part + 1] : int.MaxValue;
-                int end = start;
-                while (end < groups.Length && groups[end] >= low && groups[end] < high)
-                {
-                    local[end] = groups[end] - low;
-                    end++;
-                }
-
-                parts[part].ExportStates(local.AsSpan(start, end - start), into.Slice(start, end - start));
-                start = end;
-            }
-        }
-        finally
-        {
-            Blocks.Return(local);
-        }
-    }
-
-    public double? Mean(int group)
-    {
-        int part = JoinedParts.PartOf(offsets, group);
-        return ((IMeanSlot)parts[part]).Mean(group - offsets[part]);
-    }
-
-    /// <summary>The means a run at a time of one part, as <see cref="Results"/> reads the answers.</summary>
-    public void Means(ReadOnlySpan<int> groups, Span<double?> into)
-    {
-        Block<int> local = Blocks.Rent<int>(groups.Length);
-        try
-        {
-            int start = 0;
-            while (start < groups.Length)
-            {
-                int part = JoinedParts.PartOf(offsets, groups[start]);
-                int low = offsets[part];
-                int high = part + 1 < offsets.Length ? offsets[part + 1] : int.MaxValue;
-                int end = start;
-                while (end < groups.Length && groups[end] >= low && groups[end] < high)
-                {
-                    local[end] = groups[end] - low;
-                    end++;
-                }
-
-                ((IMeanSlot)parts[part]).Means(local.AsSpan(start, end - start), into[start..end]);
-                start = end;
-            }
-        }
-        finally
-        {
-            Blocks.Return(local);
-        }
-    }
-
-    internal override void EnsureGroups(int groups) => throw JoinedParts.Read();
-
-    internal override void StepRange(in BatchInput input, int start, int end, int group) => throw JoinedParts.Read();
-
-    internal override void StepRows(in BatchInput input, ReadOnlySpan<int> groups) => throw JoinedParts.Read();
-
-    internal override void MergeFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into) => throw JoinedParts.Read();
-
-    internal override void Keep(ReadOnlySpan<int> groups) => throw JoinedParts.Read();
-}
-
-/// <summary>
-/// A slot whose states are (group, value) pairs, a distinct count's: merged in series, its pairs would
-/// pour every lane's into one table, on one thread, however many lanes read them. It merges in parts of
-/// its pairs instead, side by side.
-/// </summary>
-internal interface IPairedSlot
-{
-    /// <summary>The pairs the slot holds.</summary>
-    long Pairs { get; }
-
-    /// <summary>
-    /// Whether the slot holds its pairs as their rows gave them (<see cref="LaidPairs{TValue}"/>), counted by
-    /// <see cref="MergeInPartsAsync"/> alone, that of one lane too; or settled first (<see cref="AggregateSlot.Settle"/>).
-    /// </summary>
-    bool Laid { get; }
-
-    /// <summary>
-    /// Merges the slots of every lane, this one first, by parts of their pairs taken side by side: a
-    /// pair's part the top bits of its hash under its group's target, so that equal pairs of every
-    /// lane meet in one part, each part's pairs made distinct by a worker, and the counts of every part
-    /// summed by group into this slot. Group <c>g</c> of <c>slots[p]</c> is group <c>maps[p][g]</c>
-    /// here; the pairs, counted, are let go. A part's table is reserved in <paramref name="memory"/> for
-    /// as long as it lives.
-    /// </summary>
-    Task MergeInPartsAsync(AggregateSlot[] slots, int[][] maps, int groups, int parts, Execution.Spread degree, QueryMemory? memory, CancellationToken cancellationToken);
-}
-
-/// <summary>How a distinct count's merge in parts (<see cref="IPairedSlot.MergeInPartsAsync"/>) cuts its pairs.</summary>
-internal static class PairedParts
-{
-    /// <summary>A count read of pairs laid, before they were counted.</summary>
-    internal static InvalidOperationException Uncounted() =>
-        new InvalidOperationException("A distinct count is read once the pairs its rows gave are counted.");
-
-    /// <summary>
-    /// Runs <paramref name="work"/> on parts 0 to <paramref name="count"/> − 1 side by side, each once its query's turn came to
-    /// hold the bytes <paramref name="bytesOf"/> tells, or a first few without it, which the account it is given draws its
-    /// blocks from: a merge that holds every lane's pairs waits between two parts, and is refused in the middle of none, each
-    /// counted to its end whatever its tables take.
-    /// </summary>
-    /// <remarks>
-    /// A part goes on in its query's count until it is done, so that where nothing makes room for the parts they go past the
-    /// budget one after another. Its turn over once it held its bytes, and those counted beside its tables, four parts went a
-    /// mebibyte past a budget of four each.
-    /// </remarks>
-    internal static Task InTurnAsync(
-        int count, Func<int, long>? bytesOf, Action<int, TableArrays> work, Execution.Spread degree, QueryMemory? memory, CancellationToken cancellationToken) =>
-        memory is null
-            ? SideBySide.RunAsync(count, part => work(part, TableArrays.Uncounted), degree, cancellationToken)
-            : SideBySide.RunAsync(
-                count,
-                async (part, stop) =>
-                {
-                    using MemoryStep step = memory.Step();
-                    long bytes = bytesOf?.Invoke(part) ?? Math.Min(QueryMemory.Chunk, memory.BatchBytes);
-                    if (bytes > 0)
-                    {
-                        _ = await step.HoldAsync(bytes, stop).ConfigureAwait(false);
-                    }
-
-                    work(part, TableArrays.OfPart(memory, step));
-                },
-                degree,
-                cancellationToken);
-
-    /// <summary>The groups a part owns at least on average for the parts to be cut by group.</summary>
-    internal const int GroupsPerPart = 16;
-
-    /// <summary>
-    /// Every lane's pairs placed by part: by group, a part owning its groups whole, when there are
-    /// <see cref="GroupsPerPart"/> groups a part or more and that leaves the parts even (<see cref="Lopsided"/>); by the
-    /// pairs' hash otherwise. <paramref name="partsOf"/> fills lane <c>p</c>'s array of each of its pairs' parts, of
-    /// <c>pairs[p]</c> entries, cut by group or not, and returns where each part starts once placed.
-    /// </summary>
-    /// <returns>
-    /// Each lane's pairs' numbers part after part and where each part starts, whether they are cut by group, and the bytes
-    /// held in <paramref name="memory"/> for them, which the caller lets go once the parts are counted, the blocks given back
-    /// (<see cref="Return"/>).
-    /// </returns>
-    internal static async Task<((Block<int> Placed, int[] Starts)[] Cuts, bool ByGroup, long Held)> CutAsync(
-        int[] pairs, Func<int, bool, Block<int>, int[]> partsOf, int groups, int parts, Execution.Spread degree, QueryMemory? memory,
-        CancellationToken cancellationToken)
-    {
-        int lanes = pairs.Length;
-
-        // Two numbers a pair, each lane's parts and its pairs placed by them: held before they are made, once the query's turn
-        // comes, where they were made past its memory.
-        long held = 0;
-        foreach (int count in pairs)
-        {
-            held += 2L * count * sizeof(int);
-        }
-
-        await HoldAsync(memory, held, cancellationToken).ConfigureAwait(false);
-        try
-        {
-            bool byGroup = groups >= parts * GroupsPerPart;
-            Block<int>[] partOf = new Block<int>[lanes];
-            int[][] starts = new int[lanes][];
-            await SideBySide.RunAsync(
-                lanes, p => starts[p] = partsOf(p, byGroup, partOf[p] = Blocks.Rent<int>(pairs[p])), degree, cancellationToken)
-                .ConfigureAwait(false);
-            if (byGroup && Lopsided(starts, parts))
-            {
-                byGroup = false;
-                await SideBySide.RunAsync(lanes, p => starts[p] = partsOf(p, false, partOf[p]), degree, cancellationToken).ConfigureAwait(false);
-            }
-
-            (Block<int> Placed, int[] Starts)[] cuts = new (Block<int>, int[])[lanes];
-            await SideBySide.RunAsync(lanes, p => cuts[p] = (Place(partOf[p], starts[p]), starts[p]), degree, cancellationToken).ConfigureAwait(false);
-            Array.ForEach(partOf, Blocks.Return);
-            return (cuts, byGroup, memory is null ? 0 : held);
-        }
-        catch
-        {
-            memory?.LetGo(held);
-            throw;
-        }
-    }
-
-    /// <summary>Holds <paramref name="bytes"/> in <paramref name="memory"/> once the query's turn comes, until <see cref="QueryMemory.LetGo"/>; nothing without one.</summary>
-    internal static async ValueTask HoldAsync(QueryMemory? memory, long bytes, CancellationToken cancellationToken)
-    {
-        if (memory is not null)
-        {
-            await memory.TakeInTurnAsync(bytes, cancellationToken).ConfigureAwait(false);
-            memory.Measure(bytes);
-        }
-    }
-
-    /// <summary>
-    /// The distinct pairs of every lane counted by group into <paramref name="counts"/>, by parts side by side: by the parts
-    /// a lane's rows laid theirs in, when one did (<see cref="LaidPairs{TValue}.CountAsync"/>); or groups a
-    /// part, each one's values as bits, when the bits of every group weigh less than the pairs (<see cref="JoinedAsync"/>,
-    /// <see cref="TogetherAsync"/>); or each lane's pairs placed by part (<see cref="CutAsync"/>), then each part's, from every lane, made distinct. Group
-    /// <c>g</c> of <c>all[p]</c> is group <c>maps[p][g]</c>, and value <c>v</c>, an integer, is value <c>numbers[p][v]</c>
-    /// below <paramref name="values"/> when <paramref name="numbers"/> is given.
-    /// </summary>
-    /// <remarks>
-    /// With many more groups than parts, a part owns its groups whole, every lane's pairs of them, and counts them where the
-    /// slot keeps them: no count of every group a part, a gigabyte at a million groups and 128 parts, nor a sum of them all.
-    /// The parts' tables grow under one account of the query's memory, each block reserved as it is taken and given back as
-    /// it is let go: they were built uncounted, and asked of the budget once released, after their peak.
-    /// </remarks>
-    internal static async Task CountAsync<TValue>(
-        DistinctPairs<TValue>[] all, int[][]? numbers, int values, int[][] maps, int groups, int parts, Execution.Spread degree, QueryMemory? memory,
-        Block<long> counts, CancellationToken cancellationToken)
-        where TValue : unmanaged, IEquatable<TValue>
-    {
-        if (Array.Exists(all, static lane => lane.Laid is not null))
-        {
-            await LaidPairs<TValue>.CountAsync(all, numbers, maps, groups, degree, memory, counts, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        long pairs = 0;
-        foreach (DistinctPairs<TValue> lane in all)
-        {
-            pairs += lane.Count;
-        }
-
-        if (IntegerValues.Are<TValue>() && pairs > 0)
-        {
-            long least = 0;
-            long most = values - 1;
-            if (numbers is null)
-            {
-                (long Least, long Most)[] spans = new (long, long)[all.Length];
-                await SideBySide.RunAsync(all.Length, p => spans[p] = all[p].Extremes(), degree, cancellationToken).ConfigureAwait(false);
-                (least, most) = spans[0];
-                foreach ((long low, long high) in spans)
-                {
-                    least = Math.Min(least, low);
-                    most = Math.Max(most, high);
-                }
-            }
-
-            if (DistinctBits.BytesFor(groups, least, most) <= DistinctPairs<TValue>.BytesOf(pairs))
-            {
-                await (numbers is null && Array.TrueForAll(all, static lane => lane.Bits is not null || lane.Count == 0)
-                    ? JoinedAsync(all, least, most, maps, groups, parts, degree, memory, counts, cancellationToken)
-                    : TogetherAsync(all, numbers, least, most, maps, groups, parts, degree, memory, counts, cancellationToken)).ConfigureAwait(false);
-                return;
-            }
-        }
-
-        await SideBySide.RunAsync(all.Length, p => all[p].Unpack(numbers?[p]), degree, cancellationToken).ConfigureAwait(false);
-        int shift = 64 - BitOperations.Log2((uint)parts);
-        ((Block<int> Placed, int[] Starts)[] cuts, bool byGroup, long cut) = await CutAsync(
-            Array.ConvertAll(all, static lane => (int)lane.Count),
-            (p, group, partOf) => all[p].PartsOf(maps[p], shift, parts, group, partOf.AsSpan()),
-            groups,
-            parts,
-            degree,
-            memory,
-            cancellationToken).ConfigureAwait(false);
-        // The counts of each part, summed once every part is done.
-        TableArrays tables = TableArrays.OfParts(memory);
-        tables.Overdraws = true;
-        Block<long>[] own = new Block<long>[byGroup ? 0 : parts];
-        try
-        {
-            counts.AsSpan(0, groups).Clear();
-            await InTurnAsync(
-                parts,
-                bytesOf: null,
-                (part, account) =>
-                {
-                    Block<long> count = byGroup ? counts : own[part] = tables.Rent<long>(groups, zeroed: true);
-                    DistinctPairs<TValue> distinct = new DistinctPairs<TValue>(packs: false);
-                    distinct.Govern(account);
-                    try
-                    {
-                        for (int p = 0; p < all.Length; p++)
-                        {
-                            (Block<int> placed, int[] starts) = cuts[p];
-                            int[] map = maps[p];
-                            DistinctPairs<TValue> lane = all[p];
-                            for (int i = starts[part]; i < starts[part + 1]; i++)
-                            {
-                                int group = map[lane.GroupAt(placed[i])];
-                                if (distinct.AddCounted(group, lane.ValueAt(placed[i])))
-                                {
-                                    count[group]++;
-                                }
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        distinct.Release();
-                    }
-                },
-                degree,
-                memory,
-                cancellationToken).ConfigureAwait(false);
-            foreach (Block<long> count in own)
-            {
-                for (int group = 0; group < groups; group++)
-                {
-                    counts[group] += count[group];
-                }
-            }
-        }
-        finally
-        {
-            foreach (Block<long> count in own)
-            {
-                tables.Return(count);
-            }
-
-            Return(cuts);
-            memory?.LetGo(cut);
-        }
-    }
-
-    /// <summary>
-    /// <see cref="CountAsync"/> of lanes that all hold their pairs as bits, a group at a time: its words from every lane,
-    /// from <paramref name="least"/> to <paramref name="most"/>, joined and counted.
-    /// </summary>
-    private static async Task JoinedAsync<TValue>(
-        DistinctPairs<TValue>[] all, long least, long most, int[][] maps, int groups, int parts, Execution.Spread degree, QueryMemory? memory,
-        Block<long> counts, CancellationToken cancellationToken)
-        where TValue : unmanaged, IEquatable<TValue>
-    {
-        // The group of each lane that is each group here, -1 for none: held before it is made.
-        long held = (long)all.Length * groups * sizeof(int);
-        await HoldAsync(memory, held, cancellationToken).ConfigureAwait(false);
-        try
-        {
-            int[][] rows = new int[all.Length][];
-            await SideBySide.RunAsync(
-                all.Length,
-                p =>
-                {
-                    int[] from = rows[p] = GC.AllocateUninitializedArray<int>(groups);
-                    from.AsSpan().Fill(-1);
-                    int[] map = maps[p];
-                    for (int g = 0; g < map.Length; g++)
-                    {
-                        from[map[g]] = g;
-                    }
-                },
-                degree,
-                cancellationToken).ConfigureAwait(false);
-            DistinctBits[] lanes = Array.ConvertAll(all, static lane => lane.Bits ?? new DistinctBits(TableArrays.Uncounted));
-            long low = least & ~63L;
-            long words = (((most | 63) + 1) - low) >> 6;
-            int pieces = Math.Min(parts, groups);
-            await SideBySide.RunAsync(
-                pieces,
-                piece =>
-                {
-                    Span<int> from = stackalloc int[lanes.Length];
-                    int end = (int)((long)groups * (piece + 1) / pieces);
-                    for (int group = (int)((long)groups * piece / pieces); group < end; group++)
-                    {
-                        for (int p = 0; p < from.Length; p++)
-                        {
-                            from[p] = rows[p][group];
-                        }
-
-                        counts[group] = DistinctBits.CountOfAny(lanes, from, low, words);
-                    }
-                },
-                degree,
-                cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            memory?.LetGo(held);
-        }
-    }
-
-    /// <summary>
-    /// <see cref="CountAsync"/> through one row of bits a group, from <paramref name="least"/> to <paramref name="most"/>,
-    /// that every lane sets at once, each its own pairs in the order they lie; then the bits of each group counted.
-    /// </summary>
-    private static async Task TogetherAsync<TValue>(
-        DistinctPairs<TValue>[] all, int[][]? numbers, long least, long most, int[][] maps, int groups, int parts, Execution.Spread degree, QueryMemory? memory,
-        Block<long> counts, CancellationToken cancellationToken)
-        where TValue : unmanaged, IEquatable<TValue>
-    {
-        long low = least & ~63L;
-        int stride = (int)((((most | 63) + 1) - low) >> 6);
-        int length = checked(groups * stride);
-        long held = (long)length * sizeof(ulong);
-        await HoldAsync(memory, held, cancellationToken).ConfigureAwait(false);
-        Block<ulong> words = Blocks.Rent<ulong>(length);
-        try
-        {
-            words.Clear();
-            await SideBySide.RunAsync(
-                all.Length,
-                p =>
-                {
-                    // Set 32 bits at a time: a word of 64 may straddle two lines of the cache in a 32-bit process, whose arrays
-                    // of bytes start on a multiple of four, and a 32-bit Arm processor sets none that starts so.
-                    Span<uint> bits = MemoryMarshal.Cast<ulong, uint>(words.AsSpan());
-                    int[] map = maps[p];
-                    int[]? number = numbers?[p];
-                    DistinctPairs<TValue>.Walk walk = all[p].All();
-                    while (walk.Next(out int group, out TValue value))
-                    {
-                        long offset = number is null ? IntegerValues.AsLong(value) - low : number[(int)IntegerValues.AsLong(value)];
-                        ref uint word = ref bits[(map[group] * stride * 2) + (int)(offset >> 5)];
-                        uint bit = 1u << (int)offset;
-
-                        // A bit another lane set is read alone: the line stays shared between the cores.
-                        if ((Volatile.Read(ref word) & bit) == 0)
-                        {
-                            Interlocked.Or(ref word, bit);
-                        }
-                    }
-                },
-                degree,
-                cancellationToken).ConfigureAwait(false);
-            int pieces = Math.Min(parts, groups);
-            await SideBySide.RunAsync(
-                pieces,
-                piece =>
-                {
-                    int end = (int)((long)groups * (piece + 1) / pieces);
-                    for (int group = (int)((long)groups * piece / pieces); group < end; group++)
-                    {
-                        long count = 0;
-                        foreach (ulong word in words.AsSpan(group * stride, stride))
-                        {
-                            count += BitOperations.PopCount(word);
-                        }
-
-                        counts[group] = count;
-                    }
-                },
-                degree,
-                cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            Blocks.Return(words);
-            memory?.LetGo(held);
-        }
-    }
-
-    /// <summary>Gives back the blocks <see cref="CutAsync"/> made, once read.</summary>
-    internal static void Return((Block<int> Placed, int[] Starts)[] cuts) => Array.ForEach(cuts, static cut => Blocks.Return(cut.Placed));
-
-    /// <summary>
-    /// Whether every lane's pairs, as <paramref name="starts"/> place them in <paramref name="parts"/> parts, leave one part
-    /// more than twice the average part's: cut by group, a group that holds a large share of the pairs puts them all in
-    /// its part, which one worker makes distinct, its table held whole, while the others are idle. Cut by the pairs' hash
-    /// instead, the parts are even.
-    /// </summary>
-    internal static bool Lopsided(int[][] starts, int parts)
-    {
-        long total = 0;
-        long most = 0;
-        for (int part = 0; part < parts; part++)
-        {
-            long held = 0;
-            foreach (int[] lane in starts)
-            {
-                held += lane[part + 1] - lane[part];
-            }
-
-            total += held;
-            most = Math.Max(most, held);
-        }
-
-        return most * parts > 2 * total;
-    }
-
-    /// <summary>The pairs' numbers, part after part, as <paramref name="partOf"/> and <paramref name="starts"/> place them.</summary>
-    private static Block<int> Place(Block<int> partOf, int[] starts)
-    {
-        int[] next = starts[..^1];
-        Block<int> placed = Blocks.Rent<int>(partOf.Length);
-        for (int number = 0; number < partOf.Length; number++)
-        {
-            placed[next[partOf[number]]++] = number;
-        }
-
-        return placed;
-    }
-}
-
-/// <summary>Work items run side by side on the lanes of the session's, the caller's among them.</summary>
-internal static class SideBySide
-{
-    /// <summary>Runs <paramref name="work"/> on items 0 to <paramref name="count"/> − 1, on up to <paramref name="spread"/>'s degree of its lanes.</summary>
-    internal static async Task RunAsync(int count, Action<int> work, Execution.Spread spread, CancellationToken cancellationToken) =>
-        await Execution.Lanes.ForAsync(spread.Lanes, count, Math.Clamp(spread.Degree, 1, Math.Max(1, count)), work, cancellationToken).ConfigureAwait(false);
-
-    /// <summary>
-    /// As <see cref="RunAsync(int, Action{int}, Execution.Spread, CancellationToken)"/>, for work that waits on reads: the
-    /// caller and workers beside it, each on a lane of the session's it holds, a worker taking the next item as it finishes
-    /// one; one failure cancels the others.
-    /// </summary>
-    internal static async Task RunAsync(int count, Func<int, CancellationToken, ValueTask> work, Execution.Spread spread, CancellationToken cancellationToken) =>
-        await Execution.Lanes.ForAsync(spread.Lanes, count, Math.Clamp(spread.Degree, 1, Math.Max(1, count)), work, cancellationToken).ConfigureAwait(false);
-}
-
-/// <summary>What the slots and keys merged in parts share: which part holds a group.</summary>
-internal static class JoinedParts
-{
-    /// <summary>The part holding <paramref name="group"/>: the last whose offset is at or below it.</summary>
-    internal static int PartOf(int[] offsets, int group)
-    {
-        int low = 0;
-        int high = offsets.Length - 1;
-        while (low < high)
-        {
-            int middle = (low + high + 1) >> 1;
-            if (offsets[middle] <= group)
-            {
-                low = middle;
-            }
-            else
-            {
-                high = middle - 1;
-            }
-        }
-
-        return low;
-    }
-
-    /// <summary>A joined slot or index is read, never stepped nor merged again.</summary>
-    internal static InvalidOperationException Read() =>
-        new InvalidOperationException("The groups merged in parts are read, not stepped or merged again.");
 }
 
 /// <summary>A slot whose states are a sum's, which hold a mean as well.</summary>

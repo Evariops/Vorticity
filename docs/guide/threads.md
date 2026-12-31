@@ -40,9 +40,9 @@ A `VortexSession` holds what would otherwise be process-wide state, so a host de
 | `IndexCacheBytes` | 64 MiB | decoded index runs kept per open file, in blocks of the pool given back when the file is disposed |
 | `MappedFileCacheCount` | 64 | files opened from a path that stay mapped after they are closed, so the next open reuses the mapping |
 | `MapFiles` | true | whether a file opened from a path is mapped by its first scan. When false, it is read positionally, and a file truncated during a scan fails the read instead of the process. A 32-bit process always reads positionally |
-| `MemoryBudget` | the process's | the memory the session's queries share with every session given the same `QueryMemoryBudget`: their group tables, their merges and the batches of their results until they are delivered. Past it, a group by, by prefixes too, or a sort spills to `ScratchDirectory` and waits its turn for the memory the others hold, the question that began first served first; a result whose reader has stopped reading goes to `ScratchDirectory` too, and is read back from it when the reader goes on; once nothing else goes on, it goes on by what the budget keeps aside of its ceiling for that: 512 KiB and 128 KiB more for each core, a quarter of the ceiling at most and nothing of its first MiB, which no question is granted. What the questions hold together stays under the ceiling, but for what no work can cut, one text larger than it. What can neither spill nor wait fails with `VortexMemoryException` ([errors.md](errors.md)) |
-| `JobMemoryBudget` | the process's | the memory the session's writers and a dataset's jobs share with every session given the same `QueryMemoryBudget`: their builders, their pages and the bytes their pipes hold. Without room under it, a writer writes what it holds, then waits ([below](#the-memory-a-writer-holds)) |
-| `ScratchDirectory` | the system's temporary directory, or the user's cache when that lies in memory | where a group by writes what its memory budget cannot hold, and where a sort and a writer write their runs. A file system in memory is refused: where `/tmp` is one, as on Ubuntu 26.04, the default is `$XDG_CACHE_HOME/vorticity`, or `~/.cache/vorticity`, which the `Vorticity` event source says once |
+| `MemoryBudget` | the process's | the memory the session's queries share with every session given the same `QueryMemoryBudget`, 4 MiB at least: the segments they read, their group tables, their merges and the batch their reader has in hand. While there is room, everything stays in memory. When a question finds none, what can leave the memory goes to `ScratchDirectory`, the state of a question whose reader has stopped among the first, or the question waits for what the others give back, the oldest served first. The budget is never passed, and a lack of memory shows in how long the questions take. Only what nothing cuts, one text or one block of a file larger than the budget, fails with `VortexMemoryException` ([errors.md](errors.md)) |
+| `JobMemoryBudget` | half of the process's limit | the memory the session's writers and a dataset's jobs share with every session given the same `QueryMemoryBudget`: their builders, their pages and the bytes their pipes hold. Without room under it, a writer writes what it holds, then waits ([below](#the-memory-a-writer-holds)) |
+| `ScratchDirectory` | the system's temporary directory, or the user's cache when that lies in memory | where a query writes what its memory budget has no room for, in one file gone with it, and where a writer writes the runs of its indexes. A file system in memory is refused: where `/tmp` is one, as on Ubuntu 26.04, the default is `$XDG_CACHE_HOME/vorticity`, or `~/.cache/vorticity`, which the `Vorticity` event source says once |
 | `ScratchBudget` | none, a tenth of the directory's free space is kept free | the scratch space the session's queries share with every session given the same `ScratchBudget`. Past it, `VortexMemoryException`, and no file is left behind |
 | `Extensions` | empty | extension types the session reads beyond the editions |
 
@@ -89,7 +89,7 @@ await using VortexSession session = VortexSession.Create(o =>
 });
 ```
 
-What the pool keeps parked between rents is counted in no budget: it is the process's, kept above its floors only for as long as rents take it, and it is room for the budgets, which take it back as it is. When the blocks asked for are of other sizes, the pool lets go of its own before the heap would pass the limit with both.
+What the pool keeps parked between rents is counted in no budget: it is the process's, kept above its floors only for as long as rents take it, and it is room for the budgets, which take it back as it is. When the blocks asked for are of other sizes, the pool lets go of its own before the heap would pass the limit with both. The few buffers a decoder or an encoder takes for the length of one call are in no budget of a session either, and lower what the process has left for its work while they are out.
 
 ## The memory a writer holds
 
@@ -97,7 +97,9 @@ A writer holds the rows it was given and did not encode yet, and the chunks it e
 
 1. its blocks in flight land, and the chunks encoded go to the file, when it writes one over a path: the bytes are the same. The writer never flushes a `PipeWriter` you gave it.
 2. it takes the builder's whole blocks as they come, rather than a chunk's worth of them, and ends the chunks it gathers: the file has more of them, each shorter. A Parquet writer ends its row group, and an append writes its largest partition's object.
-3. it waits for its turn among the questions and the writers under the same budget, then for memory to be given back. Once nothing else goes on that would give any back, it goes on past the budget by the block it writes, one writer at a time.
+3. it waits for what the works under the same budget give back, the oldest served first.
+
+What its encoding takes in the middle of a chunk, past what it had asked for ahead, is the one thing that may pass the budget, for the time of a chunk: a chunk cannot be left half encoded. Nothing else is granted memory until it is back.
 
 A write never fails for want of memory: it takes longer. A million rows of 65 bytes given in calls of 10,000, never flushed, held 22 MiB whatever the budget. Under 8 MiB they hold 7 to 8.5 MiB, for the same bytes in the same 0.1 s; under 2 MiB, 2 MiB, in 0.14 s and a file 0.4 % longer. Under a budget that other work holds whole, the writer goes on past it with 2 to 4.5 MiB: the rows of a call in the builder's buffers, a block and its encoding.
 
@@ -113,7 +115,7 @@ VortexMemory.SetLimit(4L << 30);   // as a container's limit of 4 GiB would hold
 VORTICITY_MEMORY_LIMIT=4g          # read when the library first needs a limit; 4294967296, 4096m and 4Gi say the same
 ```
 
-A value of the variable that is no size fails each need of the limit with the same `InvalidOperationException`, which names the variable and its value. A limit set is taken as a container's limit of that size would be, and in a container the least of the two holds. The collector's heap is held to three quarters of it, what the runtime gives itself in a container: near that, the collector runs full collections before an allocation fails. The library's own limit is seven eighths of the heap's, and its budgets read what the process uses every second: outside a container, its resident memory, or what the machine has left when that leaves less room. The questions reserve within it, and the jobs within their share, half of it by default, each block of a job asking the process too. A block is reserved before it is allocated, so a block the budget refuses never reaches the heap. The quarter of the limit the heap leaves is for what the collector does not hold: the runtime, the threads' stacks, the native allocator. Measured with the backlog bench, what the process held past its committed heap peaked at 345 MiB under 2 GiB, within that quarter of 512 MiB, and what no reservation counts grew by 155 MiB in a second at most, within the eighth the library keeps as a margin.
+A value of the variable that is no size fails each need of the limit with the same `InvalidOperationException`, which names the variable and its value. A limit set is taken as a container's limit of that size would be, and in a container the least of the two holds. The collector's heap is held to three quarters of it, what the runtime gives itself in a container: near that, the collector runs full collections before an allocation fails. The library's own limit is seven eighths of the heap's, and its budgets read what the process uses every second: outside a container, its resident memory, or what the machine has left when that leaves less room. The questions take theirs within it, and the jobs within their share, half of it by default. A block is counted before it is allocated, so one there is no room for never reaches the heap. The quarter of the limit the heap leaves is for what the collector does not hold: the runtime, the threads' stacks, the native allocator. Measured with the backlog bench, what the process held past its committed heap peaked at 345 MiB under 2 GiB, within that quarter of 512 MiB, and what no budget counts grew by 155 MiB in a second at most, within the eighth the library keeps as a margin.
 
 | limit | the collector's heap | the library's limit | the jobs' budget |
 |---|---|---|---|
@@ -185,8 +187,9 @@ session.MaxDegreeOfParallelism = 8;   // 0 is the cores the process has
 
 The questions, the writers and the jobs that run follow it. More cores go at once to what waits for one.
 Fewer, and what computes on those past the number stops between two batches and waits its turn. A
-question divides its work by the number there is as it starts: one that runs alone takes the cores added
-at its next execution. `VortexSession.Default` refuses a number, since the whole process shares it.
+question divides its work by the number there is as it starts. On a busy session it begins on the cores
+that are free, and a group by takes one more each time another question gives one back. One that runs alone
+takes the cores you add past that number at its next execution. `VortexSession.Default` refuses a number, since the whole process shares it.
 
 A single scan can ask for its own degree:
 
@@ -338,8 +341,8 @@ an `await`. Do the columnar work, then await what you need, then let the loop mo
   setting changed between calls.
 * In a container, the free space a disk reports is not the real limit. A Kubernetes pod's writable
   layer and its `emptyDir` volumes count against its `ephemeral-storage`, which the kubelet enforces
-  by evicting the pod while the disk still shows room. Without a `ScratchBudget`, a group by that
-  spills only keeps a tenth of that free space, and a large one can get its pod evicted. Give its
+  by evicting the pod while the disk still shows room. Without a `ScratchBudget`, a query that
+  goes to disk only keeps a tenth of that free space, and a large one can get its pod evicted. Give its
   sessions a `ScratchBudget` under the pod's limit, minus whatever else the pod writes: a query that
   would exceed it then fails with `VortexMemoryException` instead, and its files are removed.
 * A scratch directory may be shared by processes, but a file there a day old is taken as left by a

@@ -29,7 +29,7 @@ public sealed partial class DatasetSetTests
     [Fact]
     public async Task AQuestionOverASetIsOneQuestionOfItsBudgetWhateverItsShape()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget budget = Budgets.Of(1L << 30);
         await using VortexSession session = VortexSession.Create(o => o.MemoryBudget = budget);
         await using Members members = await Members.CreateAsync(session, parts: 3);
 
@@ -65,7 +65,7 @@ public sealed partial class DatasetSetTests
         long[] peaks = new long[2];
         for (int q = 0; q < peaks.Length; q++)
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget budget = Budgets.Of(1L << 30);
             await using VortexSession session = VortexSession.Create(o =>
             {
                 o.MaxDegreeOfParallelism = 1;

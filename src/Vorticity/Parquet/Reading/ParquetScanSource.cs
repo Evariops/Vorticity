@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.IO;
@@ -467,10 +468,9 @@ internal sealed partial class ParquetScanSource(ParquetFile file) : StreamScanSo
         ScanCounters blooms = new();
         ScanCounters indexes = new();
         bool bloom = filter is not null && spec.Options.UseIndexes && BloomPruning.Asks(spec.Filter!);
-        // Given back by the usings whatever happens, and only counts leave the pass: the process's account.
-        using DictionaryPruning? dictionaries = DictionaryPruning.For(filter, QueryMemoryBudget.Process.Account);
+        using DictionaryPruning? dictionaries = DictionaryPruning.For(filter, MemoryAccount.Kept);
         ScanCounters dictionaryReads = new();
-        using SegmentRequestSet requests = new() { Account = QueryMemoryBudget.Process.Account };
+        using SegmentRequestSet requests = new() { Account = MemoryAccount.Kept };
         long rows = 0;
         int segments = 0;
         long bytes = 0;
@@ -541,7 +541,8 @@ internal sealed partial class ParquetScanSource(ParquetFile file) : StreamScanSo
             if (analyze && (sparse || ChunkReads.MayWindow(file, group, leaves)))
             {
                 await ChunkReads.OffsetsAsync(file, group, leaves, locations, requests, offsets, cancellationToken).ConfigureAwait(false);
-                windowed = ChunkReads.Windows(file, group, leaves, locations, mask, first, end, batchRows, entry.RowCount, windows, maps);
+                windowed = ChunkReads.Windows(file, group, leaves, locations, mask, first, end, batchRows, entry.RowCount,
+                    new ParquetReadShape(batchRows, file.Options.MaxWindowBytes, IsNarrow: false), windows, maps);
             }
 
             foreach (ReadWindow window in windows)
@@ -601,12 +602,12 @@ internal sealed partial class ParquetScanSource(ParquetFile file) : StreamScanSo
     {
         RowGroupPlan plan = RowGroupPlan.For(file, spec);
         metrics.AddBlocksPruned(plan.PrunedBlocks);
-        return new ParquetBatches(file, spec, columns, plan.Read, metrics, cancellationToken);
+        return new ParquetScan(file, spec, columns, plan.Read, metrics, cancellationToken);
     }
 
     /// <summary>The batches of the row groups <paramref name="part"/> marks: a count's, of those its statistics did not decide.</summary>
     private protected override IAsyncEnumerator<RecordBatch> StreamAsync(ScanSpec spec, int[]? columns, ScanCounters metrics, object part, CancellationToken cancellationToken) =>
-        new ParquetBatches(file, spec, columns, (bool[])part, metrics, cancellationToken);
+        new ParquetScan(file, spec, columns, (bool[])part, metrics, cancellationToken);
 
     /// <summary>The leaves of the columns a spec reads.</summary>
     private int[] Leaves(ScanSpec spec)

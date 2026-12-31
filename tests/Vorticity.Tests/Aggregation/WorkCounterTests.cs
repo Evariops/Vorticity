@@ -29,28 +29,33 @@ public sealed partial class WorkCounterTests
     /// <summary>The counts at one lane, a line a query, as <see cref="Line"/> writes them.</summary>
     private static readonly string[] Expected =
     [
-        "count and sum by 10^3 values: result 1501672601, rows 300000, lanes 1, lane groups 1000, arrays 3 of 36824 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 1310720 B",
-        "count and sum by 10^5 values: result 1501672601, rows 300000, lanes 1, lane groups 95013, arrays 23 of 5666188 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 5158348 B",
-        "count and sum by 10^6 values: result 1501672601, rows 300000, lanes 1, lane groups 259343, arrays 36 of 12566576 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 12566640 B",
-        "count and sum by an ordered key: result 1501672601, rows 300000, lanes 1, lane groups 1, arrays 15 of 2097200 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 2883696 B",
-        "count and sum by a strided long: result 1501672601, rows 300000, lanes 1, lane groups 259147, arrays 79 of 27797228 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 18729564 B",
-        "count and sum by 10^6 values, the core: result 1501672601, rows 300000, lanes 1, lane groups 37176, arrays 73 of 18380564 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, core: flushes 2 of 267855, bypassed 0, applied 267855 made 259343",
-        "distinct count by 10^5 values: result 299955, rows 300000, lanes 1, lane groups 95013, arrays 71 of 14789712 B, copied 2098432 B, blocks 0/0/4, merge 0 parts 0 entries, peak 10469376 B",
-        "distinct values of 10^6: result 129508936719, rows 0, lanes 0, lane groups 0, arrays 0 of 0 B, copied 0 B, blocks 0/0/0, merge  parts 0 entries, peak 0 B",
-        "count by a text: result 200000, rows 200000, lanes 1, lane groups 49081, arrays 50 of 7730472 B, copied 1833792 B, blocks 0/12/1, merge 0 parts 0 entries, peak 6029368 B",
-        "count by a text and an int: result 200000, rows 200000, lanes 1, lane groups 196058, arrays 83 of 15470272 B, copied 2882240 B, blocks 0/0/0, merge 0 parts 0 entries, peak 11147216 B",
-        "count by a name, each once then all again: result 200000, rows 200000, lanes 1, lane groups 100000, arrays 71 of 11901980 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 7947288 B",
-        $"least and greatest text by 10^3 values: result 56000, rows 200000, lanes 1, lane groups 1000, arrays 22 of {(Environment.Is64BitProcess ? 172032 : 172000)} B, copied 0 B, blocks 0/0/13, merge 0 parts 0 entries, peak 1310720 B",
-        "distinct users by day: result 299552, rows 300000, lanes 1, lane groups 1, arrays 364 of 2938560 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 2621440 B",
+        "count and sum by 10^3 values: result 1501672601, rows 300000, lanes 1, lane groups 1000, arrays 3 of 53248 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 3145728 B",
+        "count and sum by 10^5 values: result 1501672601, rows 300000, lanes 1, lane groups 95013, arrays 23 of 6062016 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 8388608 B",
+        "count and sum by 10^6 values: result 1501672601, rows 300000, lanes 1, lane groups 259343, arrays 36 of 13352896 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 14680064 B",
+        "count and sum by an ordered key: result 1501672601, rows 300000, lanes 1, lane groups 1, arrays 38 of 2637888 B, copied 0 B, blocks 4/0/0, merge 0 parts 0 entries, peak 6291456 B",
+        "count and sum by a strided long: result 1501672601, rows 300000, lanes 1, lane groups 259147, arrays 78 of 42059728 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 31457280 B",
+        "distinct count by 10^5 values: result 299955, rows 300000, lanes 1, lane groups 95013, arrays 69 of 30391840 B, copied 8388352 B, blocks 0/0/4, merge 0 parts 0 entries, peak 22020096 B",
+        "distinct values of 10^6: result 129508936719, rows 300000, lanes 1, lane groups 259343, arrays 34 of 6275008 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 7340032 B",
+        "count by a text: result 200000, rows 200000, lanes 1, lane groups 49081, arrays 54 of 7846464 B, copied 1833792 B, blocks 0/12/1, merge 0 parts 0 entries, peak 8388608 B",
+        "count by a text and an int: result 200000, rows 200000, lanes 1, lane groups 196058, arrays 92 of 19791168 B, copied 3930816 B, blocks 0/0/0, merge 0 parts 0 entries, peak 14680064 B",
+        "count by a name, each once then all again: result 200000, rows 200000, lanes 1, lane groups 100000, arrays 72 of 15626176 B, copied 0 B, blocks 0/0/4, merge 0 parts 0 entries, peak 12582912 B",
+        "least and greatest text by 10^3 values: result 56000, rows 200000, lanes 1, lane groups 1000, arrays 22 of 172032 B, copied 0 B, blocks 0/0/13, merge 0 parts 0 entries, peak 2097152 B",
+        "distinct users by day: result 299552, rows 300000, lanes 1, lane groups 1, arrays 919 of 6633152 B, copied 24 B, blocks 4/0/0, merge 0 parts 0 entries, peak 5242880 B",
     ];
 
     [Fact]
     public async Task EveryQueryDoesTheWorkItDidAtOneLane()
     {
+        Assert.SkipUnless(Environment.Is64BitProcess, "the arrays that hold references are shorter in a 32-bit process");
         List<string> lines = [];
         foreach ((string name, Func<VortexFile, Task<(long Result, AggregationPlan Plan)>> run, Func<Task<string>> path) in Queries())
         {
-            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 1);
+            // A memory of its own, whose pages no other test's lack of room has given back.
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MaxDegreeOfParallelism = 1;
+                options.MemoryBudget = Budgets.Of(1L << 30);
+            });
             await using VortexFile file = await HostProcess.OpenMappedAsync(session, await path(), Ct);
             (long result, AggregationPlan plan) = await run(file);
             lines.Add(Line(name, result, plan));
@@ -79,13 +84,13 @@ public sealed partial class WorkCounterTests
             string line = Line(name, fourResult, fourPlan);
 
             // The same answer, every row folded once, by four lanes at most; each lane's table takes at most
-            // the arrays the one lane's took; it copies at most what a lane of four that meets every row
-            // does, its tables sized for a quarter of them; the merge puts no more groups into a table than
-            // the lanes hold.
+            // the arrays the one lane's took, and four more for each part the lanes cut their groups into; it
+            // copies at most what a lane of four that meets every row does, its tables sized for a quarter of
+            // them; the merge puts no more groups into a table than the lanes hold.
             Assert.True(fourResult == result, line);
             Assert.True(counts.Rows == single.Rows, line);
             Assert.True(counts.Lanes is >= 1 and <= 4 || (counts.Lanes == 0 && single.Lanes == 0), line);
-            Assert.True(counts.Arrays <= (counts.Lanes * single.Arrays) + 64, line);
+            Assert.True(counts.Arrays <= (counts.Lanes * single.Arrays) + (4 * counts.Parts) + 64, line);
             Assert.True(counts.Copied <= counts.Lanes * Math.Max(lone.Copied, 1L << 20), line);
             Assert.True(counts.MergeEntries <= counts.LaneGroups, line);
         }
@@ -124,7 +129,6 @@ public sealed partial class WorkCounterTests
         yield return ("count and sum by 10^6 values", file => TotalAsync(file, s => s.K6), SpreadAsync);
         yield return ("count and sum by an ordered key", file => TotalAsync(file, s => s.Ordered), SpreadAsync);
         yield return ("count and sum by a strided long", StridedAsync, SpreadAsync);
-        yield return ("count and sum by 10^6 values, the core", file => TotalAsync(file, s => s.K6, core: true), SpreadAsync);
         yield return ("distinct count by 10^5 values", DistinctByKeyAsync, SpreadAsync);
         yield return ("distinct values of 10^6", DistinctAsync, SpreadAsync);
         yield return ("count by a text", UrlsAsync, PagesAsync);
@@ -134,15 +138,9 @@ public sealed partial class WorkCounterTests
         yield return ("distinct users by day", UsersByDayAsync, VisitsAsync);
     }
 
-    private static async Task<(long, AggregationPlan)> TotalAsync(VortexFile file, Func<Probe<Spread>, Sym<int>> key, bool core = false)
+    private static async Task<(long, AggregationPlan)> TotalAsync(VortexFile file, Func<Probe<Spread>, Sym<int>> key)
     {
         Vorticity.Aggregation query = file.Scan<Spread>().GroupBy(key).Select(g => (g.Key, g.Count(), g.Sum(s => s.Value)));
-        if (core)
-        {
-            query.Plan.Core = true;
-            query.Plan.CoreLanes = 1;
-        }
-
         long rows = 0;
         await foreach (KeyTotal total in query.As<KeyTotal>().ToRecordsAsync(Ct))
         {
@@ -257,25 +255,12 @@ public sealed partial class WorkCounterTests
         line.Append(CultureInfo.InvariantCulture, $"{name}: result {result}, rows {counts.Rows}, lanes {counts.Lanes}, lane groups {counts.LaneGroups}, ");
         line.Append(CultureInfo.InvariantCulture, $"arrays {counts.Arrays} of {counts.ArrayBytes} B, copied {counts.Copied} B, blocks {range}/{code}/{hashed}, ");
         line.Append(CultureInfo.InvariantCulture, $"merge {plan.LastRun?.MergeParts} parts {counts.MergeEntries} entries");
-
-        // The core's parts are the top bits of a hash under a seed drawn once a process: how many
-        // entries each part takes, so the batches the lanes fill, the bursts, the splits and the peak
-        // they bring, change from one process to the next. What its lanes fold, empty and apply does not.
-        if (plan.LastRun?.Core is { } core)
-        {
-            line.Append(CultureInfo.InvariantCulture, $", core: flushes {core.Flushes} of {core.FlushedGroups}, bypassed {core.BypassedRows}, ");
-            line.Append(CultureInfo.InvariantCulture, $"applied {core.AppliedEntries} made {core.MadeGroups}");
-        }
-        else
-        {
-            line.Append(CultureInfo.InvariantCulture, $", peak {plan.LastPeakBytes} B");
-        }
-
+        line.Append(CultureInfo.InvariantCulture, $", peak {plan.LastPeakBytes} B");
         return line.ToString();
     }
 
     /// <summary>A run's counts summed over its lanes.</summary>
-    private readonly record struct Counts(long Rows, int Lanes, long LaneGroups, long Arrays, long ArrayBytes, long Copied, long MergeEntries)
+    private readonly record struct Counts(long Rows, int Lanes, long LaneGroups, long Arrays, long ArrayBytes, long Copied, long MergeEntries, long Parts)
     {
         internal static Counts Of(AggregationPlan plan)
         {
@@ -294,8 +279,7 @@ public sealed partial class WorkCounterTests
                 copied += lane.CopiedBytes;
             }
 
-            // A lane on the core folds apart from its cache the rows it bypasses it with.
-            return new Counts(rows + (run.Core?.BypassedRows ?? 0), run.Lanes.Length, groups, arrays, bytes, copied, run.MergeEntries);
+            return new Counts(rows, run.Lanes.Length, groups, arrays, bytes, copied, run.MergeEntries, run.MergeParts);
         }
     }
 

@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -41,17 +42,18 @@ public sealed class KeptBlocksGiveWayTests
     /// granted whole, the lots before it kept no longer than they leave it room, and the heap never runs out.
     /// </summary>
     [Fact]
-    public void SizesInTurn()
+    public async Task SizesInTurn()
     {
         Assert.SkipWhen(Environment.GetEnvironmentVariable(Child) is null, "The child of KeptBlocksGiveWayToBlocksOfOtherSizes, under a capped heap.");
 
-        using QueryMemory memory = new QueryMemory(QueryMemoryBudget.Process);
+        using Work question = QueryMemoryBudget.Process.Engine.Begin(QueryMemoryBudget.Process.Ceiling);
+        using Room memory = question.OpenRoom();
         foreach (int size in (int[])[20, 28, 40, 56, 20])
         {
             Block<byte>[] blocks = new Block<byte>[280 / size];
             for (int i = 0; i < blocks.Length; i++)
             {
-                Assert.True(Blocks.TryRent(memory, size * Mib, out blocks[i]), $"block {i} of {size} MiB: {QueryMemoryBudget.Process.RestText()}, {ProcessHeap.Kept:N0} kept");
+                blocks[i] = await memory.DoAsync(() => Blocks.Rent<byte>(memory.Account, size * Mib), Ct);
                 blocks[i].AsSpan().Fill(1);
             }
 
@@ -59,7 +61,7 @@ public sealed class KeptBlocksGiveWayTests
             Assert.True(heap.TotalCommittedBytes <= 512L * Mib);
             foreach (Block<byte> block in blocks)
             {
-                Blocks.Return(memory, block);
+                Blocks.Return(memory.Account, block);
             }
 
             Console.WriteLine($"{size} MiB: {ProcessHeap.Kept:N0} kept, {QueryMemoryBudget.CollectionsAsked} collections asked for");

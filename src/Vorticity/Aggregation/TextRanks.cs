@@ -19,7 +19,7 @@ internal interface ITexts
 
 /// <summary>
 /// The ranks of texts in their order, bytewise, which a radix sort of the positions takes as it takes integers
-/// (<see cref="ColumnOrder.TryKeys(Span{ulong}, QueryMemory?, CancellationToken)"/>): equal texts of one rank, the nulls past
+/// (<see cref="ColumnOrder.TryKeys(Span{ulong}, MemoryAccount, CancellationToken)"/>): equal texts of one rank, the nulls past
 /// every text whichever the direction.
 /// </summary>
 /// <remarks>
@@ -56,10 +56,10 @@ internal static class TextRanks
 
     /// <summary>
     /// The rank of the text of each position from 0 to the length of <paramref name="into"/>, <paramref name="descending"/> or
-    /// not; false when <paramref name="memory"/> does not grant the twenty bytes a position the sort takes.
+    /// not; false when <paramref name="account"/> does not grant the twenty bytes a position the sort takes.
     /// </summary>
     [SkipLocalsInit]
-    internal static bool TryRank<TTexts>(TTexts texts, Span<ulong> into, bool descending, QueryMemory? memory, CancellationToken cancellationToken)
+    internal static bool TryRank<TTexts>(TTexts texts, Span<ulong> into, bool descending, MemoryAccount account, CancellationToken cancellationToken)
         where TTexts : ITexts, allows ref struct
     {
         int count = into.Length;
@@ -68,7 +68,7 @@ internal static class TextRanks
         Block<ulong> keys = default;
         try
         {
-            if (!Blocks.TryRent(memory, count, out positions) || !Blocks.TryRent(memory, count, out spare) || !Blocks.TryRent(memory, count, out keys))
+            if (!Blocks.TryRent(account, count, out positions) || !Blocks.TryRent(account, count, out spare) || !Blocks.TryRent(account, count, out keys))
             {
                 return false;
             }
@@ -111,9 +111,9 @@ internal static class TextRanks
         }
         finally
         {
-            Blocks.Return(memory, positions);
-            Blocks.Return(memory, spare);
-            Blocks.Return(memory, keys);
+            Blocks.Return(account, positions);
+            Blocks.Return(account, spare);
+            Blocks.Return(account, keys);
         }
     }
 

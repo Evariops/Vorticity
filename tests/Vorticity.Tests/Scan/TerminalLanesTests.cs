@@ -13,6 +13,7 @@ using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Expressions;
 using Vorticity.IO;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Types;
 using Vorticity.Writing;
@@ -117,11 +118,13 @@ public sealed partial class TerminalLanesTests
             Assert.NotEmpty(kept);
             foreach (int degree in (int[])[1, 4])
             {
-                TestAccount account = new TestAccount();
-                Assert.Equal(kept.Length, await file.ScanBuilder().Where(both).WithDegreeOfParallelism(degree).WithAccount(account).CountAsync(ct));
+                QueryMemoryBudget budget = Budgets.Of(256L << 20, process: null);
+                using Work question = budget.Engine.Begin(budget.Ceiling);
+                Assert.Equal(kept.Length, await file.ScanBuilder().Where(both).WithDegreeOfParallelism(degree).WithWork(question).CountAsync(ct));
 
-                // The codes and the dictionaries of a chunk are 430 KB; the views of its texts beside them, 1.2 MB.
-                Assert.True(degree > 1 || account.Most < 600_000, $"{account.Most} bytes at once on one lane");
+                // The codes and the dictionaries of a chunk are 430 KB; the views of its texts beside them, 1.2 MB. A mebibyte
+                // is what the pages of the lane's room come to for them.
+                Assert.True(degree > 1 || question.Peak <= 1 << 20, $"{question.Peak} bytes at once on one lane");
                 Assert.Equal(kept.Max(r => r.Measure), (await file.ScanBuilder().Where(both).WithDegreeOfParallelism(degree).MaxAsync("Measure", ct)).SignedValue);
                 Assert.Equal(
                     FilterLiteral.From(kept.Select(r => r.Region!).Min(StringComparer.Ordinal)!),

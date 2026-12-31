@@ -155,27 +155,19 @@ public sealed partial class DistributionTests
     }
 
     /// <summary>
-    /// The quantiles of a thousand groups, whose values wait, of both signs, at one lane and at many, their merge in parts or
-    /// in one: each group's are those of a sketch fed its values one at a time, and the distribution's buckets with them.
+    /// The quantiles of a thousand groups, whose values wait, of both signs, at one lane and at many: each group's are those of a sketch fed its values one at a time, and the distribution's buckets with them.
     /// </summary>
     [Theory]
-    [InlineData(1, null)]
-    [InlineData(6, 1)]
-    [InlineData(6, 8)]
-    [InlineData(16, null)]
-    public async Task AThousandGroupsQuantilesAreTheirValues(int degree, int? parts)
+    [InlineData(1)]
+    [InlineData(6)]
+    [InlineData(16)]
+    public async Task AThousandGroupsQuantilesAreTheirValues(int degree)
     {
         (Signed[] rows, string path) = await SignedFixture.Async;
         await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
         await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
         Vorticity.Aggregation query = file.Scan<Signed>().Where(r => r.Kept == 1).GroupBy(r => r.Key)
             .Select(g => (g.Key, g.Quantile(r => r.Value, 0.05), g.Quantile(r => r.Value, 0.95), g.Count()));
-        if (parts is { } cut)
-        {
-            query.Plan.MergeInParts = cut > 1;
-            query.Plan.MergeParts = cut;
-        }
-
         List<SignedQuantiles> found = [];
         await foreach (SignedQuantiles row in query.As<SignedQuantiles>().ToRecordsAsync(Ct))
         {

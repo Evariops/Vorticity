@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 
 namespace Vorticity;
@@ -25,12 +26,12 @@ internal abstract class ResultQuery
     internal abstract IAsyncEnumerator<RecordBatch> BatchesAsync(CancellationToken cancellationToken);
 
     /// <summary>
-    /// The result's batches as a step of the question whose memory is <paramref name="memory"/>, a scan of the result that
-    /// sorts it: a query that reads its source's rows reads them under it, so that the question counts one memory. They go
+    /// The result's batches as a step of the question <paramref name="work"/>, a scan of the result that
+    /// sorts it: a query that reads its source's rows reads them in its memory, so that the question is one. They go
     /// to <paramref name="handover"/>'s consumer when it is given one, which a query that delivers its source's own batches
     /// has hand them over; any other leaves each borrowed.
     /// </summary>
-    internal virtual IAsyncEnumerator<RecordBatch> BatchesAsync(Aggregating.QueryMemory? memory, BatchHandover? handover, CancellationToken cancellationToken) =>
+    internal virtual IAsyncEnumerator<RecordBatch> BatchesAsync(Work? work, BatchHandover? handover, CancellationToken cancellationToken) =>
         BatchesAsync(cancellationToken);
 
     /// <summary>The plan of the query's scan.</summary>
@@ -83,11 +84,9 @@ internal sealed class ResultScanSource : StreamScanSource
 
     private protected override string Kind => "result";
 
-    private protected override bool AsksAnother => true;
-
     public override ValueTask<ScanPlan> ExplainAsync(ScanSpec spec, bool analyze, CancellationToken cancellationToken) => _query.ExplainAsync(analyze, cancellationToken);
 
     /// <summary>The result's batches, every column of every row: the query delivers them as it runs.</summary>
     private protected override IAsyncEnumerator<RecordBatch> StreamAsync(ScanSpec spec, int[]? columns, ScanCounters metrics, CancellationToken cancellationToken) =>
-        _query.BatchesAsync(spec.Memory, spec.Handover, cancellationToken);
+        _query.BatchesAsync(spec.Work, spec.Handover, cancellationToken);
 }

@@ -9,6 +9,7 @@ using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.Keys;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Types;
 
@@ -62,9 +63,6 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
     /// streams its rows unsorted; otherwise it sorts them, a blocking stage.
     /// </summary>
     private protected virtual bool ArrivesInOrder(ScanSpec spec) => false;
-
-    /// <summary>Whether the source's batches are another question's, whose memory is its own: a wait for one is outside the question that reads them.</summary>
-    private protected virtual bool AsksAnother => false;
 
     /// <summary>What the source is, as a refusal names it: "result", "Parquet file".</summary>
     private protected abstract string Kind { get; }
@@ -153,9 +151,8 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
     }
 
     /// <summary>
-    /// The keys of a column, read whole as the source streams and sorted in memory unless they arrive
-    /// in order, reserved under the session's memory budget until the cursor is disposed; those it does
-    /// not hold are sorted on the scratch and walked there.
+    /// The keys of a column, read whole as the source streams and sorted, held under the session's memory budget until the
+    /// cursor is disposed; what others need the room of goes to the scratch, and is walked there.
     /// </summary>
     public async ValueTask<IKeyWalker> OpenKeysAsync(string path, bool distinct, bool indexes, CancellationToken cancellationToken)
     {
@@ -164,16 +161,16 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
             throw new NotSupportedException($"'{path}' has no key cursor: {reason}.");
         }
 
-        QueryMemory memory = QueryMemory.Start(Session);
+        Work work = QueryMemoryBudget.Start(Session);
         try
         {
-            IAsyncEnumerator<RecordBatch> batches = StreamAsync(new ScanSpec(), ReadsColumns ? [column] : null, new ScanCounters(), cancellationToken);
-            KeySource source = await MemoryKeySource.ReadAsync(batches, new ColumnFieldExpr(path), kind, Session, memory, cancellationToken).ConfigureAwait(false);
+            IAsyncEnumerator<RecordBatch> batches = StreamAsync(new ScanSpec().Under(work), ReadsColumns ? [column] : null, new ScanCounters(), cancellationToken);
+            KeySource source = await ResultKeySource.ReadAsync(batches, new ColumnFieldExpr(path), kind, Session, work, cancellationToken).ConfigureAwait(false);
             return new KeyCursor(source, distinct);
         }
         catch
         {
-            memory.Dispose();
+            work.Dispose();
             throw;
         }
     }
@@ -286,11 +283,11 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
                 return new Enumerator(source, spec, EmptyBatches.Instance, null);
             }
 
-            // An order the source does not arrive in is a sort of the rows kept, held whole: a question whose memory, made
-            // here when no question gave one, the rows are read under too.
+            // An order the source does not arrive in is a sort of the rows kept: a question whose work, begun here when no
+            // question gave one, the rows are read under too.
             bool sorts = spec.OrderPath is not null && !source.ArrivesInOrder(spec);
-            QueryMemory? memory = sorts && spec.Memory is null ? QueryMemory.Start(source.Session) : null;
-            ScanSpec read = memory is null ? spec : spec.Under(memory);
+            WorkOwner? owner = sorts && spec.Work is null ? new WorkOwner(QueryMemoryBudget.Start(source.Session)) : null;
+            ScanSpec read = owner is null ? spec : spec.Under(owner.Work);
             int[]? columns = source.ColumnsOf(read);
             IAsyncEnumerator<RecordBatch> stream = part is null
                 ? source.StreamAsync(read, columns, metrics, cancellationToken)
@@ -298,15 +295,14 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
 
             return spec.OrderPath is null ? new Enumerator(source, spec, stream, columns)
                 : !sorts ? new Enumerator(source, spec with { OrderPath = null, Descending = false }, stream, columns)
-                : new SortedEnumerator(source, read, stream, columns, owned: memory is not null, cancellationToken);
+                : new SortedEnumerator(source, read, stream, columns, owner, cancellationToken);
         }
     }
 
     /// <summary>
     /// The rows a spec keeps of the source, in the order of one of its columns, nulls last, ties in
     /// the source's order: sorted under the session's memory budget, in memory while it holds them, by
-    /// runs written to the scratch and merged back otherwise; delivered a batch at a time. A blocking
-    /// stage.
+    /// runs set aside and merged back otherwise; delivered a batch at a time. A blocking stage.
     /// </summary>
     private sealed class SortedEnumerator : IAsyncEnumerator<RecordBatch>
     {
@@ -314,25 +310,24 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
         private readonly ScanSpec _spec;
         private readonly Enumerator _kept;
         private readonly CancellationToken _cancellationToken;
-        private readonly QueryMemory? _memory;
 
-        // Whether the sort started its question, and gives its memory back.
-        private readonly bool _owned;
+        // The question the sort began, which ends with it; null for one that asks for the sort.
+        private readonly WorkOwner? _owner;
         private ExternalSort? _sort;
         private IAsyncEnumerator<RecordBatch>? _sorted;
+        private Work.Visit _away;
 
         /// <param name="source">The source sorted.</param>
         /// <param name="spec">The spec, of the question whose memory the rows were read under and are sorted under.</param>
         /// <param name="inner">The rows read.</param>
         /// <param name="columns">The columns the rows hold.</param>
-        /// <param name="owned">Whether the sort started its question, and gives its memory back.</param>
+        /// <param name="owner">The question the sort began, which ends with it; null for one that asks for the sort.</param>
         /// <param name="cancellationToken">Stops the sort.</param>
-        internal SortedEnumerator(StreamScanSource source, ScanSpec spec, IAsyncEnumerator<RecordBatch> inner, int[]? columns, bool owned, CancellationToken cancellationToken)
+        internal SortedEnumerator(StreamScanSource source, ScanSpec spec, IAsyncEnumerator<RecordBatch> inner, int[]? columns, WorkOwner? owner, CancellationToken cancellationToken)
         {
             _source = source;
             _spec = spec;
-            _memory = spec.Memory;
-            _owned = owned;
+            _owner = owner;
             _cancellationToken = cancellationToken;
             _kept = new Enumerator(source, spec with { OrderPath = null, Descending = false, Options = spec.Options with { Compact = true } }, inner, columns);
         }
@@ -342,6 +337,8 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
         [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
         public async ValueTask<bool> MoveNextAsync()
         {
+            _away.Dispose();
+            _away = default;
             if (_sorted is null)
             {
                 VortexSchema schema = _spec.Projection is { IsAll: false } mask ? ToolPaths.Project(_source.Schema, mask) : _source.Schema;
@@ -353,20 +350,24 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
                     delivered[c] = c;
                 }
 
-                _sort = new ExternalSort(session, schema, [new SortKey(new ColumnFieldExpr(_spec.OrderPath!), type, _spec.Descending)], delivered, _memory, GroupBatches.Rows);
+                _sort = new ExternalSort(session, schema, [new SortKey(new ColumnFieldExpr(_spec.OrderPath!), type, _spec.Descending)], delivered, _spec.Work!, GroupBatches.Rows);
                 while (await _kept.MoveNextAsync().ConfigureAwait(false))
                 {
                     await _sort.AddAsync(_kept.Current, _cancellationToken).ConfigureAwait(false);
                 }
 
-                _sorted = await _sort.SortedAsync(_cancellationToken).ConfigureAwait(false);
+                _sorted = _sort.SortedAsync(_cancellationToken);
             }
 
-            return await _sorted.MoveNextAsync().ConfigureAwait(false);
+            bool more = await _sorted.MoveNextAsync().ConfigureAwait(false);
+            _away = _owner?.Work.AtCaller() ?? default;
+            return more;
         }
 
         public async ValueTask DisposeAsync()
         {
+            _away.Dispose();
+            _away = default;
             if (_sorted is not null)
             {
                 await _sorted.DisposeAsync().ConfigureAwait(false);
@@ -378,10 +379,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
                 await _sort.DisposeAsync().ConfigureAwait(false);
             }
 
-            if (_owned)
-            {
-                _memory?.Dispose();
-            }
+            _owner?.Dispose();
         }
     }
 
@@ -452,9 +450,6 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
         private readonly IAsyncEnumerator<RecordBatch> _inner;
         private readonly FilterEvaluator? _filter;
 
-        // The memory of the question that reads another's batches; null when it reads its own.
-        private readonly QueryMemory? _asking;
-
         /// <summary>Per column delivered, its field in the stream's struct; null when the stream's struct is delivered as it is.</summary>
         private readonly int[]? _fields;
 
@@ -473,7 +468,6 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
 
             _spec = spec;
             _inner = inner;
-            _asking = source.AsksAnother ? spec.Memory : null;
             _filter = spec.Filter is { } filter ? new FilterEvaluator(filter) : null;
             if (spec.Projection is { IsAll: false } mask)
             {
@@ -494,7 +488,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
         [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
         public async ValueTask<bool> MoveNextAsync()
         {
-            while (await MoveInnerAsync().ConfigureAwait(false))
+            while (await _inner.MoveNextAsync().ConfigureAwait(false))
             {
                 RecordBatch batch = _inner.Current;
                 if (Past(batch.StartRow))
@@ -518,19 +512,6 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
             Scratch.Return(ref _states);
             Scratch.Return(ref _kept);
             return _inner.DisposeAsync();
-        }
-
-        /// <summary>The stream's next batch, the question that reads another's waiting on it outside its own work.</summary>
-        private ValueTask<bool> MoveInnerAsync()
-        {
-            ValueTask<bool> moving = _inner.MoveNextAsync();
-            return _asking is null || moving.IsCompleted ? moving : WaitedAsync(moving, _asking);
-
-            static async ValueTask<bool> WaitedAsync(ValueTask<bool> moving, QueryMemory asking)
-            {
-                using QueryMemory.Doing waiting = asking.Outside();
-                return await moving.ConfigureAwait(false);
-            }
         }
 
         /// <summary>Whether no row from <paramref name="start"/> on is one the spec asks for, so that the read stops.</summary>

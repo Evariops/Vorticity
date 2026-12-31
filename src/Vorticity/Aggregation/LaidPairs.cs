@@ -1,55 +1,53 @@
 using System;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Threading;
-using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
 
+/// <summary>A value a group met, of a distinct count.</summary>
+internal struct PairEntry<TValue>
+    where TValue : unmanaged
+{
+    /// <summary>The value.</summary>
+    internal TValue Value;
+
+    /// <summary>The group.</summary>
+    internal int Group;
+}
+
 /// <summary>
 /// The (group, value) pairs of a distinct count whose rows nearly all bring a new one, as the rows gave them: laid one after
 /// the other by part of their values' hash, a pair met twice laid twice, and made distinct a part at a time once every row is
-/// read (<see cref="CountAsync"/>), each part in a table a private cache holds.
+/// read (<see cref="PairSet{TValue}"/>), in a table a private cache holds.
 /// </summary>
 /// <remarks>
-/// <para>
-/// A table of the pairs (<see cref="DistinctPairs{TValue}"/>) past that cache waited on memory at every row, twice for a slot
-/// it doubled, and once more for each pair of each lane in the merge, which followed a group's pairs from one to the next: two
-/// million rows of five thousand groups took a lane 170 ms, and four lanes 140.
-/// </para>
-/// <para>
-/// A pair's part is its value's alone, not its group's: a value has one hash in every lane, where each lane numbers the
-/// groups its own way. A value many groups share lays them all in one part, which <see cref="Repeats"/> tells.
-/// </para>
+/// A table of the pairs past that cache waited on memory at every row, twice for a slot it doubled, and once more for each
+/// pair of each lane in the merge: two million rows of five thousand groups took a lane 170 ms, and four lanes 140. A pair's
+/// part is its value's alone, not its group's: a value has one hash in every lane, where each lane numbers the groups its own
+/// way.
 /// </remarks>
 internal sealed class LaidPairs<TValue>
     where TValue : unmanaged, IEquatable<TValue>
 {
-    /// <summary>The bits of a value's hash that name its part.</summary>
-    private const int PartBits = 7;
+    /// <summary>The bits of a value's hash that name its part: as many streams written side by side as the first level of cache holds with room to spare.</summary>
+    internal const int PartBits = 7;
 
-    /// <summary>The parts: as many streams written side by side as the first level of cache holds with room to spare.</summary>
+    /// <summary>The parts.</summary>
     internal const int Parts = 1 << PartBits;
 
-    // The pairs a part takes at a time, a chunk of a slab, and those of a slab: a part's pairs are copied nowhere as they grow.
-    private const int ChunkBits = 10;
+    // The pairs a part takes at a time, a chunk of a slab.
+    private const int ChunkBits = 9;
     private const int Chunk = 1 << ChunkBits;
-    private const int SlabBits = 17;
-    private const int Slab = 1 << SlabBits;
-
-    /// <summary>The rows a pair may bring on average, of which a table would keep one.</summary>
-    internal const int RowsPerPair = 4;
-
-    /// <summary>How many times the pairs of the average part the fullest may hold.</summary>
-    private const int Fullest = 4;
 
     private readonly TableArrays _account;
-    private Block<Entry>[] _slabs = [];
+
+    // A slab is a page of the memory the pairs are counted in, a power of two of them.
+    private readonly int _slabBits;
+    private Block<PairEntry<TValue>>[] _slabs = [];
     private int _slabCount;
 
     // Each part's last pair, its number in the slabs, -1 for none; and, by chunk, the last pair of the chunk its part filled
@@ -58,18 +56,13 @@ internal sealed class LaidPairs<TValue>
     private Block<int> _before;
     private int _chunks;
 
-    // The pairs at which the parts are looked at again (Repeats).
-    private long _judged;
-
-    // Whether each chunk's pairs are counted where the chunk before it was named (Unchain), then whether each slab's lie in the
-    // order of their groups, their number where its first chunks' were (Order): the parts are walked no more.
-    private bool _unchained;
-    private bool _ordered;
-
     /// <summary>No pair yet; the blocks grow under <paramref name="account"/>.</summary>
+    /// <exception cref="NoRoomException">There is no room for the first of them.</exception>
     internal LaidPairs(TableArrays account)
     {
         _account = account;
+        int page = account.Work?.PageBytes ?? MemoryEngine.LargestPage;
+        _slabBits = Math.Max(ChunkBits, BitOperations.Log2((uint)(page / Unsafe.SizeOf<PairEntry<TValue>>())));
         _last = account.Rent<int>(Parts, zeroed: false);
         _last.Fill(-1);
     }
@@ -78,20 +71,17 @@ internal sealed class LaidPairs<TValue>
     internal long Count { get; private set; }
 
     /// <summary>The bytes of the slabs and of the parts' chunks.</summary>
-    internal long Footprint => ((long)_slabCount * Slab * Unsafe.SizeOf<Entry>()) + ((long)(_last.Length + _before.Length) * sizeof(int));
+    internal long Footprint => ((long)_slabCount * Unsafe.SizeOf<PairEntry<TValue>>() << _slabBits) + ((long)(_last.Length + _before.Length) * sizeof(int));
 
-    /// <summary>The bytes <paramref name="pairs"/> pairs take laid, a chunk of each part's half empty.</summary>
-    internal static long BytesOf(long pairs) => (pairs + (Parts * Chunk / 2)) * Unsafe.SizeOf<Entry>();
+    /// <summary>The bytes <paramref name="pairs"/> pairs take laid, a chunk of each part's half empty, about.</summary>
+    internal static long BytesOf(long pairs) => (pairs + (Parts * Chunk)) * Unsafe.SizeOf<PairEntry<TValue>>();
 
-    /// <summary>The bytes the slabs would take more were <paramref name="more"/> pairs to come, every part starting a chunk at worst.</summary>
-    internal long GrowthFor(int more)
-    {
-        long chunks = _chunks + Parts + (((long)more + Chunk - 1) >> ChunkBits);
-        long slabs = (chunks + (Slab / Chunk) - 1) >> (SlabBits - ChunkBits);
-        return (Math.Max(0, slabs - _slabCount) * Slab * Unsafe.SizeOf<Entry>()) + TableGrowth.Of(_chunks, (int)(chunks - _chunks), _before.Length, _before.Length, sizeof(int));
-    }
+    /// <summary>The part of a value of hash <paramref name="hash"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int PartOf(ulong hash) => (int)(hash >> (64 - PartBits));
 
-    /// <summary>Lays the pairs (<c>groups[i]</c>, <c>values[i]</c>).</summary>
+    /// <summary>Lays the pairs (<c>groups[i]</c>, <c>values[i]</c>), by their values' hash.</summary>
+    /// <exception cref="NoRoomException">A chunk found no room: some of the pairs are laid, and laid again change nothing.</exception>
     internal void Add(ReadOnlySpan<int> groups, ReadOnlySpan<TValue> values)
     {
         values = values[..groups.Length];
@@ -99,30 +89,40 @@ internal sealed class LaidPairs<TValue>
         Span<int> last = _last.AsSpan(0, Parts);
         for (int i = 0; i < groups.Length; i++)
         {
-            Lay(last, groups[i], values[i], seeds);
+            TValue value = values[i];
+            (ulong low, ulong high) = KeyWords.Of(value);
+            Lay(last, PartOf(KeyHash.SeededPair(low, high, 0, in seeds)), groups[i], value);
         }
-
-        Count += groups.Length;
     }
 
     /// <summary>Lays <paramref name="values"/>, all of <paramref name="group"/>.</summary>
+    /// <exception cref="NoRoomException">As <see cref="Add(ReadOnlySpan{int}, ReadOnlySpan{TValue})"/>.</exception>
     internal void Add(int group, ReadOnlySpan<TValue> values)
     {
         KeyHash.PairSeeds seeds = KeyHash.Seeds;
         Span<int> last = _last.AsSpan(0, Parts);
         foreach (TValue value in values)
         {
-            Lay(last, group, value, seeds);
+            (ulong low, ulong high) = KeyWords.Of(value);
+            Lay(last, PartOf(KeyHash.SeededPair(low, high, 0, in seeds)), group, value);
         }
+    }
 
-        Count += values.Length;
+    /// <summary>Lays the pairs (<c>groups[i]</c>, <c>values[i]</c>), the part of each value among <paramref name="parts"/> by its number: a text's.</summary>
+    /// <exception cref="NoRoomException">As <see cref="Add(ReadOnlySpan{int}, ReadOnlySpan{TValue})"/>.</exception>
+    internal void Add(ReadOnlySpan<int> groups, ReadOnlySpan<int> values, ReadOnlySpan<byte> parts)
+    {
+        values = values[..groups.Length];
+        Span<int> last = _last.AsSpan(0, Parts);
+        for (int i = 0; i < groups.Length; i++)
+        {
+            Lay(last, parts[values[i]], groups[i], Unsafe.BitCast<int, TValue>(values[i]));
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Lay(Span<int> last, int group, TValue value, in KeyHash.PairSeeds seeds)
+    private void Lay(Span<int> last, int part, int group, TValue value)
     {
-        (ulong low, ulong high) = KeyWords.Of(value);
-        int part = (int)(KeyHash.SeededPair(low, high, 0, seeds) >> (64 - PartBits));
         ref int lastOf = ref Unsafe.Add(ref MemoryMarshal.GetReference(last), part);
         int at = lastOf + 1;
         if ((at & (Chunk - 1)) == 0)
@@ -134,596 +134,328 @@ internal sealed class LaidPairs<TValue>
         lastOf = at;
 
         // Within its slab whatever the number, a slab whole.
-        Unsafe.Add(ref _slabs[at >> SlabBits].GetReference(), at & (Slab - 1)) = new Entry { Value = value, Group = group };
+        Unsafe.Add(ref _slabs[at >> _slabBits].GetReference(), at & ((1 << _slabBits) - 1)) = new PairEntry<TValue> { Value = value, Group = group };
+        Count++;
     }
 
     /// <summary>The first pair of a new chunk, <paramref name="part"/>'s next.</summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
     private int NewChunk(int part)
     {
-        int first = checked(_chunks * Chunk);
-        if (first >> SlabBits == _slabCount)
+        int first = checked(_chunks << ChunkBits);
+        if (_chunks == _before.Length)
+        {
+            TableArrays.Resize(_account, ref _before, Math.Max(Parts, 2 * _before.Length));
+        }
+
+        if (first >> _slabBits == _slabCount)
         {
             if (_slabCount == _slabs.Length)
             {
                 Array.Resize(ref _slabs, Math.Max(4, 2 * _slabCount));
             }
 
-            _slabs[_slabCount] = _account.Rent<Entry>(Slab, zeroed: false);
+            _slabs[_slabCount] = _account.Rent<PairEntry<TValue>>(1 << _slabBits, zeroed: false);
             _slabCount++;
-        }
-
-        if (_chunks == _before.Length)
-        {
-            TableArrays.Resize(_account, ref _before, Math.Max(Slab / Chunk, 2 * _chunks));
         }
 
         _before[_chunks++] = _last[part];
         return first;
     }
 
-    /// <summary>
-    /// The pairs of <paramref name="other"/>, another lane's, held here from now on, its group <c>g</c> as <c>map[g]</c>: its
-    /// slabs change hands, copied nowhere, and it holds none. A value has one part in every lane, whose chunks follow.
-    /// </summary>
-    internal void Take(LaidPairs<TValue> other, ReadOnlySpan<int> map)
+    /// <summary>The pairs of part <paramref name="part"/>, a chunk at a time, the last ones first.</summary>
+    internal Walk Of(int part) => new Walk(this, _last[part]);
+
+    /// <summary>The pairs of a part, a run of them at a time.</summary>
+    internal ref struct Walk(LaidPairs<TValue> of, int last)
     {
-        ThrowIfUnchained();
-        other.ThrowIfUnchained();
+        private int _last = last;
 
-        // Past the slabs there are: the chunks the last of them has left hold nothing.
-        int past = _slabCount * (Slab / Chunk);
-        int chunks = past + other._chunks;
-        int shift = checked(chunks * Chunk) - (other._chunks * Chunk);
-        if (chunks > _before.Length)
+        /// <summary>The next run; false past the last.</summary>
+        internal bool Next(out ReadOnlySpan<PairEntry<TValue>> run)
         {
-            TableArrays.Resize(_account, ref _before, Math.Max(chunks, 2 * _chunks));
-        }
+            if (_last < 0)
+            {
+                run = default;
+                return false;
+            }
 
-        _before.AsSpan(_chunks, chunks - _chunks).Clear();
+            int first = _last & -Chunk;
+            run = of._slabs[first >> of._slabBits].AsSpan(first & ((1 << of._slabBits) - 1), _last - first + 1);
+            _last = of._before[first >> ChunkBits];
+            return true;
+        }
+    }
+
+    /// <summary>The first part <paramref name="share"/> holds, and the one past the last: parts are cut no finer.</summary>
+    internal static (int From, int To) PartsOf(HashShare share)
+    {
+        int bits = PartBits - share.Bits;
+        return bits >= 0 ? ((int)share.Prefix << bits, ((int)share.Prefix + 1) << bits) : ((int)(share.Prefix >> -bits), (int)(share.Prefix >> -bits) + 1);
+    }
+
+    /// <summary>Gives each group the number <paramref name="numbers"/> has for it.</summary>
+    internal void Renumber(ReadOnlySpan<int> numbers)
+    {
         for (int part = 0; part < Parts; part++)
         {
-            int at = other._last[part];
-            if (at < 0)
+            Walk walk = Of(part);
+            while (walk.Next(out ReadOnlySpan<PairEntry<TValue>> run))
             {
-                continue;
-            }
-
-            int last = at + shift;
-            while (at >= 0)
-            {
-                foreach (ref Entry entry in other.ChunkAt(at))
+                foreach (ref readonly PairEntry<TValue> pair in run)
                 {
-                    entry.Group = map[entry.Group];
-                }
-
-                int before = other._before[at >> ChunkBits];
-                _before[(at + shift) >> ChunkBits] = before < 0 ? _last[part] : before + shift;
-                at = before;
-            }
-
-            _last[part] = last;
-        }
-
-        if (_slabCount + other._slabCount > _slabs.Length)
-        {
-            Array.Resize(ref _slabs, Math.Max(4, Math.Max(2 * _slabCount, _slabCount + other._slabCount)));
-        }
-
-        for (int slab = 0; slab < other._slabCount; slab++)
-        {
-            other._account.Hand(other._slabs[slab], _account);
-            _slabs[_slabCount++] = other._slabs[slab];
-        }
-
-        _chunks = chunks;
-        Count += other.Count;
-        other._slabs = [];
-        other._slabCount = 0;
-        other._chunks = 0;
-        other._last.Fill(-1);
-        other.Count = 0;
-    }
-
-    /// <summary>
-    /// The pairs handed to <paramref name="other"/>, group <c>g</c> as <c>map[g]</c> unless it is empty, and each value, an
-    /// integer <c>v</c>, as <c>numbers[v]</c>: a slab at a time, given back once read. None is left here.
-    /// </summary>
-    internal void Drain(LaidPairs<TValue> other, ReadOnlySpan<int> map, ReadOnlySpan<int> numbers)
-    {
-        Unchain();
-        KeyHash.PairSeeds seeds = KeyHash.Seeds;
-        Span<int> last = other._last.AsSpan(0, Parts);
-        for (int slab = 0; slab < _slabCount; slab++)
-        {
-            foreach (ref readonly Entry entry in Packed(slab))
-            {
-                int group = map.IsEmpty ? entry.Group : map[entry.Group];
-                other.Lay(last, group, IntegerValues.Of<TValue>(numbers[(int)IntegerValues.AsLong(entry.Value)]), seeds);
-            }
-
-            _account.Return(_slabs[slab]);
-            _slabs[slab] = default;
-        }
-
-        other.Count += Count;
-        _slabCount = 0;
-        Release();
-    }
-
-    /// <summary>
-    /// The pairs of each slab in the order of their groups, where they lie, each held once there: what a walk of one group's
-    /// reads (<see cref="From"/>). Nothing is taken for it, as what gives a lane's memory back to its query is written so. No
-    /// pair is laid after, nor counted by parts.
-    /// </summary>
-    internal void Order()
-    {
-        if (_ordered)
-        {
-            return;
-        }
-
-        Unchain();
-        _ordered = true;
-        long count = 0;
-        for (int slab = 0; slab < _slabCount; slab++)
-        {
-            Span<Entry> entries = Packed(slab);
-            entries.Sort(default(ByGroup));
-            int kept = Math.Min(1, entries.Length);
-            for (int i = 1; i < entries.Length; i++)
-            {
-                if (entries[i].Group != entries[kept - 1].Group || !entries[i].Value.Equals(entries[kept - 1].Value))
-                {
-                    entries[kept++] = entries[i];
+                    Unsafe.AsRef(in pair).Group = numbers[pair.Group];
                 }
             }
-
-            // Where the slab's first chunks, read above, had theirs.
-            _before[slab] = kept;
-            count += kept;
-        }
-
-        Count = count;
-    }
-
-    /// <summary>The slabs, each in the order of its groups (<see cref="Order"/>).</summary>
-    internal int Slabs => _slabCount;
-
-    /// <summary>The pairs of <paramref name="slab"/> from the first of <paramref name="group"/>, or of the group that would follow it.</summary>
-    internal ReadOnlySpan<Entry> From(int slab, int group)
-    {
-        ReadOnlySpan<Entry> entries = _slabs[slab].AsSpan(0, _before[slab]);
-        int low = 0;
-        int high = entries.Length;
-        while (low < high)
-        {
-            int middle = (low + high) >> 1;
-            if (entries[middle].Group < group)
-            {
-                low = middle + 1;
-            }
-            else
-            {
-                high = middle;
-            }
-        }
-
-        return entries[low..];
-    }
-
-    /// <summary>Each chunk's pairs counted where the chunk before it was named, 0 for one that holds none: the parts are walked no more, but the slabs.</summary>
-    private void Unchain()
-    {
-        if (_unchained)
-        {
-            return;
-        }
-
-        _unchained = true;
-        for (int part = 0; part < Parts; part++)
-        {
-            int at = _last[part];
-            while (at >= 0)
-            {
-                int before = _before[at >> ChunkBits];
-                _before[at >> ChunkBits] = (at & (Chunk - 1)) + 1;
-                at = before;
-            }
         }
     }
 
-    private void ThrowIfUnchained()
-    {
-        if (_unchained)
-        {
-            throw new InvalidOperationException("Pairs laid are read by parts before they are put in the order of their groups.");
-        }
-    }
-
-    /// <summary>The pairs of <paramref name="slab"/> one after the other, from its start, its chunks closed up.</summary>
-    private Span<Entry> Packed(int slab)
-    {
-        Span<Entry> entries = _slabs[slab].AsSpan(0, Slab);
-        int held = 0;
-        for (int chunk = slab * (Slab / Chunk); chunk < Math.Min(_chunks, (slab + 1) * (Slab / Chunk)); chunk++)
-        {
-            int count = _before[chunk];
-            int start = (chunk * Chunk) & (Slab - 1);
-            if (start > held)
-            {
-                entries.Slice(start, count).CopyTo(entries[held..]);
-            }
-
-            held += count;
-        }
-
-        return entries[..held];
-    }
-
-    /// <summary>The bytes of the slots and of the pairs of the table that makes those of <paramref name="part"/>, in every one of <paramref name="lanes"/>, distinct.</summary>
-    private static long BytesOf(ReadOnlySpan<LaidPairs<TValue>> lanes, int part)
-    {
-        long laid = 0;
-        foreach (LaidPairs<TValue> lane in lanes)
-        {
-            laid += lane.SizeOf(part);
-        }
-
-        return laid == 0 ? 0 : ((long)SlotsFor(laid) * sizeof(uint)) + (laid * Unsafe.SizeOf<Entry>());
-    }
-
-    /// <summary>The slots of a table of <paramref name="laid"/> pairs, twice as many were they all distinct: it never grows.</summary>
-    private static int SlotsFor(long laid) => checked((int)BitOperations.RoundUpToPowerOf2((ulong)Math.Max(64, 2 * laid)));
-
-    /// <summary>The pairs of <paramref name="part"/>, those met twice counted twice.</summary>
-    private int SizeOf(int part)
-    {
-        ThrowIfUnchained();
-        int size = 0;
-        for (int at = _last[part]; at >= 0; at = _before[at >> ChunkBits])
-        {
-            size += (at & (Chunk - 1)) + 1;
-        }
-
-        return size;
-    }
-
-    /// <summary>The pairs of the chunk whose last is <paramref name="at"/>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private Span<Entry> ChunkAt(int at) => _slabs[at >> SlabBits].AsSpan(at & (Slab - 1) & ~(Chunk - 1), (at & (Chunk - 1)) + 1);
-
-    /// <summary>
-    /// Whether the pairs are better held each once: the average part holds one pair <see cref="RowsPerPair"/> times or more, or
-    /// values that many groups share leave one part <see cref="Fullest"/> times the average's. Asked again each time the pairs
-    /// have doubled, for a hundredth of what laying them took; false in between.
-    /// </summary>
+    /// <summary>Whether the pairs come back several times each, by those of the fullest part: a table would hold far fewer.</summary>
     internal bool Repeats()
     {
-        if (Count < _judged)
-        {
-            return false;
-        }
-
-        _judged = 2 * Count;
-        long average = Count / Parts;
-        int nearest = 0;
-        long apart = long.MaxValue;
+        int fullest = 0;
+        long most = 0;
         for (int part = 0; part < Parts; part++)
         {
-            long size = SizeOf(part);
-            if (size > Fullest * Math.Max(average, Chunk))
-            {
-                return true;
-            }
-
-            if (Math.Abs(size - average) < apart)
-            {
-                apart = Math.Abs(size - average);
-                nearest = part;
-            }
+            long held = CountOf(part);
+            (fullest, most) = held > most ? (part, held) : (fullest, most);
         }
 
-        // The nearest part holds twice the average's pairs at most, one part holding no more than the average: the same room in
-        // every process, whose seeds draw the parts, so that a query's counted work does not hang on them.
-        return (long)Distinct([this], maps: null, nearest, counts: default, _account, room: checked((int)(2 * average))) * RowsPerPair < SizeOf(nearest);
+        PairSet<TValue> distinct = new PairSet<TValue>(TableArrays.Uncounted);
+        Walk walk = Of(fullest);
+        while (walk.Next(out ReadOnlySpan<PairEntry<TValue>> run))
+        {
+            distinct.Add(run);
+        }
+
+        bool repeats = (long)distinct.Count * RowsPerPair < most;
+        distinct.Release();
+        return repeats;
     }
 
-    /// <summary>Every pair handed to <paramref name="table"/>, which counts each new one at its group in <paramref name="counts"/>.</summary>
-    internal void Into(DistinctPairs<TValue> table, Span<long> counts)
+    /// <summary>The rows a pair may bring on average, of which a table would keep one.</summary>
+    private const int RowsPerPair = 4;
+
+    /// <summary>The pairs of part <paramref name="part"/>.</summary>
+    internal int CountOf(int part)
     {
-        ThrowIfUnchained();
-        for (int part = 0; part < Parts; part++)
+        int count = 0;
+        Walk walk = Of(part);
+        while (walk.Next(out ReadOnlySpan<PairEntry<TValue>> run))
         {
-            for (int at = _last[part]; at >= 0; at = _before[at >> ChunkBits])
-            {
-                foreach (ref readonly Entry entry in ChunkAt(at))
-                {
-                    if (table.Add(entry.Group, entry.Value))
-                    {
-                        counts[entry.Group]++;
-                    }
-                }
-            }
+            count += run.Length;
         }
+
+        return count;
     }
 
     /// <summary>
-    /// Keeps the pairs of <paramref name="groups"/> alone, group <c>groups[i]</c> becoming group <c>i</c>, of
-    /// <paramref name="count"/> groups there are.
+    /// The values of the parts <paramref name="share"/> holds, group after group, into <paramref name="values"/>; those of group
+    /// <c>g</c> of <paramref name="groups"/> from <c>starts[g]</c> to <c>starts[g + 1]</c>.
     /// </summary>
-    internal void Keep(ReadOnlySpan<int> groups, int count)
+    internal void Order(HashShare share, int groups, ref ScratchBlock<TValue> values, ref ScratchBlock<int> starts)
     {
-        ThrowIfUnchained();
-        Block<int> numbers = _account.Rent<int>(Math.Max(1, count), zeroed: false);
-        numbers.Fill(-1);
-        for (int i = 0; i < groups.Length; i++)
+        (int from, int to) = PartsOf(share);
+        Scratch.Grow(ref starts, groups + 1);
+        Span<int> at = starts.AsSpan(0, groups + 1);
+        at.Clear();
+        int count = 0;
+        for (int part = from; part < to; part++)
         {
-            numbers[groups[i]] = i;
-        }
-
-        LaidPairs<TValue> kept = new LaidPairs<TValue>(_account);
-        for (int part = 0; part < Parts; part++)
-        {
-            for (int at = _last[part]; at >= 0; at = _before[at >> ChunkBits])
+            Walk walk = Of(part);
+            while (walk.Next(out ReadOnlySpan<PairEntry<TValue>> run))
             {
-                foreach (ref readonly Entry entry in ChunkAt(at))
+                foreach (ref readonly PairEntry<TValue> pair in run)
                 {
-                    int number = numbers[entry.Group];
-                    if (number >= 0)
-                    {
-                        kept.Add(number, new ReadOnlySpan<TValue>(in entry.Value));
-                    }
+                    at[pair.Group]++;
                 }
+
+                count += run.Length;
             }
         }
 
-        _account.Return(numbers);
-        Release();
-        (_slabs, _slabCount, _last, _before, _chunks, Count) = (kept._slabs, kept._slabCount, kept._last, kept._before, kept._chunks, kept.Count);
+        // Where each group ends, which its values then fill backwards to where it starts.
+        int sum = 0;
+        foreach (ref int group in at)
+        {
+            group = sum += group;
+        }
+
+        Scratch.Grow(ref values, Math.Max(1, count));
+        Span<TValue> into = values.AsSpan(0, count);
+        for (int part = from; part < to; part++)
+        {
+            Walk walk = Of(part);
+            while (walk.Next(out ReadOnlySpan<PairEntry<TValue>> run))
+            {
+                foreach (ref readonly PairEntry<TValue> pair in run)
+                {
+                    into[--at[pair.Group]] = pair.Value;
+                }
+            }
+        }
     }
 
-    /// <summary>Gives the blocks back to their account: the pairs are let go, and read no more.</summary>
+    /// <summary>Gives every block back.</summary>
     internal void Release()
     {
-        foreach (Block<Entry> slab in _slabs.AsSpan(0, _slabCount))
+        for (int slab = 0; slab < _slabCount; slab++)
         {
-            _account.Return(slab);
+            _account.Return(_slabs[slab]);
         }
 
         _account.Return(_last);
         _account.Return(_before);
-        _slabs = [];
-        _slabCount = 0;
-        _last = default;
-        _before = default;
-        _chunks = 0;
-        Count = 0;
+        (_slabs, _slabCount, _chunks, _last, _before, Count) = ([], 0, 0, default, default, 0);
+    }
+}
+
+/// <summary>
+/// The (group, value) pairs of one share of the values, each once, whichever lane met it: a table that is counted
+/// (<see cref="CountInto"/>), then emptied for the next share.
+/// </summary>
+/// <remarks>
+/// The pairs lie one after the other, and a slot holds a pair's number and some bits of its hash: a table of a hundred
+/// thousand pairs keeps its slots in a private cache, where slots that held the pairs did not.
+/// </remarks>
+internal sealed class PairSet<TValue>(TableArrays account)
+    where TValue : unmanaged, IEquatable<TValue>
+{
+    private const int FirstPairs = 512;
+
+    // The pairs, and where each hashes: a power of two of slots, twice the pairs there is room for, each a pair's number less
+    // one, the bits above it those of the pair's hash below its home; 0 for none.
+    private Block<PairEntry<TValue>> _pairs;
+    private Block<uint> _slots;
+    private int _count;
+
+    /// <summary>The pairs.</summary>
+    internal int Count => _count;
+
+    /// <summary>The bytes it holds.</summary>
+    internal long Footprint => ((long)_pairs.Length * Unsafe.SizeOf<PairEntry<TValue>>()) + ((long)_slots.Length * sizeof(uint));
+
+    /// <summary>Room for <paramref name="pairs"/> pairs in all.</summary>
+    /// <exception cref="NoRoomException">There is none: the pairs are as they were.</exception>
+    internal void Reserve(int pairs)
+    {
+        int room = _slots.Length / 2;
+        if (pairs <= room)
+        {
+            return;
+        }
+
+        room = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(FirstPairs, pairs));
+        account.Ahead(Blocks.BytesFor<PairEntry<TValue>>(room) + Blocks.BytesFor<uint>(2 * room));
+        Block<PairEntry<TValue>> grown = account.Rent<PairEntry<TValue>>(room, zeroed: false);
+        Block<uint> slots = account.Rent<uint>(2 * room, zeroed: true);
+        _pairs.AsSpan(0, _count).CopyTo(grown);
+        account.Return(_pairs);
+        account.Return(_slots);
+        (_pairs, _slots) = (grown, slots);
+        int mask = slots.Length - 1;
+        int bits = BitOperations.Log2((uint)slots.Length);
+        for (int number = 0; number < _count; number++)
+        {
+            uint hash = HashOf(grown[number].Group, grown[number].Value);
+            int at = (int)(hash >> (32 - bits));
+            while (slots[at] != 0)
+            {
+                at = (at + 1) & mask;
+            }
+
+            slots[at] = (hash << bits) | (uint)(number + 1);
+        }
     }
 
-    /// <summary>
-    /// The distinct pairs of <paramref name="part"/> in every one of <paramref name="lanes"/>, group <c>g</c> of
-    /// <c>lanes[p]</c> read as <c>maps[p][g]</c>, or as itself with none: each new one counted at its group in
-    /// <paramref name="counts"/>, unless it is empty, through a table that lives as long as the call, with room for
-    /// <paramref name="room"/> pairs at least.
-    /// </summary>
-    /// <returns>The distinct pairs of the part.</returns>
-    private static int Distinct(ReadOnlySpan<LaidPairs<TValue>> lanes, int[][]? maps, int part, Span<long> counts, TableArrays account, int room = 0)
+    /// <summary>Adds the pairs of <paramref name="run"/>, each group as <paramref name="map"/> has it; as it is without one.</summary>
+    /// <exception cref="NoRoomException">The table is to double, and has no room to: what was added stays.</exception>
+    internal void Add(ReadOnlySpan<PairEntry<TValue>> run, ReadOnlySpan<int> map = default)
     {
-        long laid = 0;
-        foreach (LaidPairs<TValue> lane in lanes)
+        foreach (ref readonly PairEntry<TValue> pair in run)
         {
-            laid += lane.SizeOf(part);
+            Insert(map.IsEmpty ? pair.Group : map[pair.Group], pair.Value);
+        }
+    }
+
+    /// <summary>Adds <paramref name="values"/> to <paramref name="group"/>.</summary>
+    /// <exception cref="NoRoomException">As <see cref="Add(ReadOnlySpan{PairEntry{TValue}}, ReadOnlySpan{int})"/>.</exception>
+    internal void Add(int group, ReadOnlySpan<TValue> values)
+    {
+        foreach (TValue value in values)
+        {
+            Insert(group, value);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Insert(int group, TValue value)
+    {
+        if (_count * 2 >= _slots.Length)
+        {
+            Reserve(Math.Max(FirstPairs, 2 * _count));
         }
 
-        if (laid == 0)
+        // A slot is below their number, a power of two, and a pair's number below theirs.
+        ref uint slots = ref _slots.GetReference();
+        ref PairEntry<TValue> pairs = ref _pairs.GetReference();
+        uint mask = (uint)_slots.Length - 1;
+        int bits = BitOperations.Log2((uint)_slots.Length);
+        uint hash = HashOf(group, value);
+        uint tag = hash << bits;
+        uint at = hash >> (32 - bits);
+        while (true)
         {
-            return 0;
-        }
-
-        laid = Math.Max(laid, room);
-
-        // A slot: the bits of the pair's hash below its home, over its number among those kept, plus one; 0 for none.
-        int length = SlotsFor(laid);
-        int bits = BitOperations.Log2((uint)length);
-        uint mask = (uint)length - 1;
-        Block<uint> slots = default;
-        Block<Entry> kept = default;
-        int count = 0;
-        try
-        {
-            slots = account.Rent<uint>(length, zeroed: true);
-            kept = account.Rent<Entry>((int)laid, zeroed: false);
-
-            // A slot's number is masked by their length, and no more pairs are kept than are laid.
-            ref uint first = ref slots.GetReference();
-            ref Entry known = ref kept.GetReference();
-            for (int p = 0; p < lanes.Length; p++)
+            ref uint slot = ref Unsafe.Add(ref slots, at);
+            if (slot == 0)
             {
-                LaidPairs<TValue> lane = lanes[p];
-                ReadOnlySpan<int> map = maps is null ? default : maps[p];
-                for (int at = lane._last[part]; at >= 0; at = lane._before[at >> ChunkBits])
+                Unsafe.Add(ref pairs, _count) = new PairEntry<TValue> { Value = value, Group = group };
+                slot = tag | (uint)++_count;
+                return;
+            }
+
+            if ((slot & ~mask) == tag)
+            {
+                ref readonly PairEntry<TValue> seen = ref Unsafe.Add(ref pairs, (slot & mask) - 1);
+                if (seen.Group == group && seen.Value.Equals(value))
                 {
-                    foreach (ref readonly Entry entry in lane.ChunkAt(at))
-                    {
-                        int group = maps is null ? entry.Group : map[entry.Group];
-                        uint top = (uint)(DistinctPairs<TValue>.Spread(group, entry.Value) >> 32);
-                        uint tag = top << bits;
-                        uint slot = top >> (32 - bits);
-                        while (true)
-                        {
-                            uint seen = Unsafe.Add(ref first, slot);
-                            if (seen == 0)
-                            {
-                                Unsafe.Add(ref known, count) = new Entry { Value = entry.Value, Group = group };
-                                Unsafe.Add(ref first, slot) = tag | (uint)++count;
-                                if (!counts.IsEmpty)
-                                {
-                                    counts[group]++;
-                                }
-
-                                break;
-                            }
-
-                            if ((seen & ~mask) == tag)
-                            {
-                                ref readonly Entry same = ref Unsafe.Add(ref known, (seen & mask) - 1);
-                                if (same.Group == group && same.Value.Equals(entry.Value))
-                                {
-                                    break;
-                                }
-                            }
-
-                            slot = (slot + 1) & mask;
-                        }
-                    }
+                    return;
                 }
             }
 
-            return count;
-        }
-        finally
-        {
-            account.Return(slots);
-            account.Return(kept);
+            at = (at + 1) & mask;
         }
     }
 
-    /// <summary>
-    /// The distinct pairs of every lane counted by group into <paramref name="counts"/>, a part at a time on each lane of
-    /// <paramref name="degree"/>. Group <c>g</c> of <c>all[p]</c> is group <c>maps[p][g]</c>, and value <c>v</c>, an integer,
-    /// is value <c>numbers[p][v]</c> when <paramref name="numbers"/> is given. A lane that holds its pairs another way lays
-    /// them first, and so does one whose values take new numbers, their parts with them. Every lane's pairs are let go here.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// A part is counted once its query's turn came to take the bytes of its table, a hundredth of the pairs': the lanes' pairs
-    /// are all in memory, which no part makes smaller, and one refused would fail the query for want of the last of them.
-    /// </para>
-    /// <para>
-    /// A group's values are in every part, so that each worker counts in a block of its own, the workers' summed at the end;
-    /// one worker alone counts where the slot keeps its counts.
-    /// </para>
-    /// </remarks>
-    internal static async Task CountAsync(
-        DistinctPairs<TValue>[] all, int[][]? numbers, int[][] maps, int groups, Execution.Spread degree, QueryMemory? memory, Block<long> counts,
-        CancellationToken cancellationToken)
+    // The pair's hash, not its value's, whose first bits every pair of the share has.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint HashOf(int group, TValue value) => (uint)(DistinctPairs<TValue>.Spread(group, value) >> 32);
+
+    /// <summary>Counts the pairs, each at its group in <paramref name="counts"/>, and forgets them.</summary>
+    internal void CountInto(Span<long> counts)
     {
-        // A lane that lays its pairs gives back what held them as it goes, and is not refused in the middle.
-        TableArrays tables = TableArrays.OfParts(memory);
-        tables.Overdraws = true;
-        LaidPairs<TValue>[] lanes = new LaidPairs<TValue>[all.Length];
-        bool[] own = new bool[all.Length];
-        ConcurrentBag<Block<long>> counted = [];
-        try
+        foreach (ref readonly PairEntry<TValue> pair in _pairs.AsSpan(0, _count))
         {
-            await SideBySide.RunAsync(
-                all.Length,
-                p =>
-                {
-                    DistinctPairs<TValue> lane = all[p];
-                    if (lane.Laid is { } laid && numbers is null)
-                    {
-                        lanes[p] = laid;
-                        return;
-                    }
-
-                    own[p] = true;
-                    LaidPairs<TValue> into = lanes[p] = new LaidPairs<TValue>(tables);
-                    if (lane.Laid is { } renumbered)
-                    {
-                        renumbered.Drain(into, map: default, numbers![p]);
-                        lane.Release();
-                        return;
-                    }
-
-                    DistinctPairs<TValue>.Walk walk = lane.All();
-                    while (walk.Next(out int group, out TValue value))
-                    {
-                        TValue number = numbers is null ? value : IntegerValues.Of<TValue>(numbers[p][(int)IntegerValues.AsLong(value)]);
-                        into.Add(group, new ReadOnlySpan<TValue>(in number));
-                    }
-
-                    lane.Release();
-                },
-                degree,
-                cancellationToken).ConfigureAwait(false);
-            counts.AsSpan(0, groups).Clear();
-            await PairedParts.InTurnAsync(
-                Parts,
-                part => BytesOf(lanes, part),
-                (part, account) =>
-                {
-                    if (degree.Degree <= 1)
-                    {
-                        Distinct(lanes, maps, part, counts.AsSpan(0, groups), account);
-                        return;
-                    }
-
-                    if (!counted.TryTake(out Block<long> count))
-                    {
-                        count = tables.Rent<long>(groups, zeroed: true);
-                    }
-
-                    try
-                    {
-                        Distinct(lanes, maps, part, count.AsSpan(0, groups), account);
-                    }
-                    finally
-                    {
-                        counted.Add(count);
-                    }
-                },
-                degree,
-                memory,
-                cancellationToken).ConfigureAwait(false);
-            foreach (Block<long> count in counted)
-            {
-                for (int group = 0; group < groups; group++)
-                {
-                    counts[group] += count[group];
-                }
-            }
+            counts[pair.Group]++;
         }
-        finally
-        {
-            foreach (Block<long> count in counted)
-            {
-                tables.Return(count);
-            }
 
-            for (int p = 0; p < lanes.Length; p++)
-            {
-                if (own[p])
-                {
-                    lanes[p]?.Release();
-                }
-            }
+        Clear();
+    }
+
+    /// <summary>Forgets the pairs, uncounted, its room kept.</summary>
+    internal void Clear()
+    {
+        if (_count > 0)
+        {
+            _slots.Clear();
+            _count = 0;
         }
     }
 
-    /// <summary>A value and the group that saw it, as close together as their bytes let them.</summary>
-    [StructLayout(LayoutKind.Sequential, Pack = sizeof(int))]
-    internal struct Entry
+    /// <summary>Gives its blocks back.</summary>
+    internal void Release()
     {
-        public TValue Value;
-        public int Group;
-    }
-
-    /// <summary>The pairs by their groups, those of one group by the words of their values: a pair met twice follows itself.</summary>
-    private readonly struct ByGroup : IComparer<Entry>
-    {
-        public int Compare(Entry x, Entry y)
-        {
-            if (x.Group != y.Group)
-            {
-                return x.Group < y.Group ? -1 : 1;
-            }
-
-            (ulong low, ulong high) = KeyWords.Of(x.Value);
-            (ulong otherLow, ulong otherHigh) = KeyWords.Of(y.Value);
-            int order = high.CompareTo(otherHigh);
-            return order != 0 ? order : low.CompareTo(otherLow);
-        }
+        account.Return(_pairs);
+        account.Return(_slots);
+        (_pairs, _slots, _count) = (default, default, 0);
     }
 }

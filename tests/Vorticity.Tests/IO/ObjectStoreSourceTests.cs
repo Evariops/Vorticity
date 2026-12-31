@@ -27,7 +27,7 @@ public sealed class ObjectStoreSourceTests
         await store.PutAsync("big", PipeReader.Create(new ReadOnlySequence<byte>(content)), Length, PutCondition.None, TestContext.Current.CancellationToken);
 
         await using ObjectStoreSource source = new ObjectStoreSource(store, "big", Length);
-        CountedAccount account = new CountedAccount(MemoryAccount.Caller);
+        TestAccount account = new TestAccount();
         using (SegmentRequestSet requests = new SegmentRequestSet { Account = account })
         {
             requests.Add(new SegmentSpec(0, Length, 0, 0, 0));

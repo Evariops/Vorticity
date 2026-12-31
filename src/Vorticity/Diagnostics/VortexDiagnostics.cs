@@ -185,10 +185,10 @@ internal static class VortexTelemetry
         "vortex.memory.limit", static () => QueryMemoryBudget.ProcessLimit(), "By", "The limit the process is held to.");
 
     private static readonly ObservableGauge<long> MemoryCeiling = Meter.CreateObservableGauge(
-        "vortex.memory.ceiling", static () => QueryMemoryBudget.Process.CeilingBytes, "By", "What the reservations of questions and jobs may reach now.");
+        "vortex.memory.ceiling", static () => QueryMemoryBudget.Process.CeilingBytes, "By", "What the questions and the jobs may hold together now.");
 
     private static readonly ObservableGauge<long> MemoryReserved = Meter.CreateObservableGauge(
-        "vortex.memory.reserved", static () => QueryMemoryBudget.Process.ReservedBytes, "By", "What the questions and the jobs reserved.");
+        "vortex.memory.reserved", static () => QueryMemoryBudget.Process.ReservedBytes, "By", "What the questions and the jobs hold.");
 
     private static readonly ObservableGauge<long> MemoryRented = Meter.CreateObservableGauge(
         "vortex.memory.rented", static () => MemoryReport.RentedNow(), "By", "The bytes of the blocks in use.");
@@ -213,7 +213,7 @@ internal static class VortexTelemetry
         "vortex.memory.collections_asked", static () => QueryMemoryBudget.CollectionsAsked, "{collection}", "Full collections the library asked for: to give its work room, or to hand back the heap of a process at rest.");
 
     private static readonly ObservableCounter<long> Refusals = Meter.CreateObservableCounter(
-        "vortex.memory.refusals", static () => QueryMemoryBudget.Refusals, "{reservation}", "Reservations refused to the work: a query failed, or a job's step gave way.");
+        "vortex.memory.refusals", static () => QueryMemoryBudget.Refusals, "{refusal}", "Works that asked for more than their memory will ever have: a query failed, or a compaction ended early.");
 
     private static readonly ObservableGauge<int> DatasetHandles = Meter.CreateObservableGauge(
         "vortex.dataset.handles", static () => Buffers.HeldMemory.ByHolder().GetValueOrDefault("datasets").Holders, "{handle}", "The dataset handles open.");

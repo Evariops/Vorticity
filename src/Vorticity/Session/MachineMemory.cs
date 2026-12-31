@@ -11,7 +11,7 @@ namespace Vorticity;
 /// another program took the memory its ceiling counts on: the collector names the machine's whole, and reads what is left of
 /// it as it collects alone.
 /// </summary>
-/// <remarks>Read by the slow timer of the process's budget (<see cref="QueryMemoryBudget"/>), as a container's is, never by a thread that reserves.</remarks>
+/// <remarks>Read by the slow timer of the process's budget (<see cref="QueryMemoryBudget"/>), as a container's is, never by a thread that takes memory.</remarks>
 /// <param name="Total">The machine's memory in bytes.</param>
 /// <param name="Available">What of it a program could still take, the clean pages of the files the system keeps included.</param>
 internal sealed partial record MachineMemory(long Total, long Available)

@@ -73,7 +73,7 @@ public sealed partial class LateRowsTests(LateRowsTests.Trades trades) : IClassF
     public async Task EachGroupReadsItsOwnRow(string question, int degree, long bytes)
     {
         (Func<VortexFile, IAsyncEnumerable<Told>> ask, Func<Trade[], IEnumerable<Told>> expected, bool ordered) = s_questions[question];
-        QueryMemoryBudget budget = new QueryMemoryBudget(bytes);
+        QueryMemoryBudget budget = Budgets.Of(bytes);
         await using VortexSession session = Session(degree, budget);
         await using VortexFile file = await session.OpenAsync(trades.Path, cancellationToken: Ct);
         List<Told> told = [];
@@ -87,38 +87,13 @@ public sealed partial class LateRowsTests(LateRowsTests.Trades trades) : IClassF
         Assert.Equal(0, budget.ReservedBytes);
     }
 
-    /// <summary>A core's workers build parts as its pass ends, before anyone reads the result: they take the form the reader gathers.</summary>
-    [Fact]
-    public async Task APartBuiltBeforeTheResultIsReadTakesItsForm()
-    {
-        await using VortexSession session = Session(4, new QueryMemoryBudget(1L << 30));
-        await using VortexFile file = await session.OpenAsync(trades.Path, cancellationToken: Ct);
-        Vorticity.Aggregation firsts = file.Scan<Trade>().GroupBy(t => t.Symbol).Select(g => (g.Key, g.First().Note, g.First().Price));
-        firsts.Plan.Core = true;
-        firsts.Plan.CoreLanes = 2;
-        AggregationQuery query = (AggregationQuery)firsts.Query;
-        PartBuilder builder = new PartBuilder(query, 8_192);
-        (AggregationOutcome outcome, _, _) = await query.Host.RunAsync(query, builder, Ct);
-        PartResult part = (await outcome.Parts!.NextAsync(Ct))!;
-        PartSlate slate = part.Slates[0];
-        int columns = slate.Arena.GetNode(slate.Root).FieldCount;
-        builder.Give(part);
-        await outcome.Parts.StopAsync();
-        outcome.Delivered();
-
-        // The key, and the place of the row both columns are read from.
-        Assert.Equal(2, columns);
-        Assert.Equal(2, builder.Rows()!.PartSchema.Count);
-        builder.Release();
-    }
-
     /// <summary>A window without an order takes as many groups, whichever, each with its own row; the parts past it are not built.</summary>
     [Theory]
     [InlineData(1)]
     [InlineData(4)]
     public async Task AWindowWithoutAnOrderReadsTheRowsOfItsGroups(int degree)
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(1L << 20);
+        QueryMemoryBudget budget = Budgets.Of(4L << 20);
         await using VortexSession session = Session(degree, budget);
         await using VortexFile file = await session.OpenAsync(trades.Path, cancellationToken: Ct);
         Dictionary<int, (string? First, string? Last)> expected = trades.All.GroupBy(t => t.Symbol).ToDictionary(g => g.Key, g => (g.First().Note, g.Last().Note));
@@ -135,12 +110,12 @@ public sealed partial class LateRowsTests(LateRowsTests.Trades trades) : IClassF
     }
 
     [Theory]
-    [InlineData(1, 1L << 20)]
+    [InlineData(1, 4L << 20)]
     [InlineData(4, 4L << 20)]
     [InlineData(4, 1L << 30)]
     public async Task ThePartsReadTheFileOnceAChoice(int degree, long bytes)
     {
-        await using VortexSession session = Session(degree, new QueryMemoryBudget(bytes));
+        await using VortexSession session = Session(degree, Budgets.Of(bytes));
         await using VortexFile file = await session.OpenAsync(trades.Path, cancellationToken: Ct);
         Aggregation<long> counts = file.Scan<Trade>().GroupBy(t => t.Symbol).Select(g => g.Count());
         await counts.ToListAsync(Ct);

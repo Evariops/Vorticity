@@ -65,13 +65,13 @@ public sealed class ScratchDirectoriesTests
         }
 
         bool tmpfs = type is "tmpfs" or "ramfs";
-        Assert.Equal(tmpfs, Vorticity.Aggregating.GroupCore.InMemory("/tmp/"));
+        Assert.Equal(tmpfs, Vorticity.Paging.DiskSpace.InMemory("/tmp/"));
 
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         string? cache = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
-        string chosen = ScratchDirectories.Choose("/tmp/", cache, home, Vorticity.Aggregating.GroupCore.InMemory);
+        string chosen = ScratchDirectories.Choose("/tmp/", cache, home, Vorticity.Paging.DiskSpace.InMemory);
         string expected = Path.Combine(string.IsNullOrEmpty(cache) ? Path.Combine(home, ".cache") : cache, "vorticity");
-        Assert.Equal(tmpfs && !Vorticity.Aggregating.GroupCore.InMemory(expected) ? expected : "/tmp/", chosen);
+        Assert.Equal(tmpfs && !Vorticity.Paging.DiskSpace.InMemory(expected) ? expected : "/tmp/", chosen);
         Console.Out.Write($"SCRATCH /tmp is {type ?? "not a mount of its own"}: a session's scratch goes to {chosen}.\n");
     }
 }

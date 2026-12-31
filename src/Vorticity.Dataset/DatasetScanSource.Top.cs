@@ -245,7 +245,7 @@ internal sealed partial class DatasetScanSource
                 await FeedAsync(spec, run, top, metrics, cancellationToken).ConfigureAwait(false);
             }
 
-            top.Settle(cancellationToken);
+            await top.SettleAsync(cancellationToken).ConfigureAwait(false);
             foreach (RowRange run in Runs(held, granules.Stats, granules.Order.AsSpan(wave)))
             {
                 await FeedAsync(spec, run, top, metrics, cancellationToken).ConfigureAwait(false);

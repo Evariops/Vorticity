@@ -4,8 +4,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Arrays;
+using Vorticity.Buffers;
 using Vorticity.IO;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Serialization.Schemas;
 
 namespace Vorticity.Dataset;
@@ -44,27 +46,19 @@ internal sealed partial class DatasetScanBuilder
         // What the warm-up read from the store is what the cache took in meanwhile, its writes pending included: what it read
         // from the disk takes nothing in. A question beside it that fills the cache too is counted with it, hence about.
         long before = cache.HeldBytes;
-        QueryMemory memory = _memory ?? QueryMemory.Start(_dataset.Session);
-        try
-        {
-            // The segments read a request's worth at a time, within what a pass reads ahead: the room of a few requests.
-            long request = Math.Max(VortexLimits.MaxAlignment, _dataset.Profile.MaxRequestBytes);
-            using SemaphoreSlim reading = new SemaphoreSlim((int)Math.Clamp(AggregationEngine.ReadAheadTarget / request, 1, int.MaxValue));
-            await Execution.Waits.ForAsync(
-                objects.Count,
-                Math.Max(1, _dataset.Session.Options.MaxConcurrentReads),
-                async (i, token) => await WarmObjectAsync(objects[i], cache, memory, reading, request, token).ConfigureAwait(false),
-                cancellationToken).ConfigureAwait(false);
+        using WorkLease lease = new WorkLease(_work, _dataset.Session);
+        using Room room = lease.Work.OpenRoom();
 
-            return Math.Max(0, cache.HeldBytes - before);
-        }
-        finally
-        {
-            if (_memory is null)
-            {
-                memory.Dispose();
-            }
-        }
+        // The segments read a request's worth at a time, within what a pass reads ahead: the room of a few requests.
+        long request = Math.Max(VortexLimits.MaxAlignment, _dataset.Profile.MaxRequestBytes);
+        using SemaphoreSlim reading = new SemaphoreSlim((int)Math.Clamp(AggregationEngine.ReadAheadTarget / request, 1, int.MaxValue));
+        await Execution.Waits.ForAsync(
+            objects.Count,
+            Math.Max(1, _dataset.Session.Options.MaxConcurrentReads),
+            async (i, token) => await WarmObjectAsync(objects[i], cache, room.Ahead, reading, request, token).ConfigureAwait(false),
+            cancellationToken).ConfigureAwait(false);
+
+        return Math.Max(0, cache.HeldBytes - before);
     }
 
     /// <summary>
@@ -72,7 +66,7 @@ internal sealed partial class DatasetScanBuilder
     /// open read.
     /// </summary>
     private async Task WarmObjectAsync(
-        PositionedObject held, SynopsisCache cache, QueryMemory memory, SemaphoreSlim reading, long request, CancellationToken cancellationToken)
+        PositionedObject held, SynopsisCache cache, MemoryAccount account, SemaphoreSlim reading, long request, CancellationToken cancellationToken)
     {
         await _dataset.WarmRegionsAsync(cache, held.Entry, cancellationToken).ConfigureAwait(false);
         if (!cache.KeepsData)
@@ -106,19 +100,19 @@ internal sealed partial class DatasetScanBuilder
 
                     if (requests is not null && grouped + spec.Length > request)
                     {
-                        await ReadGroupAsync(file, requests, grouped, memory, reading, cancellationToken).ConfigureAwait(false);
+                        await ReadGroupAsync(file, requests, reading, cancellationToken).ConfigureAwait(false);
                         requests = null;
                         grouped = 0;
                     }
 
-                    requests ??= new SegmentRequestSet { Account = _account ?? memory.Account };
+                    requests ??= new SegmentRequestSet { Account = account };
                     requests.Add(spec);
                     grouped += spec.Length;
                 }
 
                 if (requests is not null)
                 {
-                    await ReadGroupAsync(file, requests, grouped, memory, reading, cancellationToken).ConfigureAwait(false);
+                    await ReadGroupAsync(file, requests, reading, cancellationToken).ConfigureAwait(false);
                     requests = null;
                 }
             }
@@ -131,21 +125,21 @@ internal sealed partial class DatasetScanBuilder
     }
 
     /// <summary>
-    /// Reads one group of an object's segments through its reader, which hands them to the cache, once the scan's memory
-    /// grants them and one of the requests at once is free; let go as soon as read. Nothing when no work would make the room
-    /// for them: a warm-up is a convenience, and the question that comes reads them itself.
+    /// Reads one group of an object's segments through its reader, which hands them to the cache, once one of the requests at
+    /// once is free; let go as soon as read. Nothing when there is no room for them now: a warm-up is a convenience, and the
+    /// question that comes reads them itself.
     /// </summary>
-    private static async Task ReadGroupAsync(
-        VortexFile file, SegmentRequestSet requests, long bytes, QueryMemory memory, SemaphoreSlim reading, CancellationToken cancellationToken)
+    private static async Task ReadGroupAsync(VortexFile file, SegmentRequestSet requests, SemaphoreSlim reading, CancellationToken cancellationToken)
     {
         await reading.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using MemoryStep step = memory.Step();
-            if (await step.RoomAsync(bytes, cancellationToken).ConfigureAwait(false))
-            {
-                await file.Source.ReadManyAsync(requests, cancellationToken).ConfigureAwait(false);
-            }
+            await file.Source.ReadManyAsync(requests, cancellationToken).ConfigureAwait(false);
+        }
+        catch (VortexMemoryException refused) when (refused.Asked > 0)
+        {
+            // Read by whoever asks for them.
+            return;
         }
         finally
         {

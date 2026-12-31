@@ -4,10 +4,13 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Types;
 using Xunit;
 
@@ -31,7 +34,7 @@ public sealed class TopKeepTests
 
     [Theory]
     [MemberData(nameof(Cases))]
-    public void KeepsTheBestRowsTiesToTheEarlierPlace(bool descending, bool nulls, bool selected)
+    public async Task KeepsTheBestRowsTiesToTheEarlierPlace(bool descending, bool nulls, bool selected)
     {
         Random random = new Random((descending ? 1 : 0) + (nulls ? 2 : 0) + (selected ? 4 : 0));
 
@@ -47,7 +50,8 @@ public sealed class TopKeepTests
         DTypeArena types = new DTypeArena();
         DType i64 = types.Primitive(PType.I64, nulls ? Nullability.Nullable : Nullability.NonNullable);
         List<long> kept = [];
-        using (TopKeep top = new TopKeep(VortexSession.Default, nulls ? VortexType.Int64.Nullable : VortexType.Int64, descending, Keep, memory: null))
+        using (Work work = QueryMemoryBudget.Start(VortexSession.Default))
+        await using (TopKeep top = new TopKeep(VortexSession.Default, nulls ? VortexType.Int64.Nullable : VortexType.Int64, descending, Keep, work))
         {
             foreach (int batch in order)
             {
@@ -64,10 +68,10 @@ public sealed class TopKeepTests
 
                 int node = arena.AddPrimitive(i64, BatchRows, nulls ? Bitmap(arena, valid) : Validity.NonNullable, PType.I64, buffer);
                 ulong[] selection = selected ? Selection(batch) : [];
-                top.Add(arena, node, BatchRows, selection, (long)batch * BatchRows, TestContext.Current.CancellationToken);
+                await AddAsync(top, arena, node, selection, (long)batch * BatchRows);
             }
 
-            kept.AddRange(top.Places(TestContext.Current.CancellationToken));
+            kept.AddRange(await top.PlacesAsync(TestContext.Current.CancellationToken));
         }
 
         // The rows the order ranks first: a null last whichever the direction, a tie to the earlier place.
@@ -88,7 +92,7 @@ public sealed class TopKeepTests
     /// </summary>
     [Theory]
     [MemberData(nameof(Cases))]
-    public void KeepsTheBestFloatRowsAsTheOrderRanksThem(bool descending, bool nulls, bool selected)
+    public async Task KeepsTheBestFloatRowsAsTheOrderRanksThem(bool descending, bool nulls, bool selected)
     {
         Random random = new Random(8 + (descending ? 1 : 0) + (nulls ? 2 : 0) + (selected ? 4 : 0));
         double?[] values = new double?[Batches * BatchRows];
@@ -106,7 +110,8 @@ public sealed class TopKeepTests
         DTypeArena types = new DTypeArena();
         DType f64 = types.Primitive(PType.F64, nulls ? Nullability.Nullable : Nullability.NonNullable);
         List<long> kept = [];
-        using (TopKeep top = new TopKeep(VortexSession.Default, nulls ? VortexType.Float64.Nullable : VortexType.Float64, descending, Keep, memory: null))
+        using (Work work = QueryMemoryBudget.Start(VortexSession.Default))
+        await using (TopKeep top = new TopKeep(VortexSession.Default, nulls ? VortexType.Float64.Nullable : VortexType.Float64, descending, Keep, work))
         {
             foreach (int batch in order)
             {
@@ -123,10 +128,10 @@ public sealed class TopKeepTests
 
                 int node = arena.AddPrimitive(f64, BatchRows, nulls ? Bitmap(arena, valid) : Validity.NonNullable, PType.F64, buffer);
                 ulong[] selection = selected ? Selection(batch) : [];
-                top.Add(arena, node, BatchRows, selection, (long)batch * BatchRows, TestContext.Current.CancellationToken);
+                await AddAsync(top, arena, node, selection, (long)batch * BatchRows);
             }
 
-            kept.AddRange(top.Places(TestContext.Current.CancellationToken));
+            kept.AddRange(await top.PlacesAsync(TestContext.Current.CancellationToken));
         }
 
         IEnumerable<int> candidates = Enumerable.Range(0, values.Length).Where(i => !selected || (Selection(i / BatchRows)[(i % BatchRows) >> 6] >> (i % BatchRows & 63) & 1) != 0);
@@ -151,7 +156,7 @@ public sealed class TopKeepTests
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
-    public void KeepsTheBestRowsOfBatchesThatComeAgainstTheOrder(bool descending, bool nulls)
+    public async Task KeepsTheBestRowsOfBatchesThatComeAgainstTheOrder(bool descending, bool nulls)
     {
         // The value at each place: batch k of the arrival lies at places (Batches - 1 - k) * BatchRows on, and its values
         // pass every value of the batches before it, a run of 1,500 equal values at a time.
@@ -169,7 +174,8 @@ public sealed class TopKeepTests
         DTypeArena types = new DTypeArena();
         DType i64 = types.Primitive(PType.I64, nulls ? Nullability.Nullable : Nullability.NonNullable);
         List<long> kept = [];
-        using (TopKeep top = new TopKeep(VortexSession.Default, nulls ? VortexType.Int64.Nullable : VortexType.Int64, descending, Keep, memory: null))
+        using (Work work = QueryMemoryBudget.Start(VortexSession.Default))
+        await using (TopKeep top = new TopKeep(VortexSession.Default, nulls ? VortexType.Int64.Nullable : VortexType.Int64, descending, Keep, work))
         {
             for (int k = 0; k < Batches; k++)
             {
@@ -186,10 +192,10 @@ public sealed class TopKeepTests
                 }
 
                 int node = arena.AddPrimitive(i64, BatchRows, nulls ? Bitmap(arena, valid) : Validity.NonNullable, PType.I64, buffer);
-                top.Add(arena, node, BatchRows, [], start, TestContext.Current.CancellationToken);
+                await AddAsync(top, arena, node, [], start);
             }
 
-            kept.AddRange(top.Places(TestContext.Current.CancellationToken));
+            kept.AddRange(await top.PlacesAsync(TestContext.Current.CancellationToken));
         }
 
         List<long> expected = [.. Enumerable.Range(0, values.Length)
@@ -200,6 +206,20 @@ public sealed class TopKeepTests
             .Select(i => (long)i)
             .Order()];
         Assert.Equal(expected, kept);
+    }
+
+    /// <summary>The rows of <paramref name="node"/> that <paramref name="selection"/> keeps, all without one, the first at place <paramref name="start"/>.</summary>
+    private static async Task AddAsync(TopKeep top, CanonicalArena arena, int node, ulong[] selection, long start)
+    {
+        using RecordBatch batch = RecordBatch.Over(arena, node, start, spare: null);
+        if (selection.Length > 0)
+        {
+            VortexBuffer words = arena.Allocate(selection.Length * sizeof(ulong), sizeof(ulong), out Span<byte> bytes);
+            MemoryMarshal.AsBytes<ulong>(selection).CopyTo(bytes);
+            batch.Select(words, selection.Sum(static word => BitOperations.PopCount(word)));
+        }
+
+        await top.AddAsync(batch, node, start, TestContext.Current.CancellationToken);
     }
 
     /// <summary>The rows of batch <paramref name="batch"/> a selection keeps: two in three.</summary>
