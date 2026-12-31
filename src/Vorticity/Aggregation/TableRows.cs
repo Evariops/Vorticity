@@ -139,30 +139,40 @@ internal sealed class TableRows : IAsyncDisposable
                 continue;
             }
 
-            try
+            if (await TryBuildAsync(isAhead, cancellationToken).ConfigureAwait(false) is { } slate)
             {
-                PartSlate slate = await _lane.BuildAsync(_outcome, _groups, _given, _count, cuts: !_table.CanLayOut, cancellationToken).ConfigureAwait(false);
-                if (isAhead)
-                {
-                    _ahead = slate.Rows;
-                }
-                else
-                {
-                    _given += slate.Rows;
-                }
-
                 return slate;
             }
-            catch (VortexMemoryException) when (_table.CanLayOut)
+
+            // Nothing but the table can make the room: what is left of it goes, and comes back a chunk at a time.
+            await _table.EmptyAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The next batch of the table, which is pinned, and is not any more; null when the memory has no room for one beside it.</summary>
+    private async ValueTask<PartSlate?> TryBuildAsync(bool isAhead, CancellationToken cancellationToken)
+    {
+        try
+        {
+            PartSlate slate = await _lane.BuildAsync(_outcome!, _groups, _given, _count, cuts: !_table.CanLayOut, cancellationToken).ConfigureAwait(false);
+            if (isAhead)
             {
-                // Nothing but the table can make the room: what is left of it goes, and comes back a chunk at a time.
+                _ahead = slate.Rows;
             }
-            finally
+            else
             {
-                _table.Unpin(_groups, _given, _count);
+                _given += slate.Rows;
             }
 
-            await _table.EmptyAsync(cancellationToken).ConfigureAwait(false);
+            return slate;
+        }
+        catch (VortexMemoryException) when (_table.CanLayOut)
+        {
+            return null;
+        }
+        finally
+        {
+            _table.Unpin(_groups, _given, _count);
         }
     }
 

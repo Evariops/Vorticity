@@ -207,6 +207,7 @@ internal sealed class PartLane : IDisposable
             catch (VortexMemoryException) when (_room.IsRefused)
             {
                 // Built again, once the lane has waited for the room it lacked.
+                continue;
             }
             finally
             {

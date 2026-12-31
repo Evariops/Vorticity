@@ -55,9 +55,9 @@ public sealed class ShapeTests
         // or empty the place before the rent.
         (GivenThenRented, "src", 0),
 
-        // Memory a question takes without being granted it, out of what a budget keeps aside of its ceiling: to end a batch
-        // begun, or to give back what it holds. Work that asks waits for its turn (MemoryStep.HoldAsync), and is told no.
-        (Unasked, "src", 44),
+        // Memory taken whether there is room for it or not (Room.Owing): by what cannot stop halfway, a writer's lane in the
+        // middle of a chunk, a window of a merge, the last resort of a compaction nothing narrows any more.
+        (Unasked, "src", 9),
 
         // The filter that counted a failure let go before the body ran, which the body does now (VortexTelemetry.LetGo).
         (LetsGo, "src", 0),
@@ -72,13 +72,7 @@ public sealed class ShapeTests
     private static readonly (string Shape, string File, int Count)[] Named =
     [
         // The upkeep a process holds for its life, started once through Execution.Waits.UpkeepAsync, which is made for it.
-        (DroppedTask, "src/Vorticity/Session/QueryMemoryBudget.cs", 1),
         (DroppedTask, "src/Vorticity/Session/SynopsisCache.cs", 1),
-
-        // The flow that completes a channel of parts once its workers ended: it never throws, and its end and its failure
-        // are the channel's, which the reader drains to its completion.
-        (DroppedTask, "src/Vorticity/Aggregation/MergedParts.cs", 1),
-        (DroppedTask, "src/Vorticity/Aggregation/GroupCore.cs", 1),
 
         // The merge of a slice ahead: it never throws, its runs carry its failure, and its end is the semaphore the taking
         // flow awaits.
@@ -98,7 +92,6 @@ public sealed class ShapeTests
         (TestDelay, "tests/Vorticity.Tests/Eventually.cs", 1),
 
         // A wait that checks something does not happen: a slow machine makes it truer, not more fragile.
-        (TestDelay, "tests/Vorticity.Tests/Aggregation/DistinctCoreTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetCompactionLoopTests.cs", 3),
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetJobBudgetTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/ObjectSegmentSourceFailureTests.cs", 1),
@@ -108,7 +101,8 @@ public sealed class ShapeTests
 
         // A double whose latency or work is the subject: a slow consumer, a slow put, a slow connection, a service that
         // answers late, a read held open so that lanes overlap.
-        (TestDelay, "tests/Vorticity.Tests/Aggregation/DistinctCoreTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Aggregation/DistinctSpillTests.cs", 1),
+        (TestDelay, "tests/Vorticity.Tests/Aggregation/EstimateMemoryTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/InFlightStore.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/DatasetVacuumTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Dataset/StoreLatency.cs", 1),
@@ -126,7 +120,6 @@ public sealed class ShapeTests
 
         // A spin that widens the window of a race, which a test of the race needs, or that holds a lock only its own thread
         // may let go.
-        (TestDelay, "tests/Vorticity.Tests/Aggregation/GroupCoreTests.cs", 1),
         (TestDelay, "tests/Vorticity.Tests/Execution/LaneCrewTests.cs", 2),
         (TestDelay, "tests/Vorticity.Tests/Execution/LanesTests.cs", 3),
         (TestDelay, "tests/Vorticity.Tests/Scan/LaneGateAllocationTests.cs", 3),
@@ -147,7 +140,7 @@ public sealed class ShapeTests
     private const string LetsGo = "VortexTelemetry.LetsGo";
     private const string TestDelay = "a delay in a test";
     private const string KeptTasks = "a collection of kept tasks";
-    private const string Unasked = "memory taken without being granted";
+    private const string Unasked = "memory taken whether there is room or not";
     private const string GivenThenRented = "a block given back then rented into the place that named it";
 
     private static readonly Regex CatchLine = new Regex(@"^[ \t]*(?:\}[ \t]*)?catch\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
@@ -157,7 +150,7 @@ public sealed class ShapeTests
     private static readonly Regex LetsGoCall = new Regex(@"\bLetsGo\b", RegexOptions.CultureInvariant);
     private static readonly Regex Delay = new Regex(@"\bTask\.Delay\(|\bThread\.Sleep\(|\bSpinWait\b", RegexOptions.CultureInvariant);
     private static readonly Regex TaskCollection = new Regex(@"\b(?:List|Queue|Stack)<\(?[^>;\n]*\bTask\b|\bTask(?:<[^;\n]*>)?\??\[\]", RegexOptions.CultureInvariant);
-    private static readonly Regex TakenUnasked = new Regex(@"^(?![ \t]*///).*(?:\.(?:TryForce|TryPass|HoldOn|HoldBeside|Overdraw)\(|\bOverdraws = (?!false\b))", RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    private static readonly Regex TakenUnasked = new Regex(@"^(?![ \t]*///).*\.Owing\b", RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex TreatWarningsFalse = new Regex(@"<TreatWarningsAsErrors>\s*false\s*<", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex NoWarn = new Regex(@"<NoWarn>([^<]*)</NoWarn>", RegexOptions.CultureInvariant);
     private static readonly Regex GiveLine = new Regex(@"^[ \t]*(?:[\w.]+\.)?(?:Return|ReturnBytes|Give)\((?:[\w.]+,[ \t]*)?(?<place>[\w.]+?)(?:\.Bytes)?\);[ \t]*\r?$", RegexOptions.Multiline | RegexOptions.CultureInvariant);

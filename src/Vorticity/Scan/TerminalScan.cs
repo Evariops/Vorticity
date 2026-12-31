@@ -520,6 +520,7 @@ internal sealed partial class TerminalScan
                 catch (VortexMemoryException refused) when (!isCallers && refused.Asked > 0)
                 {
                     // No room for the lane's context: it took nothing yet.
+                    return;
                 }
                 catch (Exception failure)
                 {

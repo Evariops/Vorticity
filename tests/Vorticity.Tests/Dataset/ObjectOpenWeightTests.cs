@@ -179,7 +179,8 @@ public sealed partial class ObjectOpenWeightTests
     /// </summary>
     private static async Task<long> ScanPeakAsync(VortexDataset dataset, ObjectEntry entry, int batchRows, int prefetch, long only = 0)
     {
-        QueryMemoryBudget budget = Budgets.Of(1L << 30);
+        // Of pages of 64 KiB, for a peak close to what is held.
+        QueryMemoryBudget budget = Budgets.Of(24L << 20);
         using Work work = budget.Engine.Begin(budget.Ceiling);
         ObjectLease lease = await dataset.RentAsync(entry, Ct);
         await using (lease.ConfigureAwait(false))

@@ -344,17 +344,27 @@ internal static class Blocks
             return false;
         }
 
+        bool isRented = false;
+        block = default;
         try
         {
             block = Rent<T>(length);
-            return true;
+            isRented = true;
         }
-        catch
+        catch (OutOfMemoryException)
         {
-            // The heap refused what the account granted: the bytes go back with the failure.
-            account.Give(bytes < LeastCounted ? 0 : bytes);
-            throw;
+            // The heap refused what the account granted: its renter does without it.
+            return false;
         }
+        finally
+        {
+            if (!isRented && bytes >= LeastCounted)
+            {
+                account.Give(bytes);
+            }
+        }
+
+        return true;
     }
 
     /// <summary>A block <see cref="Rent{T}(MemoryAccount, int)"/> handed out, given back, its bytes given back to <paramref name="account"/>.</summary>

@@ -139,6 +139,7 @@ internal sealed partial class DatasetScanBuilder
         catch (VortexMemoryException refused) when (refused.Asked > 0)
         {
             // Read by whoever asks for them.
+            return;
         }
         finally
         {

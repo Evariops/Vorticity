@@ -216,6 +216,7 @@ internal sealed class Room : MemoryHolder, IDisposable
             catch (VortexMemoryException) when (IsRefused)
             {
                 // Made again, once the lane has waited for all it lacked.
+                continue;
             }
         }
 

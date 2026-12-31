@@ -516,6 +516,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             catch (NoRoomException)
             {
                 // Dropped at the next step.
+                continue;
             }
         }
     }
@@ -577,6 +578,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             catch (NoRoomException)
             {
                 // Begun at the next step.
+                continue;
             }
         }
     }
@@ -1110,6 +1112,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             catch (NoRoomException)
             {
                 // Absorbed at the next step, from where this one stopped.
+                continue;
             }
         }
     }

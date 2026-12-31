@@ -1192,19 +1192,9 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
         }
 
         (Lane lane, ValueTask read) = ahead.TakeOldest();
-        bool isRead = true;
-        try
-        {
-            await Execution.HeldLane.AwaitAsync(read).ConfigureAwait(false);
-        }
-        catch (Exception error) when (Stops(error))
-        {
-            // Read ahead, it lacked room: read here, in its turn.
-            isRead = false;
-        }
 
-        // Or it was read, then let go of.
-        isRead &= !lane.Dropped;
+        // Read ahead, it may have lacked room, or been let go of since: read here then, in its turn.
+        bool isRead = await EndedAsync(read).ConfigureAwait(false) && !lane.Dropped;
         ahead.Settle();
         _currentLane = lane;
         if (isRead)
@@ -3421,15 +3411,7 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
                 continue;
             }
 
-            try
-            {
-                await Execution.HeldLane.AwaitAsync(read).ConfigureAwait(false);
-            }
-            catch (Exception error) when (Stops(error))
-            {
-                // Its room ran out before this split's.
-            }
-
+            await EndedAsync(read).ConfigureAwait(false);
             lane.Context.ResetBatch();
             lane.Context.LetKeptGo();
             lane.Dropped = true;
@@ -3437,6 +3419,20 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
         }
 
         return any;
+    }
+
+    /// <summary>Until <paramref name="read"/> ends: whether it read its split, and did not run out of room before.</summary>
+    private static async ValueTask<bool> EndedAsync(ValueTask read)
+    {
+        try
+        {
+            await Execution.HeldLane.AwaitAsync(read).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception error) when (Stops(error))
+        {
+            return false;
+        }
     }
 
     /// <summary>

@@ -105,6 +105,7 @@ public sealed class OrderedSpillTests
             }
             catch (NoRoomException)
             {
+                continue;
             }
         }
     }

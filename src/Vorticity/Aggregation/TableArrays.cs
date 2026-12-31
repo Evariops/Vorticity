@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using Vorticity.Buffers;
 using Vorticity.Paging;
@@ -66,12 +67,23 @@ internal sealed class TableArrays
 
     /// <summary>A block of <paramref name="length"/> elements, zeroed when <paramref name="zeroed"/>.</summary>
     /// <exception cref="NoRoomException">There is no room for it: nothing was taken.</exception>
+    /// <exception cref="VortexMemoryException">The heap has no room for it, though the budget has: nothing was taken.</exception>
     internal Block<T> Rent<T>(int length, bool zeroed)
         where T : unmanaged
     {
         long bytes = Blocks.BytesFor<T>(length);
         Take(bytes);
-        Block<T> block = bytes > 0 && bytes < LargestSpare && TakeSpare(bytes) is { } spare ? new Block<T>(spare, length) : Blocks.Rent<T>(length);
+        Block<T> block;
+        try
+        {
+            block = bytes > 0 && bytes < LargestSpare && TakeSpare(bytes) is { } spare ? new Block<T>(spare, length) : Blocks.Rent<T>(length);
+        }
+        catch (OutOfMemoryException failure)
+        {
+            Give(bytes);
+            throw HeapIsFull(bytes, failure);
+        }
+
         if (zeroed)
         {
             block.Clear();
@@ -131,9 +143,23 @@ internal sealed class TableArrays
         catch (OutOfMemoryException)
         {
             QueryMemoryBudget.Process.MakeRoom();
+        }
+
+        try
+        {
             return new T[length];
         }
+        catch (OutOfMemoryException failure)
+        {
+            Give(bytes);
+            ProcessHeap.LetGo(bytes);
+            throw HeapIsFull(bytes, failure);
+        }
     }
+
+    /// <summary>The heap refused <paramref name="bytes"/> the budget had: more is in it than the library knows of.</summary>
+    private static VortexMemoryException HeapIsFull(long bytes, OutOfMemoryException failure) =>
+        new VortexMemoryException(string.Create(CultureInfo.InvariantCulture, $"The heap of the process has no room for a block of {bytes:N0} bytes that the memory budget has room for."), failure);
 
     /// <summary>Lets go of an array of the table's own (<see cref="Own{T}"/>).</summary>
     internal void Disown<T>(T[] array)
