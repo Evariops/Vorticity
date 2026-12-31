@@ -78,7 +78,7 @@ public sealed partial class MemoryReportTests
 
         Dictionary<string, List<(long Value, string? Holder)>> gauges = Collect();
         MemoryReport report = VortexDiagnostics.GetMemoryReport();
-        string[] parts = ["live", "uncertain", "reclaimable", "pinned_free", "pending", "container"];
+        string[] parts = ["live", "uncertain", "reclaimable", "pinned_free", "slabs_free", "pending", "container"];
         Assert.Equal(parts.Order(), report.RestByPart.Keys.Order());
         Assert.Equal(parts.Order(), gauges["vortex.memory.rest.part"].Select(g => g.Holder!).Order());
         Assert.All(report.RestByPart.Values, bytes => Assert.True(bytes >= 0));

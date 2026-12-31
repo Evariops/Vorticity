@@ -254,7 +254,18 @@ internal sealed class Workspace : MemoryHolder, IDisposable
             return false;
         }
 
-        byte[] rented = Blocks.Rent<byte>(bytes).Array();
+        byte[] rented;
+        try
+        {
+            rented = Blocks.Rent<byte>(bytes).Array();
+        }
+        catch (OutOfMemoryException) when (HeapRefused(Blocks.BytesFor<byte>(bytes)))
+        {
+            Give(Blocks.BytesFor<byte>(bytes));
+            block = default;
+            return false;
+        }
+
         if (clears)
         {
             rented.AsSpan(0, bytes).Clear();

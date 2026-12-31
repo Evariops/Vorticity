@@ -61,7 +61,8 @@ public sealed class PinnedFreeRestTests
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         QueryMemoryBudget process = QueryMemoryBudget.Process;
         Assert.True(process.Ceiling.Limit > 0);
-        (_, _, long reclaimable, long pinnedFree, _, _) = process.RestParts.Heap;
+        ProcessHeap.Parts heap = process.RestParts.Heap;
+        (long reclaimable, long pinnedFree) = (heap.Reclaimable, heap.PinnedFree);
         Assert.True(pinnedFree >= 40 * Mib, $"the rest counts {pinnedFree:N0} bytes free in the pinned heap");
         Assert.True(reclaimable < pinnedFree, $"{reclaimable:N0} bytes a collection gives back, {pinnedFree:N0} free in the pinned heap");
         Assert.True(process.RestBytes >= pinnedFree);
