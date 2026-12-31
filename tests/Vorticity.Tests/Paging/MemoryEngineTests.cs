@@ -204,6 +204,38 @@ public sealed class MemoryEngineTests : IDisposable
     }
 
     /// <summary>
+    /// A lane that keeps a state from going, and lacks more than is left beside it, is told at once: nobody's state is laid out for
+    /// what the memory could only have if that lane let go of its own.
+    /// </summary>
+    [Fact]
+    public async Task What_a_lane_itself_keeps_counts_in_what_the_memory_will_never_have()
+    {
+        MemoryEngine engine = new MemoryEngine(64 * Page, Page);
+        using Work work = engine.Begin();
+        using Work other = engine.Begin();
+        KeptPages others = new KeptPages(other, other.NewSpool());
+        others.Pages.AddRange(await RentAsync(others.Space, 5));
+        bool fits = await new OtherLane().RunAsync(async () =>
+        {
+            using Workspace keeps = work.Open(new TotalsByKey.Nothing());
+            _ = await RentAsync(keeps, 30);
+            using (Step step = await keeps.StepAsync(Token))
+            {
+                keeps.IsPinned = true;
+            }
+
+            using Room room = work.OpenRoom();
+            Assert.False(room.Account.TryTake(40 * Page));
+            return await room.FitAsync(Token);
+        });
+
+        Assert.False(fits);
+        Assert.Equal(5, others.Pages.Count);
+        Assert.Equal(0, engine.State.LaidOut);
+        others.Space.Dispose();
+    }
+
+    /// <summary>
     /// Past half of the memory, a younger work's state waits for an older one's lanes to end; not when none of them computes: the
     /// older work may be waiting for the younger, whose question is a part of its own.
     /// </summary>

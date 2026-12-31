@@ -165,7 +165,7 @@ internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
     private int _count;
     private int _emptied;
 
-    private OrderedEntries(Work? work) => _space = work?.Open(this);
+    private OrderedEntries(Work? work) => _space = work?.OpenReader(this);
 
     /// <summary>The entries read last, in order.</summary>
     internal ReadOnlySpan<T> Page => _merged.AsSpan(0, _count);
@@ -287,12 +287,19 @@ internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
             }
 
             Task? landing;
-            using (Step step = await _space.StepAsync(cancellationToken))
+            try
             {
+                using Step step = await _space.StepAsync(cancellationToken);
                 if (TrySeat(in step, out landing))
                 {
                     return TryNext();
                 }
+            }
+            catch (VortexMemoryException) when (_sources.Count > 2 && _emptied <= MostEmptied)
+            {
+                // Nobody has the room of its next page to give: fewer are to be read at once.
+                _emptied = MostEmptied + 1;
+                continue;
             }
 
             await Spool.LandedAsync(landing, cancellationToken).ConfigureAwait(false);

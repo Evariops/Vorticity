@@ -146,6 +146,9 @@ internal sealed class Work : IDisposable
     /// </summary>
     internal Workspace Open(ISpillable user, int scratchBytes = 0) => Engine.Join(Spaces, new Workspace(this, user, scratchBytes));
 
+    /// <summary>A workspace for what <paramref name="user"/> reads of queues of pages, which goes back to them if it must (<see cref="Workspace.TakesBack"/>).</summary>
+    internal Workspace OpenReader(ISpillable user) => Engine.Join(Spaces, new Workspace(this, user, scratchBytes: 0) { TakesBack = true });
+
     /// <summary>A room for what a lane reads, decodes and hands over, which cannot go to disk.</summary>
     internal Room OpenRoom() => Engine.Join(Rooms, new Room(this));
 

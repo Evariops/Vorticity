@@ -70,6 +70,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     private bool _halfway;
 
     private bool _gaveNothing;
+    private int _layouts;
     private bool _gavePage;
     private ExceptionDispatchInfo? _failure;
 
@@ -117,10 +118,16 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     internal bool CanGive => !IsPinned && _failure is null && Present > Math.Max(Atomic.Read(in _least) * 5 / 4, _scratchBytes + ((long)LeastPages * Work.PageBytes));
 
     /// <summary>
-    /// Whether the last layout gave no page, and no step went further since: what the state holds is what the step it is refused
-    /// leaves behind each time. It may go for others to get on, but laid out again for itself it would get nowhere.
+    /// Whether the last layout gave no page, or was the second of a state that takes back what it gives (<see cref="TakesBack"/>),
+    /// and no step went further since: what the state holds is what the step it is refused leaves behind each time. It may go for
+    /// others to get on, but laid out again for itself it would get nowhere.
     /// </summary>
     internal bool GaveNothing => _gaveNothing;
+
+    /// <summary>
+    /// Whether the state is what it reads of queues of pages, and laid out goes back there: its next step takes the same again.
+    /// </summary>
+    internal bool TakesBack { get; init; }
 
     /// <summary>Whether laying it out gives anything back: for the last resort, when nothing else moves.</summary>
     internal bool HasMore => !IsPinned && _failure is null && Present > Math.Max(Atomic.Read(in _least), _scratchBytes);
@@ -292,7 +299,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     }
 
     /// <summary>The step got further than the last one: what the state holds is worth laying out, if it must be. Within the step.</summary>
-    internal void GoesFurther() => _gaveNothing = false;
+    internal void GoesFurther() => (_gaveNothing, _layouts) = (false, 0);
 
     /// <summary>The step does with less than it was refused: the next one waits for nothing. Within the step.</summary>
     internal void AsksNothing() => Wanted = 0;
@@ -447,7 +454,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         }
         else
         {
-            _gaveNothing = false;
+            GoesFurther();
             unused -= unused % Work.PageBytes;
             if (IsOwed)
             {
@@ -647,7 +654,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
             }
 
             _halfway = false;
-            _gaveNothing = !_gavePage;
+            _gaveNothing = !_gavePage || (TakesBack && ++_layouts > 1);
             _gavePage = false;
             _ready = _failure is null && _away is not { Count: > 0 } && (_scratchBytes == 0 || _scratch is not null);
             Atomic.Write(ref _least, _present);

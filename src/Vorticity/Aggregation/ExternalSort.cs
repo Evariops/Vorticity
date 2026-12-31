@@ -719,7 +719,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
             _sort = sort;
             _isWhole = isWhole;
             _cancellationToken = cancellationToken;
-            _space = sort._work.Open(this);
+            _space = sort._work.OpenReader(this);
             _room = sort._room!;
             _cursors = new Cursor[runs.Count];
             for (int c = 0; c < _cursors.Length; c++)
@@ -766,21 +766,30 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
                 }
 
                 Task? landing;
-                using (Step step = await _space.StepAsync(_cancellationToken))
+                try
                 {
-                    if (TrySeat(in step, out landing))
+                    using (Step step = await _space.StepAsync(_cancellationToken))
                     {
-                        if (_live == 0)
+                        if (TrySeat(in step, out landing))
                         {
-                            return false;
-                        }
+                            if (_live == 0)
+                            {
+                                return false;
+                            }
 
-                        if (TryBuild())
-                        {
-                            _emptied = 0;
-                            return true;
+                            if (TryBuild())
+                            {
+                                _emptied = 0;
+                                return true;
+                            }
                         }
                     }
+                }
+                catch (VortexMemoryException) when (_cursors.Length > 2 && _emptied <= MostEmptied)
+                {
+                    // Nobody has the room of its next chunk to give: fewer are to be held at once.
+                    _emptied = MostEmptied + 1;
+                    continue;
                 }
 
                 await Spool.LandedAsync(landing, _cancellationToken).ConfigureAwait(false);

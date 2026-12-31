@@ -3266,6 +3266,9 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
         lane.Busy = null;
         lane.Context.Account = _room.Account;
 
+        // Whether what the scan kept was let go of for the split as it is: each attempt keeps as much again.
+        bool isForgotten = false;
+
         // A batch the consumer gives back while it runs this split starts no other.
         _ = handover is null ? false : handover.Running = true;
         try
@@ -3293,19 +3296,26 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
 
                     // It waits holding nothing: what it kept for the splits after this one is read again.
                     lane.Context.LetKeptGo();
-                    while (!_room.TryFit() && await LetAllGoAsync(lane.Sequence).ConfigureAwait(false))
+                    while (!_room.TryFit() && (await LetAheadEndAsync().ConfigureAwait(false) || ForgetKept(lane.Sequence)))
                     {
                     }
                 }
 
                 if (!await _room.FitAsync(_token).ConfigureAwait(false))
                 {
-                    if (await LetAllGoAsync(lane.Sequence).ConfigureAwait(false))
+                    if (await LetAheadEndAsync().ConfigureAwait(false))
                     {
-                        // The room the lanes took meanwhile, or what the scan kept for the splits after this one.
+                        // The room the lanes took meanwhile.
                         continue;
                     }
 
+                    if (ForgetKept(lane.Sequence) && !isForgotten)
+                    {
+                        isForgotten = true;
+                        continue;
+                    }
+
+                    isForgotten = false;
                     if (!TryCut(lane))
                     {
                         if (handover is not { GoesPast: true })
@@ -3354,12 +3364,8 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
         }
     }
 
-    /// <summary>
-    /// Lets go of all the scan holds past what split <paramref name="sequence"/>, being made again, needs: the splits read or
-    /// decoded ahead, once those under way end, then what is kept of the file for the splits after it. False when there was
-    /// nothing.
-    /// </summary>
-    private async ValueTask<bool> LetAllGoAsync(long sequence)
+    /// <summary>Lets go of the splits read or decoded ahead, once those under way end; false when there was none.</summary>
+    private async ValueTask<bool> LetAheadEndAsync()
     {
         // Asked of the lanes themselves: one that ended since the room was told to let go of what is ahead may have taken
         // nothing more of it, and its batch lies in the chunks the scan keeps.
@@ -3389,12 +3395,16 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
                 return true;
             }
         }
-        else if (Ahead is { } reads && await LetReadsGoAsync(reads).ConfigureAwait(false))
-        {
-            return true;
-        }
 
-        // Nothing is under way: no split but this one, which starts again, reads what the scan kept.
+        return _extras is not LaneWindow && Ahead is { } reads && await LetReadsGoAsync(reads).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Lets go of what the scan keeps of the file for the splits after <paramref name="sequence"/>, which is made again; false
+    /// when that was nothing. While nothing is under way: no split but this one reads it.
+    /// </summary>
+    private bool ForgetKept(long sequence)
+    {
         bool kept = _segments.Forget(sequence);
         return (_extras is not LaneWindow { Handover: not null } && _retained.Forget()) || kept;
     }

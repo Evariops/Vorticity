@@ -410,7 +410,7 @@ internal sealed class PrefixMerge : ISpillable, IDisposable
     /// <summary>The merge of <paramref name="runs"/>, laid out by the lanes of <paramref name="of"/>.</summary>
     internal PrefixMerge(List<PrefixRun> runs, PrefixRuns of)
     {
-        Space = of.Work.Open(this);
+        Space = of.Work.OpenReader(this);
         _lists = of.Lists;
         _sums = new Int128[of.Measures];
         _endingSums = new Int128[of.Measures];

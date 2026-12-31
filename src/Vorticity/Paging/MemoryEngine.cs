@@ -961,7 +961,7 @@ internal sealed class MemoryEngine
             return false;
         }
 
-        if (told.Under is { } lacks && Largest(told, lacks, spares: false) is { } largest && TryLayOut(told, largest))
+        if (told.Under is { } lacks && Largest(told, lacks, spares: false, out _) is { } largest && TryLayOut(told, largest))
         {
             return true;
         }
@@ -1064,6 +1064,12 @@ internal sealed class MemoryEngine
 
             if (PassesHalf(work, room.Wanted) is { } half)
             {
+                if (Kept(waiter).Held + room.Wanted > most)
+                {
+                    // Beside what its own lane keeps from going, whatever the others give: it is the one that has to.
+                    return Tell(waiter, new Answer(AnswerKind.TooMuch));
+                }
+
                 waiter.LacksUnder(half);
                 if (half.Fixed - GivenBack(half, room) + room.Wanted <= half.Limit / 2)
                 {
@@ -1139,7 +1145,7 @@ internal sealed class MemoryEngine
             return Tell(waiter, new Answer(AnswerKind.Write, Pages: pages));
         }
 
-        return waiter.Gives ? TryLastResort(waiter, under) : TryStates(waiter, under, space, need);
+        return waiter.Gives ? TryLastResort(waiter, under, lack) : TryStates(waiter, under, space, need, lack);
     }
 
     /// <summary>
@@ -1375,7 +1381,7 @@ internal sealed class MemoryEngine
     /// or whose caller reads a batch; then the asker's, or a larger one of its other lanes. An asker below what it is sure of looks at the
     /// older works too.
     /// </summary>
-    private Verdict TryStates(Waiter waiter, MemoryCeiling under, Workspace? space, long need)
+    private Verdict TryStates(Waiter waiter, MemoryCeiling under, Workspace? space, long need, long lack)
     {
         // What a reader who is elsewhere would find ready when it comes back: made again, it costs less than a write.
         if (TryDrop(waiter, under, isAtCaller: true))
@@ -1407,7 +1413,7 @@ internal sealed class MemoryEngine
             return TryLayOut(waiter, space) ? Verdict.Answered : Verdict.Passed;
         }
 
-        return TryLayOutLargest(waiter, own, ref isHeld) ? Verdict.Answered : isHeld ? Verdict.Waits : TryLastResort(waiter, under);
+        return TryLayOutLargest(waiter, own, ref isHeld) ? Verdict.Answered : isHeld ? Verdict.Waits : TryLastResort(waiter, under, lack);
     }
 
     /// <summary>Whether another state of its work, at rest, gives more than <paramref name="space"/> would.</summary>
@@ -1426,12 +1432,13 @@ internal sealed class MemoryEngine
 
     /// <summary>
     /// Nothing gives enough to be worth it. While anything moves, a step, a write, a layout, its end may do. When nothing
-    /// does, any state that holds more than its last layout left goes; but an older work's that waits as well, which has that
-    /// of this one go in its turn: two that had each other's go would write for good, neither getting on. If there is none,
-    /// whoever comes after is served with what is free: it moves then, and gives back. If nobody can be, one of them is told
+    /// does, any state that holds more than its last layout left goes, if they give the <paramref name="lack"/> together: gone for
+    /// less, they would come back and go again for good. Not an older work's that waits as well, which would have this one's go in
+    /// its turn: two that had each other's go would write for good, neither getting on. If there is none, whoever comes after is
+    /// served with what is free: it moves then, and gives back. If nobody can be, one of them is told
     /// (<see cref="TryRelease"/>).
     /// </summary>
-    private Verdict TryLastResort(Waiter waiter, MemoryCeiling under)
+    private Verdict TryLastResort(Waiter waiter, MemoryCeiling under, long lack)
     {
         if (_moving > 0)
         {
@@ -1455,7 +1462,7 @@ internal sealed class MemoryEngine
             return Verdict.Passed;
         }
 
-        if (Largest(waiter, under, spares: true) is { } largest && TryLayOut(waiter, largest))
+        if (Largest(waiter, under, spares: true, out long all) is { } largest && all >= lack && TryLayOut(waiter, largest))
         {
             return Verdict.Answered;
         }
@@ -1484,10 +1491,11 @@ internal sealed class MemoryEngine
 
     /// <summary>
     /// The largest state at rest under <paramref name="under"/> that gives anything back; with <paramref name="spares"/>, but
-    /// those of an older work than <paramref name="waiter"/>'s that waits as well.
+    /// those of an older work than <paramref name="waiter"/>'s that waits as well. What they would give together is <paramref name="all"/>.
     /// </summary>
-    private Workspace? Largest(Waiter waiter, MemoryCeiling under, bool spares)
+    private Workspace? Largest(Waiter waiter, MemoryCeiling under, bool spares, out long all)
     {
+        all = 0;
         Workspace? largest = null;
         foreach (Work work in CollectionsMarshal.AsSpan(_works))
         {
@@ -1498,15 +1506,24 @@ internal sealed class MemoryEngine
 
             foreach (Workspace space in CollectionsMarshal.AsSpan(work.Spaces))
             {
-                if (space.HasMore && space.IsAtRest && !(space == waiter.Holder && space.GaveNothing) && space.Present > (largest?.Present ?? 0))
+                if (space.HasMore && space.IsAtRest && !IsInVain(waiter, space))
                 {
-                    largest = space;
+                    all += space.Promise;
+                    largest = space.Present > (largest?.Present ?? 0) ? space : largest;
                 }
             }
         }
 
         return largest;
     }
+
+    /// <summary>
+    /// Whether laying <paramref name="space"/> out for <paramref name="waiter"/> would get neither anywhere: it gave nothing the last
+    /// time; or it is what a merge reads of its runs, which went twice before the merge had it all at once. Two merges would each
+    /// have the other's go for good. An older work may have it: it ends first, whatever the younger does.
+    /// </summary>
+    private static bool IsInVain(Waiter waiter, Workspace space) =>
+        space.GaveNothing && (space == waiter.Holder || (space.TakesBack && waiter.Holder.Work.Age >= space.Work.Age));
 
     /// <summary>Whether a lane of <paramref name="work"/> waits for memory.</summary>
     private bool Waits(Work work)
@@ -1557,7 +1574,7 @@ internal sealed class MemoryEngine
             Workspace? largest = null;
             foreach (Workspace space in CollectionsMarshal.AsSpan(work.Spaces))
             {
-                if (!space.CanGive || (space == waiter.Holder && space.GaveNothing))
+                if (!space.CanGive || IsInVain(waiter, space))
                 {
                     continue;
                 }
