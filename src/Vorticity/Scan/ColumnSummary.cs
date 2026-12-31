@@ -276,7 +276,10 @@ internal sealed class SummaryPruner
     /// Bounds stay valid when rows of the extent are deleted, since the survivors lie inside them,
     /// so an extent proven whole is proven whole for its live rows too.
     /// </remarks>
-    public bool MustMatch(IReadOnlyList<ColumnSummary> summaries, long rows)
+    public bool MustMatch(IReadOnlyList<ColumnSummary> summaries, long rows) => MustMatch(_filter, summaries, rows);
+
+    /// <summary><see cref="MustMatch(IReadOnlyList{ColumnSummary}, long)"/> of <paramref name="part"/>, one of the predicates the filter is made of.</summary>
+    internal bool MustMatch(VortexExpr part, IReadOnlyList<ColumnSummary> summaries, long rows)
     {
         if (summaries is null || rows <= 0 || _paths.Count == 0)
         {
@@ -288,13 +291,13 @@ internal sealed class SummaryPruner
             return false;
         }
 
-        bool must = scratch.Pruner.MustMatch(new RowRange(0, rows));
+        bool must = scratch.Pruner.MustMatch(part, new RowRange(0, rows));
         Return(scratch);
         return must;
     }
 
     /// <summary>
-    /// <see cref="MayMatch(IReadOnlyList{ColumnSummary}, long)"/> and, when a row may match, <see cref="MustMatch"/> of the same summaries, which the pruner is set
+    /// <see cref="MayMatch(IReadOnlyList{ColumnSummary}, long)"/> and, when a row may match, <see cref="MustMatch(IReadOnlyList{ColumnSummary}, long)"/> of the same summaries, which the pruner is set
     /// to once for both: a granule asked both questions set it twice, each column's summary looked up by name each time.
     /// </summary>
     /// <param name="summaries">What is known about the columns, in any order.</param>

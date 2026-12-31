@@ -79,6 +79,43 @@ public sealed partial class DatasetPredicatePagesTests
     }
 
     /// <summary>
+    /// A window of time that slides, asked with the rare code: the objects that lie inside it whole keep the pages the code has
+    /// there, whatever its bound says, and only the one the bound falls in is read again. A window that takes other objects in,
+    /// and the code without one, answer from the same pages.
+    /// </summary>
+    [Fact]
+    public async Task AWindowThatSlidesKeepsThePagesOfTheObjectsInsideIt()
+    {
+        Event[] rows = Events();
+        await using MemoryObjectStore memory = new MemoryObjectStore();
+        await using CountingObjectStore store = new CountingObjectStore(memory);
+        DatasetOptions options = Options();
+        await WriteAsync(store, rows, options, compacts: false);
+        await using VortexDataset plain = await VortexDataset.OpenAsync(store, options with { KeepsPredicatePages = false }, Ct);
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(store, options, Ct);
+        Assert.Equal(4, dataset.ObjectCount);
+
+        // The first of four objects is cut by the bound, then by another a minute later; then the second is.
+        long first = await BytesAsync(Start.AddSeconds(5_000));
+        long slid = await BytesAsync(Start.AddSeconds(5_060));
+        long further = await BytesAsync(Start.AddSeconds(30_000));
+        long whole = await BytesAsync(null);
+
+        Assert.True(slid * 2 < first, $"{slid} bytes a minute later, {first} the first time");
+        Assert.True(further * 2 < first, $"{further} bytes over three objects, two of them read before, {first} the first time");
+        Assert.True(whole * 2 < first, $"{whole} bytes without a window, three objects of four read before, {first} the first time");
+
+        async Task<long> BytesAsync(DateTimeOffset? from)
+        {
+            string filter = $"Code >= {Rare} and Code <= {Rare}" + (from is { } bound ? $" and At >= '{bound:O}'" : "");
+            List<string> expected = await DatasetPlannerTests.AskAsync(plain, [], ["count()", "count_distinct(Body)"], filter, synopses: true);
+            store.Reset();
+            Assert.Equal(expected, await DatasetPlannerTests.AskAsync(dataset, [], ["count()", "count_distinct(Body)"], filter, synopses: true));
+            return store.BytesRead;
+        }
+    }
+
+    /// <summary>
     /// The same events in a sealed dataset: which batches held a row the filter kept is drawn from its plaintext, so its pages
     /// stay in the handle's memory and never reach the disk cache, and the filter asked again by the same handle still reads
     /// them alone.
@@ -147,8 +184,8 @@ public sealed partial class DatasetPredicatePagesTests
         Write = new VortexWriteOptions { BlockRows = 512, ChunkTargetBytes = 64 << 10 },
     };
 
-    /// <summary>Writes <paramref name="rows"/> in four objects, then compacts them into one level.</summary>
-    private static async Task WriteAsync(IObjectStore store, Event[] rows, DatasetOptions options)
+    /// <summary>Writes <paramref name="rows"/> in four objects, then compacts them into one level, unless told not to.</summary>
+    private static async Task WriteAsync(IObjectStore store, Event[] rows, DatasetOptions options, bool compacts = true)
     {
         await using VortexDataset writing = await VortexDataset.CreateAsync(store, Event.Schema, options, Ct);
         for (int from = 0; from < rows.Length; from += 25_000)
@@ -158,7 +195,7 @@ public sealed partial class DatasetPredicatePagesTests
             await writing.AppendAsync(draft, Ct);
         }
 
-        while (await writing.CompactAsync(new CompactionOptions { LevelZeroCeiling = 1 }, Ct) is not null)
+        while (compacts && await writing.CompactAsync(new CompactionOptions { LevelZeroCeiling = 1 }, Ct) is not null)
         {
         }
     }
