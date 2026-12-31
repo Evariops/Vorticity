@@ -103,7 +103,7 @@ public sealed class OrderedSpillTests
                 entries.Span.CopyTo(spill.Add(entries.Length));
                 return;
             }
-            catch (VortexMemoryException) when (spill.Space.IsRefused)
+            catch (NoRoomException)
             {
             }
         }

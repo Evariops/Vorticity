@@ -80,6 +80,9 @@ internal sealed class Room : MemoryHolder, IDisposable
 
     private bool _hasAhead;
 
+    /// <summary>What the lane made last is ahead of its reader: whoever lacks the room may have it let go of.</summary>
+    internal void HoldAhead() => Volatile.Write(ref _hasAhead, true);
+
     /// <summary>Lets go of what was made ready ahead, for the engine.</summary>
     internal void DropAhead()
     {
@@ -99,20 +102,18 @@ internal sealed class Room : MemoryHolder, IDisposable
     /// <summary>Whether what it holds stays for as long as its work: no one waits for it to come back.</summary>
     internal bool IsKept { get; init; }
 
-    /// <summary>
-    /// Whether what it holds serves a lane that goes on by another room of the work (<see cref="StandBehind"/>): it gives
-    /// nothing back before that one has its memory, and nobody waits for it to.
-    /// </summary>
-    internal bool IsBehind => Volatile.Read(ref _isBehind);
+    /// <summary>The attempt is done: what it was lent for all it needed and did not keep goes back.</summary>
+    internal void Settle()
+    {
+        long over;
+        lock (_gate)
+        {
+            _kept = 0;
+            over = _closed ? 0 : Over();
+        }
 
-    private bool _isBehind;
-
-    /// <summary>
-    /// From here to its next attempt (<see cref="FitAsync"/>), the lane goes on by another room of the work, if at all: that of
-    /// who reads the batch it gives, that of the rows it asks for, or that of a scan that reads for it. Said by each step of a
-    /// query whose batches are another step's; not by a scan, whose lane adds them to its state and comes back.
-    /// </summary>
-    internal void StandBehind() => Volatile.Write(ref _isBehind, true);
+        LetGo(over);
+    }
 
     /// <summary>
     /// Before an attempt, the first or one that was refused: waits for all the last one lacked. The attempt gave back all it
@@ -126,7 +127,7 @@ internal sealed class Room : MemoryHolder, IDisposable
     {
         long more;
         long over;
-        Volatile.Write(ref _isBehind, false);
+        Use();
         lock (_gate)
         {
             _kept = 0;
@@ -150,6 +151,7 @@ internal sealed class Room : MemoryHolder, IDisposable
     internal bool TryFit()
     {
         long more;
+        Use();
         lock (_gate)
         {
             _kept = 0;
@@ -191,6 +193,7 @@ internal sealed class Room : MemoryHolder, IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             if (TryDo(attempt, out T done))
             {
+                Settle();
                 return done;
             }
         }
@@ -206,7 +209,9 @@ internal sealed class Room : MemoryHolder, IDisposable
         {
             try
             {
-                return await attempt(cancellationToken).ConfigureAwait(false);
+                T done = await attempt(cancellationToken).ConfigureAwait(false);
+                Settle();
+                return done;
             }
             catch (VortexMemoryException) when (IsRefused)
             {
@@ -220,8 +225,16 @@ internal sealed class Room : MemoryHolder, IDisposable
     /// <summary>The next attempt is another one, smaller than the one refused: it waits for nothing the last one lacked.</summary>
     internal void Smaller() => Atomic.Write(ref _need, 0);
 
-    /// <summary>The attempt that was just refused cannot be cut: the failure that says so.</summary>
-    internal VortexMemoryException TooMuch() => Work.TooMuch("block that nothing cuts", Atomic.Read(in _need));
+    /// <summary>
+    /// The attempt that was just refused cannot be cut: the failure that says so. Whoever catches it does something else, which
+    /// waits for nothing this one lacked.
+    /// </summary>
+    internal VortexMemoryException TooMuch()
+    {
+        long need = Atomic.Read(in _need);
+        Smaller();
+        return Work.TooMuch("block that nothing cuts", need);
+    }
 
     /// <summary>
     /// Has <paramref name="bytes"/> lent ahead of blocks of a known size, which take them first, until <see cref="Unstock"/>;
@@ -257,6 +270,7 @@ internal sealed class Room : MemoryHolder, IDisposable
             return true;
         }
 
+        Use();
         lock (_gate)
         {
             Wanted = Math.Max(Work.PageBytes, Work.InPages(_stocked + bytes - _credit));
@@ -445,6 +459,20 @@ internal sealed class Room : MemoryHolder, IDisposable
         over = Math.Max(0, over - (over % Work.PageBytes));
         _credit -= over;
         return over;
+    }
+
+    /// <summary>
+    /// What is there for its next blocks, but for what a second attempt keeps for itself and what was lent ahead, which it gives
+    /// back. Under the engine's lock, for whoever lacks room.
+    /// </summary>
+    internal long GiveIdle()
+    {
+        lock (_gate)
+        {
+            long idle = _closed ? 0 : Math.Max(0, Math.Min(_credit - _stocked, _out + _credit - _kept));
+            _credit -= idle;
+            return idle;
+        }
     }
 
     private void LetGo(long bytes)

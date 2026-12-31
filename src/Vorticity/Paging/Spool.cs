@@ -138,7 +138,8 @@ internal sealed class Spool : MemoryHolder, IDisposable
     /// </summary>
     /// <remarks>
     /// It takes a step of <paramref name="to"/>'s, and so is called between two of them. An empty spool can fill again: who
-    /// reads it knows when those who fill it are done.
+    /// reads it knows when those who fill it are done. A page in memory goes by the disk when the memory has not its spare one
+    /// any more (<see cref="MemoryCeiling.Spare"/>): it could be written until now, and could not once it is a state's.
     /// </remarks>
     internal async ValueTask<SpooledPage> TakeAsync(Workspace to, CancellationToken cancellationToken)
     {
@@ -149,10 +150,10 @@ internal sealed class Spool : MemoryHolder, IDisposable
 
         while (true)
         {
-            TaskCompletionSource landing;
+            Task landing;
             using (Step step = await to.StepAsync(cancellationToken))
             {
-                if (Next(step.Space, out SpooledPage next) is not { } leaving)
+                if (TryTakeAsync(in step, out SpooledPage next) is not { } leaving)
                 {
                     return next;
                 }
@@ -160,7 +161,7 @@ internal sealed class Spool : MemoryHolder, IDisposable
                 landing = leaving;
             }
 
-            await HeldLane.AwaitAsync(new ValueTask(landing.Task.WaitAsync(cancellationToken))).ConfigureAwait(false);
+            await HeldLane.AwaitAsync(new ValueTask(landing.WaitAsync(cancellationToken))).ConfigureAwait(false);
         }
     }
 
@@ -169,7 +170,11 @@ internal sealed class Spool : MemoryHolder, IDisposable
     /// page, none once the spool is empty, read back before its next step if it lies on disk
     /// (<see cref="Workspace.Away"/>). Or what completes once the page, on its way to the disk, lands there: it is asked for again then.
     /// </summary>
-    internal Task? TryTakeAsync(in Step step, out SpooledPage page) => Next(step.Space, out page)?.Task;
+    internal Task? TryTakeAsync(in Step step, out SpooledPage page)
+    {
+        TaskCompletionSource? landing = Next(step.Space, out page, out LeavingPage leaving);
+        return leaving.Bytes is null ? landing?.Task : Engine.WriteAsync(leaving);
+    }
 
     /// <summary>Gives every page back, wherever it lies; one under way to the disk, once it lands.</summary>
     public void Dispose()
@@ -287,13 +292,17 @@ internal sealed class Spool : MemoryHolder, IDisposable
         }
     }
 
-    /// <summary>The next page goes to <paramref name="to"/>; or what tells that it landed, when it is on its way to the disk.</summary>
-    private TaskCompletionSource? Next(Workspace to, out SpooledPage taken)
+    /// <summary>
+    /// The next page goes to <paramref name="to"/>; or what tells that it landed, when it is on its way to the disk; or it is
+    /// <paramref name="leaving"/>, for the caller to write.
+    /// </summary>
+    private TaskCompletionSource? Next(Workspace to, out SpooledPage taken, out LeavingPage leaving)
     {
         lock (Engine.Gate)
         {
             ObjectDisposedException.ThrowIf(Ended, this);
             taken = default;
+            leaving = default;
             if (_first == _next)
             {
                 return null;
@@ -306,14 +315,23 @@ internal sealed class Spool : MemoryHolder, IDisposable
             }
 
             int used = entry.Used;
-            if (entry.Bytes is { } bytes)
+            if (entry.Bytes is not { } bytes)
+            {
+                taken = new SpooledPage(to.Receive(entry.Address, used), used);
+            }
+            else if (Engine.HasSpare(Work))
             {
                 Unlink(ref entry);
                 taken = new SpooledPage(to.Receive(bytes), used);
             }
+
             else
             {
-                taken = new SpooledPage(to.Receive(entry.Address, used), used);
+                Unlink(ref entry);
+                entry.Leaving = true;
+                leaving = new LeavingPage(this, _first, bytes, used);
+                Engine.Departs(leaving);
+                return null;
             }
 
             entry = default;

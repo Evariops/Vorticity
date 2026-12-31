@@ -155,6 +155,40 @@ public sealed partial class PacketsTests
                 g.Max(x => x.Value), g.Min(x => x.Real), g.First().Small, g.Last().Value));
     }
 
+    /// <summary>
+    /// One table that holds every group goes to pages after its reader took the first ones, for another who lacks its room: what
+    /// is left comes back whole, once.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task ATableThatGoesAsItIsReadComesBackWhole(int degree)
+    {
+        await WithFileAsync(Rows_(keys: 60_000, count: 2 * Rows), async path =>
+        {
+            Dictionary<int, KeyStats> reference = await ReferenceAsync(path);
+            QueryMemoryBudget budget = Budgets.Of(64L << 20);
+            await using VortexSession session = Session(degree, budget);
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            Vorticity.Aggregation query = Query(file);
+            List<KeyStats> read = [];
+            await foreach (KeyStats group in query.As<KeyStats>().ToRecordsAsync(Ct))
+            {
+                read.Add(group);
+                if (read.Count == 1)
+                {
+                    // Most of the budget, for a moment: what the reader did not take yet is in its way.
+                    using IDisposable others = Budgets.Press(budget, 40L << 20);
+                    using TestMemory hungry = new TestMemory(budget);
+                    await hungry.HoldAsync(20L << 20, Ct);
+                }
+            }
+
+            Assert.Equal(reference, ByKey(read));
+            Assert.Equal(0, budget.ReservedBytes);
+        });
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -198,7 +198,7 @@ public sealed partial class MemoryWallTests
         List<long> rows = [Of(reader.Current)];
 
         // What is left of the budget, taken for a question that then lacks a page.
-        using IDisposable others = Budgets.Press(budget, budget.CeilingBytes - budget.ReservedBytes);
+        using (Budgets.Press(budget, budget.CeilingBytes - budget.ReservedBytes))
         using (TestMemory hungry = new TestMemory(budget))
         {
             await Assert.ThrowsAnyAsync<Exception>(() => hungry.HoldAsync(1L << 20, Ct).WaitAsync(s_patience, Ct));

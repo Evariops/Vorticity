@@ -373,8 +373,6 @@ internal static class ChosenFetch
         Block<int> groupOf = default;
         try
         {
-            // It holds what the groups are read in until the scan is done.
-            outcome.Room?.StandBehind();
             positions = Blocks.Rent<long>(account, entries);
             owners = Blocks.Rent<long>(account, entries);
             rowOf = Blocks.Rent<int>(account, entries);

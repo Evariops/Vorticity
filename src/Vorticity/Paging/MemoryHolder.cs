@@ -1,3 +1,6 @@
+using System.Threading;
+using Vorticity.Execution;
+
 namespace Vorticity.Paging;
 
 /// <summary>
@@ -7,7 +10,22 @@ namespace Vorticity.Paging;
 internal abstract class MemoryHolder
 {
     /// <summary>A holder of <paramref name="work"/>'s memory.</summary>
-    private protected MemoryHolder(Work work) => Work = work;
+    private protected MemoryHolder(Work work)
+    {
+        Work = work;
+        _lane = HeldLane.Current;
+    }
+
+    private HeldLane? _lane;
+
+    /// <summary>
+    /// The lane that uses it, as far as anyone knows: while that computes, what it holds comes back sooner or later. Null for a
+    /// flow that has none.
+    /// </summary>
+    internal HeldLane? Lane => Volatile.Read(ref _lane);
+
+    /// <summary>The current flow uses it from here on.</summary>
+    internal void Use() => Volatile.Write(ref _lane, HeldLane.Current);
 
     /// <summary>The work whose memory this is.</summary>
     internal Work Work { get; }
@@ -22,7 +40,7 @@ internal abstract class MemoryHolder
 
     /// <summary>
     /// Whether its lane keeps something it can let go of when it is told that the memory will not have what it asks for: a
-    /// state it reads, which it then lays out. It is told before those that could only do with less.
+    /// state it reads, which it then lays out, rows it takes fewer of. It is told before those that could only do with less.
     /// </summary>
     internal bool Yields { get; set; }
 

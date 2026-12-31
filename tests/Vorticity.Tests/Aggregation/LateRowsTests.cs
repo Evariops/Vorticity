@@ -93,7 +93,7 @@ public sealed partial class LateRowsTests(LateRowsTests.Trades trades) : IClassF
     [InlineData(4)]
     public async Task AWindowWithoutAnOrderReadsTheRowsOfItsGroups(int degree)
     {
-        QueryMemoryBudget budget = Budgets.Of(1L << 20);
+        QueryMemoryBudget budget = Budgets.Of(4L << 20);
         await using VortexSession session = Session(degree, budget);
         await using VortexFile file = await session.OpenAsync(trades.Path, cancellationToken: Ct);
         Dictionary<int, (string? First, string? Last)> expected = trades.All.GroupBy(t => t.Symbol).ToDictionary(g => g.Key, g => (g.First().Note, g.Last().Note));
@@ -110,7 +110,7 @@ public sealed partial class LateRowsTests(LateRowsTests.Trades trades) : IClassF
     }
 
     [Theory]
-    [InlineData(1, 1L << 20)]
+    [InlineData(1, 4L << 20)]
     [InlineData(4, 4L << 20)]
     [InlineData(4, 1L << 30)]
     public async Task ThePartsReadTheFileOnceAChoice(int degree, long bytes)

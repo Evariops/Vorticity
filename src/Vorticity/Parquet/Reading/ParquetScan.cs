@@ -84,6 +84,7 @@ internal sealed class ParquetScan : IAsyncEnumerator<RecordBatch>, IFilteredBatc
 
                 RecordBatch batch = _batches.Current;
                 _next = batch.StartRow + batch.RowCount;
+                _room.Settle();
                 _away = _owner?.Work.AtCaller() ?? default;
                 return true;
             }

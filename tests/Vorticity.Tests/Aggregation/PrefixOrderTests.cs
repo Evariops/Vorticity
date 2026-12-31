@@ -59,7 +59,7 @@ public sealed class PrefixOrderTests
     }
 
     [Fact]
-    public void AnOrderItsBudgetDoesNotHoldIsMadeAndGivesEverythingBack()
+    public void AnOrderRefusedGivesEverythingBackAndIsMadeInARoomThatHoldsIt()
     {
         // 131 071 nodes and the root: the values take a block of 1 MiB, the depths one of 512 KiB, and the budget of
         // 1.25 MiB holds the first alone.
@@ -74,13 +74,16 @@ public sealed class PrefixOrderTests
                 nodes[i] = table.Child(0, element);
             }
 
-            QueryMemoryBudget budget = Budgets.Of(5 * Mib / 4, QueryMemoryBudget.Process);
-            using TestMemory memory = new TestMemory(budget);
             int[] ordered = [.. nodes];
-            PrefixQuery.Order(
-                table, ordered, memory.Account, new PrefixAggregate(0, Ending: false), descending: true, lists: 1, keep: long.MaxValue, TestContext.Current.CancellationToken);
+            using (TestMemory small = new TestMemory(Budgets.Of(5 * Mib / 4)))
+            {
+                Assert.ThrowsAny<VortexMemoryException>(() => Order(table, ordered, small));
+                Assert.Equal(0, small.Held);
+            }
+
+            using TestMemory memory = new TestMemory(Budgets.Of(16 * Mib));
+            Order(table, ordered, memory);
             Assert.Equal(nodes, Enumerable.Order(ordered));
-            Assert.True(budget.PeakBytes > 5 * Mib / 4, $"{budget.PeakBytes:N0} bytes held at most");
             Assert.Equal(0, memory.Held);
         }
         finally
@@ -88,4 +91,8 @@ public sealed class PrefixOrderTests
             table.Release();
         }
     }
+
+    private static void Order(PrefixTable table, int[] nodes, TestMemory memory)
+        => PrefixQuery.Order(
+            table, nodes, memory.Account, new PrefixAggregate(0, Ending: false), descending: true, lists: 1, keep: long.MaxValue, TestContext.Current.CancellationToken);
 }

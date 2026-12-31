@@ -406,6 +406,7 @@ internal sealed class PartRows : IAsyncDisposable
             AggregateSlot[] slots = new AggregateSlot[plan.Aggregates.Length];
             slots[plan.IndexOf(plan.ChosenRows[choice].Row)] = _positions;
             _room = rows._work!.OpenRoom();
+            _room.Yields = true;
             _outcome = new AggregationOutcome(plan, slots, null, default, count: 0) { Room = _room };
 
             VortexSchema schema = rows.SchemaOf(choice + 1);
@@ -462,7 +463,7 @@ internal sealed class PartRows : IAsyncDisposable
                     await TakeAsync(batch, _done, count).ConfigureAwait(false);
                     _done = _done + count < batch.RowCount ? _done + count : 0;
                     _given += count;
-                    _room.StandBehind();
+                    _room.Settle();
                     return true;
                 }
                 catch (VortexMemoryException) when (_room.IsRefused || count > 1)

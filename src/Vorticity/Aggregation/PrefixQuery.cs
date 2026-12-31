@@ -380,7 +380,9 @@ internal sealed class PrefixQuery : ResultQuery
                     Columns.Truncate(0);
                     int built = build(asked);
                     _arena.ResetKeepingBlocks();
-                    return _batch = RecordBatch.Over(_arena, Columns.Build(_arena, built), start, _batch);
+                    _batch = RecordBatch.Over(_arena, Columns.Build(_arena, built), start, _batch);
+                    room.Settle();
+                    return _batch;
                 }
                 catch (VortexMemoryException) when (room.IsRefused)
                 {
@@ -458,7 +460,6 @@ internal sealed class PrefixQuery : ResultQuery
 
                 Blocks.Return(account, kept);
                 kept = default;
-                room.StandBehind();
             }
         }
         finally

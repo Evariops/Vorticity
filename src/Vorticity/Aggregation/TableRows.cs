@@ -25,6 +25,11 @@ internal sealed class TableRows : IAsyncDisposable
     private int _given;
     private bool _read;
 
+    // The groups of the batch made ahead of its reader, not known to be taken; and those taken that lie first in the pages the
+    // table went to since.
+    private int _ahead;
+    private int _passed;
+
     // The groups the table laid out before they were given, once it did.
     private Packets? _aside;
 
@@ -43,7 +48,7 @@ internal sealed class TableRows : IAsyncDisposable
     internal async ValueTask<bool> TryChooseAsync(CancellationToken cancellationToken)
     {
         // Some of its groups went before any was read: the rest follows them, and its packets are read instead.
-        await _table.PinAsync(cancellationToken, _lane.Room).ConfigureAwait(false);
+        await _table.PinAsync(cancellationToken).ConfigureAwait(false);
         if (_aside is null && _table.HasAside)
         {
             _table.Unpin();
@@ -55,6 +60,9 @@ internal sealed class TableRows : IAsyncDisposable
         {
             outcome = await _lane.ReadAsync(_table, cancellationToken).ConfigureAwait(false);
             (_groups, _given, _count) = await _lane.ChooseAsync(outcome, _aside is not null, cancellationToken).ConfigureAwait(false);
+            int passed = Math.Min(_passed, _count - _given);
+            _given += passed;
+            _passed -= passed;
             _outcome = outcome;
             return true;
         }
@@ -83,8 +91,19 @@ internal sealed class TableRows : IAsyncDisposable
         return _table.TakeAside() ?? throw new InvalidOperationException("A table of groups was cut in no packet.");
     }
 
-    /// <summary>The next batch, which its reader gives back to its lane; null past the last.</summary>
-    internal async ValueTask<PartSlate?> NextAsync(CancellationToken cancellationToken)
+    /// <summary>The last batch, made ahead of its reader and let go of before that took it.</summary>
+    internal async ValueTask<PartSlate> AgainAsync(CancellationToken cancellationToken)
+    {
+        _ahead = 0;
+        return await NextAsync(cancellationToken, isAhead: true).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("The groups of a batch let go of are not there any more.");
+    }
+
+    /// <summary>
+    /// The next batch, which its reader gives back to its lane; null past the last. One made ahead of its reader
+    /// (<paramref name="isAhead"/>) is taken for read once the next is asked for: until then it may be made again.
+    /// </summary>
+    internal async ValueTask<PartSlate?> NextAsync(CancellationToken cancellationToken, bool isAhead = false)
     {
         while (true)
         {
@@ -108,6 +127,9 @@ internal sealed class TableRows : IAsyncDisposable
                 continue;
             }
 
+            _given += _ahead;
+            _ahead = 0;
+
             if (_given == _count)
             {
                 // A table is read once; pages may hold more.
@@ -120,7 +142,15 @@ internal sealed class TableRows : IAsyncDisposable
             try
             {
                 PartSlate slate = await _lane.BuildAsync(_outcome, _groups, _given, _count, cuts: !_table.CanLayOut, cancellationToken).ConfigureAwait(false);
-                _given += slate.Rows;
+                if (isAhead)
+                {
+                    _ahead = slate.Rows;
+                }
+                else
+                {
+                    _given += slate.Rows;
+                }
+
                 return slate;
             }
             catch (VortexMemoryException) when (_table.CanLayOut)
@@ -151,7 +181,7 @@ internal sealed class TableRows : IAsyncDisposable
     /// <summary>The table stays from here on; false when it went meanwhile, its groups to come back a chunk at a time.</summary>
     private async ValueTask<bool> PinAsync(CancellationToken cancellationToken)
     {
-        await _table.PinAsync(cancellationToken, _lane.Room).ConfigureAwait(false);
+        await _table.PinAsync(cancellationToken).ConfigureAwait(false);
         if (_table.TakeAside() is not { } aside)
         {
             return true;
@@ -160,6 +190,8 @@ internal sealed class TableRows : IAsyncDisposable
         LetSelectionGo();
         _table.Unpin(default, 0, 0);
         _aside = aside;
+        _passed = _ahead;
+        _ahead = 0;
         return false;
     }
 

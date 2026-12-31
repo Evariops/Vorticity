@@ -1094,8 +1094,16 @@ internal sealed partial class TerminalScan
         /// The part to decode, its first half when the memory will never have that much.
         /// </summary>
         /// <exception cref="VortexMemoryException">One row takes more than the memory will ever have.</exception>
-        internal ValueTask<RowRange> FitAsync(RowRange part, CancellationToken cancellationToken) =>
-            Room.IsRefused ? WaitAsync(part, cancellationToken) : new ValueTask<RowRange>(part);
+        internal ValueTask<RowRange> FitAsync(RowRange part, CancellationToken cancellationToken)
+        {
+            if (Room.IsRefused)
+            {
+                return WaitAsync(part, cancellationToken);
+            }
+
+            Room.Settle();
+            return new ValueTask<RowRange>(part);
+        }
 
         private async ValueTask<RowRange> WaitAsync(RowRange part, CancellationToken cancellationToken)
         {

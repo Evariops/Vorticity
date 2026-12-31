@@ -195,6 +195,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
     internal IAsyncEnumerator<RecordBatch> SortedAsync(CancellationToken cancellationToken)
     {
         _room ??= _work.OpenRoom();
+        _room.Yields = true;
         return new SortedRows(this, cancellationToken);
     }
 
@@ -578,7 +579,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
 
                         if (TryNext(store))
                         {
-                            Room.StandBehind();
+                            Room.Settle();
                             return true;
                         }
 
@@ -609,7 +610,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
                 _merge = new Merge(sort, sort._runs, isWhole: false, cancellationToken) { Delivered = delivered };
             }
 
-            Room.StandBehind();
+            Room.Settle();
             return true;
         }
 

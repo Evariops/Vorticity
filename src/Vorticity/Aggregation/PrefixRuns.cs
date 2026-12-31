@@ -102,7 +102,6 @@ internal sealed class PrefixLane : ISpillable, IDisposable
         using (Step step = await other.Space.StepAsync(cancellationToken))
         {
             other.Space.IsPinned = true;
-            other.Space.PinnedFor = Space;
         }
 
         if (other.Table is not { } table)
@@ -715,7 +714,7 @@ internal sealed class PrefixPieces : IDisposable
             {
                 if (TryFill(in step, room, out landing) is { } more)
                 {
-                    room.StandBehind();
+                    room.Settle();
                     _isEnded = !more;
                     return more || _table!.Count > First;
                 }

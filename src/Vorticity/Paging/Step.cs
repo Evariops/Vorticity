@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading.Tasks;
+using Vorticity.Buffers;
 
 namespace Vorticity.Paging;
 
@@ -53,19 +54,13 @@ internal readonly ref struct Step : IDisposable
 
     /// <summary>
     /// A block of <paramref name="bytes"/> bytes, not cleared, if there is room now: something faster is done with it, which
-    /// goes without all the same. Refused, nobody waits for it.
+    /// goes without all the same. Refused, nobody waits for it. Never of the page kept for who lays a state out
+    /// (<see cref="MemoryCeiling.Spare"/>), which another may need meanwhile.
     /// </summary>
     internal bool TryRentSpare(long bytes, out Block block)
     {
-        long wanted = _space.Wanted;
-        if (bytes <= int.MaxValue && _space.TryRent((int)bytes, clears: false, out block))
-        {
-            return true;
-        }
-
-        _space.Wanted = wanted;
         block = default;
-        return false;
+        return bytes <= int.MaxValue && _space.TryStock(Blocks.BytesFor<byte>((int)bytes)) && _space.TryRent((int)bytes, clears: false, out block);
     }
 
     /// <summary>Gives <paramref name="block"/> back, and forgets it; nothing for one never rented.</summary>

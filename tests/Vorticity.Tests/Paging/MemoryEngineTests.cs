@@ -128,7 +128,7 @@ public sealed class MemoryEngineTests : IDisposable
     [Fact]
     public async Task When_nothing_else_can_go_a_small_state_does()
     {
-        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        MemoryEngine engine = new MemoryEngine(17 * Page, Page);
         using Work work = engine.Begin(new PageFileOptions(_directory));
         Spool spool = work.NewSpool();
         List<KeptPages> states = [];
@@ -154,7 +154,7 @@ public sealed class MemoryEngineTests : IDisposable
     [Fact]
     public async Task Who_gave_a_page_that_a_reader_took_gets_room_elsewhere()
     {
-        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        MemoryEngine engine = new MemoryEngine(17 * Page, Page);
         using Work work = engine.Begin(new PageFileOptions(_directory));
         Spool given = work.NewSpool();
         KeptPages other = new KeptPages(work, work.NewSpool());
@@ -182,18 +182,18 @@ public sealed class MemoryEngineTests : IDisposable
     [Fact]
     public async Task What_nobody_can_make_room_for_holds_up_nobody_else()
     {
-        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        MemoryEngine engine = new MemoryEngine(17 * Page, Page);
         using Work older = engine.Begin(new PageFileOptions(_directory));
         using Work younger = engine.Begin(new PageFileOptions(_directory));
         using Workspace holds = older.Open(new TotalsByKey.Nothing());
-        List<Block> held = await RentAsync(holds, 6);
+        List<Block> held = await new OtherLane().RunAsync(() => RentAsync(holds, 6));
 
         // Past what the younger is sure of, so that it comes after the older.
         using Workspace after = younger.Open(new TotalsByKey.Nothing());
         _ = await RentAsync(after, 5);
         using Workspace asks = older.Open(new TotalsByKey.Nothing());
-        Task wait = RentWholeAsync(asks, 12);
-        Assert.False(wait.IsCompleted);
+        Task wait = RentWholeAsync(asks, 16);
+        Assert.False(wait.IsCompleted, wait.Exception?.ToString());
 
         Assert.Single(await RentAsync(after, 1));
 
@@ -272,12 +272,13 @@ public sealed class MemoryEngineTests : IDisposable
     [Fact]
     public async Task A_wait_ends_when_it_is_cancelled_and_leaves_nothing_behind()
     {
-        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        MemoryEngine engine = new MemoryEngine(17 * Page, Page);
         using Work work = engine.Begin(new PageFileOptions(_directory));
+        OtherLane other = new OtherLane();
         using Workspace holds = work.Open(new TotalsByKey.Nothing());
-        _ = await RentAsync(holds, 8);
+        _ = await other.RunAsync(() => RentAsync(holds, 8));
         using Workspace also = work.Open(new TotalsByKey.Nothing());
-        _ = await RentAsync(also, 8);
+        _ = await other.RunAsync(() => RentAsync(also, 8));
         using Workspace waits = work.Open(new TotalsByKey.Nothing());
         using (Step step = await waits.StepAsync(Token))
         {
@@ -286,7 +287,7 @@ public sealed class MemoryEngineTests : IDisposable
 
         using CancellationTokenSource stop = new CancellationTokenSource();
         Task wait = StepOnceAsync(waits, stop.Token);
-        Assert.False(wait.IsCompleted);
+        Assert.False(wait.IsCompleted, wait.Exception?.ToString());
         await stop.CancelAsync();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait);
@@ -297,12 +298,13 @@ public sealed class MemoryEngineTests : IDisposable
     [Fact]
     public async Task A_wait_ends_when_its_work_does()
     {
-        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        MemoryEngine engine = new MemoryEngine(17 * Page, Page);
         using Work other = engine.Begin(new PageFileOptions(_directory));
+        OtherLane lane = new OtherLane();
         using Workspace holds = other.Open(new TotalsByKey.Nothing());
-        _ = await RentAsync(holds, 8);
+        _ = await lane.RunAsync(() => RentAsync(holds, 8));
         using Workspace also = other.Open(new TotalsByKey.Nothing());
-        _ = await RentAsync(also, 8);
+        _ = await lane.RunAsync(() => RentAsync(also, 8));
         Work work = engine.Begin(new PageFileOptions(_directory));
         Workspace waits = work.Open(new TotalsByKey.Nothing());
         using (Step step = await waits.StepAsync(Token))

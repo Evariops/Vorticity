@@ -107,7 +107,7 @@ public sealed partial class ScarceMemoryTests(ScarceMemoryTests.Files files) : I
             {
                 foreach (int degree in (int[])[1, 4])
                 {
-                    foreach (int kib in (int[])[4_096, 1_024])
+                    foreach (int kib in (int[])[4_096, 16_384])
                     {
                         cases.Add(question, degree, kib);
                     }

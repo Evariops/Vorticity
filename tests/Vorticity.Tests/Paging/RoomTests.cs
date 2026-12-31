@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Buffers;
+using Vorticity.Execution;
 using Vorticity.Paging;
 using Xunit;
 
@@ -41,7 +42,7 @@ public sealed class RoomTests
     {
         MemoryEngine engine = new MemoryEngine(64 * Page, Page);
         using Work work = engine.Begin();
-        using Room first = work.OpenRoom();
+        using Room first = await new OtherLane().DoAsync(() => work.OpenRoom());
         using Room second = work.OpenRoom();
         Assert.True(first.Account.TryTake(16 * Page));
 
@@ -108,23 +109,68 @@ public sealed class RoomTests
     }
 
     [Fact]
-    public async Task Nobody_waits_for_a_step_whose_batch_another_step_reads()
+    public async Task Nobody_waits_for_a_lane_that_waits_itself_nor_for_one_that_ended()
     {
         MemoryEngine engine = new MemoryEngine(64 * Page, Page);
         using Work work = engine.Begin();
-        using Room given = work.OpenRoom();
+        OtherLane other = new OtherLane();
+        using Room given = await other.DoAsync(() => work.OpenRoom());
         using Room reader = work.OpenRoom();
         Assert.True(given.Account.TryTake(10 * Page));
         Assert.False(reader.Account.TryTake(30 * Page));
         Task<bool> wait = reader.FitAsync(Token).AsTask();
         Assert.False(wait.IsCompleted);
 
-        // The batch is the reader's until it asks for the next one: the reader has the rest of the memory.
-        given.StandBehind();
+        // It ends, its batch left to who reads it: the reader has the rest of the memory.
+        other.Held.Exit();
         engine.Moved();
         Assert.True(await wait);
         Assert.True(reader.Account.TryTake(30 * Page));
         Assert.Equal(40 * Page, reader.Out + given.Out);
+    }
+
+    /// <summary>
+    /// A lane that computes has a batch, which it gives back soon; but the one that asks lacks room for what it has itself, and
+    /// has it at once rather than wait for a batch that would not do.
+    /// </summary>
+    [Fact]
+    public async Task Nobody_waits_for_a_batch_that_would_not_do()
+    {
+        MemoryEngine engine = new MemoryEngine(64 * Page, Page);
+        using Work work = engine.Begin();
+        OtherLane other = new OtherLane();
+        using Room given = await other.DoAsync(() => work.OpenRoom());
+        using Room outer = work.OpenRoom();
+        using Room nested = work.OpenRoom();
+        Assert.True(given.Account.TryTake(2 * Page));
+        Assert.True(outer.Account.TryTake(28 * Page));
+        Assert.False(nested.Account.TryTake(8 * Page));
+        Assert.True(await nested.FitAsync(Token).AsTask().WaitAsync(TimeSpan.FromSeconds(20), Token));
+        Assert.True(nested.Account.TryTake(8 * Page));
+        other.Held.Exit();
+    }
+
+    /// <summary>What a page has left once a small block is cut from it is nobody's when another lacks room: nothing is laid out for it.</summary>
+    [Fact]
+    public async Task What_is_left_of_the_pages_at_rest_goes_to_who_lacks_room()
+    {
+        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        using Work work = engine.Begin();
+        List<Workspace> small = [.. Enumerable.Range(0, 8).Select(_ => work.Open(new TotalsByKey.Nothing()))];
+        foreach (Workspace space in small)
+        {
+            using Step step = await space.StepAsync(Token);
+            Assert.True(step.TryRent(Page / 4, out _));
+        }
+
+        Assert.Equal(8 * Page, engine.State.Taken);
+        using Room room = work.OpenRoom();
+        Assert.False(room.Account.TryTake(8 * Page));
+        Assert.True(await room.FitAsync(Token));
+        Assert.True(room.Account.TryTake(8 * Page));
+        Assert.Equal(10 * Page, engine.State.Taken);
+        Assert.Equal(0, engine.State.LaidOut);
+        small.ForEach(static space => space.Dispose());
     }
 
     [Fact]
@@ -162,7 +208,7 @@ public sealed class RoomTests
         // Past what there is, lent nothing now, and later once it is given back.
         Assert.False(writer.TryStock(30 * Page));
         Assert.InRange(engine.State.Taken, 8 * Page, 9 * Page);
-        using Room lane = work.OpenRoom();
+        using Room lane = await new OtherLane().DoAsync(() => work.OpenRoom());
         Assert.True(lane.Account.TryTake(20 * Page));
         Task<bool> wait = writer.StockAsync(20 * Page, Token).AsTask();
         Assert.False(wait.IsCompleted);
@@ -217,10 +263,14 @@ public sealed class RoomTests
     {
         MemoryEngine engine = new MemoryEngine(64 * Page, Page);
         using Work work = engine.Begin();
+        LaneBudget lanes = new LaneBudget(20);
         List<Room> rooms = [.. Enumerable.Range(0, 20).Select(_ => work.OpenRoom())];
         await Task.WhenAll(rooms.Select(room => Task.Run(
             async () =>
             {
+                HeldLane lane = new HeldLane(lanes);
+                Assert.True(lane.TryEnter());
+                HeldLane.MakeCurrent(lane);
                 for (int batch = 1; batch < 200; batch++)
                 {
                     long bytes = (1 + (batch % 5)) * Page;

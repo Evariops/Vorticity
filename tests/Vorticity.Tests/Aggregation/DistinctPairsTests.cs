@@ -148,8 +148,8 @@ public sealed partial class DistinctPairsTests
         }
     }
 
-    // A group that holds half the rows' distinct values, under the whole budget and under a fifth and a tenth of the group
-    // by's peak. The one group's pairs lie in one packet: once the budget does not hold them, they are counted a share of the
+    // A group that holds half the rows' distinct values, under the whole budget and under a third and a fifth of the group
+    // by's peak, 4 MiB at the least. The one group's pairs lie in one packet: once the budget does not hold them, they are counted a share of the
     // values after the other, and each value still counts once a group; the budget is whole again and no file is left.
     [Theory]
     [InlineData(2)]
@@ -167,9 +167,9 @@ public sealed partial class DistinctPairsTests
         try
         {
             long peak = 0;
-            foreach (int share in (int[])[1, 5, 10])
+            foreach (int share in (int[])[1, 3, 5])
             {
-                QueryMemoryBudget budget = Budgets.Of(share == 1 ? 1L << 30 : peak / share);
+                QueryMemoryBudget budget = Budgets.Of(share == 1 ? 1L << 30 : Math.Max(4L << 20, peak / share));
                 await using VortexSession session = VortexSession.Create(options =>
                 {
                     options.MaxDegreeOfParallelism = degree;

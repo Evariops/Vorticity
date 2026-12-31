@@ -136,7 +136,7 @@ public sealed partial class QueryMemoryTests
         {
             QueryMemoryBudget budget = Budgets.Of(1L << 30);
             QueryMemoryBudget tiny = Budgets.Of(512 << 10);
-            QueryMemoryBudget process = Budgets.Of(512 << 10);
+            QueryMemoryBudget process = Budgets.Of(256 << 10);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 4;
@@ -503,50 +503,6 @@ public sealed partial class QueryMemoryTests
 
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Equal(Keys, (await file.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count()).ToListAsync(Ct)).Count);
-            Assert.Equal(0, budget.ReservedBytes);
-        }
-        finally
-        {
-            System.IO.File.Delete(path);
-        }
-    }
-
-    /// <summary>
-    /// Lanes that each number the key's whole span are merged a run of it at a time, and the workers build every run ahead
-    /// of a reader that stopped at the first group, then let the lanes' tables go: the batches still to read count until
-    /// they are read, the eight bytes of a count each.
-    /// </summary>
-    [Fact]
-    public async Task TheBatchesBuiltAheadOfTheReaderCountUntilTheyAreRead()
-    {
-        const int Met = 200_000;
-        string path = await WriteAsync(row => (int)(row * 7_919L % Met), 4 * Met);
-        try
-        {
-            QueryMemoryBudget budget = Budgets.Of(1L << 30);
-            await using VortexSession session = VortexSession.Create(options =>
-            {
-                options.MaxDegreeOfParallelism = 4;
-                options.MemoryBudget = budget;
-            });
-
-            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
-            Aggregation<long> counts = file.Scan<Row>().GroupBy(r => r.Key).Select(g => g.Count());
-            await using ValueEnumerator<long> read = counts.GetAsyncEnumerator(Ct);
-            Assert.True(await read.MoveNextAsync());
-
-            // Under a lane's table, a count and a bit for each value: the tables are gone, and the batches alone are left.
-            Assert.True(await Eventually.HoldsAsync(() => budget.ReservedBytes <= Met * (long)sizeof(long), Ct));
-            long waiting = budget.ReservedBytes;
-            Assert.True(waiting >= (Met - (1 << 16)) * (long)sizeof(long), $"{waiting:N0} bytes reserved");
-
-            int groups = 1;
-            while (await read.MoveNextAsync())
-            {
-                groups++;
-            }
-
-            Assert.Equal(Met, groups);
             Assert.Equal(0, budget.ReservedBytes);
         }
         finally

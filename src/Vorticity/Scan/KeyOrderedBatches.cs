@@ -797,6 +797,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
                     (int Root, long First) window = await ExecuteAsync(rows).ConfigureAwait(false);
                     _over = count - rows;
                     _rows.AsSpan(rows, _over).CopyTo(_rows.AsSpan());
+                    _room.Settle();
                     return window;
                 }
                 catch (VortexMemoryException refused) when (refused.Asked > 0 && _room.IsRefused)

@@ -65,10 +65,10 @@ internal sealed class AggregationOutcome
     /// <summary>
     /// The groups of a table, every one, in the order they were numbered: an order is asked for, with <c>OrderBy</c>. Under the
     /// tests' <see cref="AggregationPlan.ShuffledOrder"/>, in one the process's seed and their count draw, the same for two
-    /// identical queries of a process.
+    /// identical queries of a process; but for groups <paramref name="ordered"/> before they were numbered, a chunk of a result.
     /// </summary>
     /// <exception cref="VortexMemoryException">The room has no place for the order now (<see cref="Paging.Room.IsRefused"/>).</exception>
-    internal static AggregationOutcome Of(AggregationPlan plan, AggregateSlot[] slots, GroupKeys? keys, Room? room)
+    internal static AggregationOutcome Of(AggregationPlan plan, AggregateSlot[] slots, GroupKeys? keys, Room? room, bool ordered = false)
     {
         int count = keys?.Count ?? 1;
         Block<int> order = Blocks.Rent<int>(room?.Account ?? MemoryAccount.Kept, Math.Max(1, count));
@@ -77,7 +77,7 @@ internal sealed class AggregationOutcome
             order[g] = g;
         }
 
-        if (AggregationPlan.ShuffledOrder && count > 1)
+        if (AggregationPlan.ShuffledOrder && !ordered && count > 1)
         {
             new Random(unchecked((int)(MergeHash.Seed ^ (ulong)count))).Shuffle(order.AsSpan(0, count));
         }

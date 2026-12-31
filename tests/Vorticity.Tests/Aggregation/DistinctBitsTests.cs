@@ -195,7 +195,7 @@ public sealed class DistinctBitsTests
         }
 
         Assert.Equal(step == 1, pairs.Bits is not null);
-        Assert.True(pairs.TryRenumber(numbers));
+        pairs.Renumber(numbers);
         Assert.Equal(200, pairs.Count);
         for (int i = 0; i < 200; i++)
         {

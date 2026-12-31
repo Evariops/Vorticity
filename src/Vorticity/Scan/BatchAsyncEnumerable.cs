@@ -757,7 +757,7 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
             lanes.Decoded = decoded;
             lanes.ReadAhead = further;
             lanes.Return(lanes.Add(_lanes[0]!));
-            _room.LetAheadGo = LetAheadGo;
+            _room.LetAheadGo = () => _ = LetAheadGo();
             if (handover is not null)
             {
                 lanes.Handover = handover;
@@ -3338,7 +3338,9 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
                         await ReadSplitAsync(lane).ConfigureAwait(false);
                     }
 
-                    return DecodeSplit(lane);
+                    int root = DecodeSplit(lane);
+                    _room.Settle();
+                    return root;
                 }
                 catch (ChunkBusyException decoding)
                 {
@@ -3369,9 +3371,10 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
     /// </summary>
     private async ValueTask<bool> LetAllGoAsync(long sequence)
     {
-        if (_room.HasAhead && _extras is LaneWindow)
+        // Asked of the lanes themselves: one that ended since the room was told to let go of what is ahead may have taken
+        // nothing more of it, and its batch lies in the chunks the scan keeps.
+        if (LetAheadGo())
         {
-            _room.DropAhead();
             return true;
         }
 
@@ -3469,20 +3472,22 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
 
     /// <summary>
     /// Lets go of the batches read or decoded ahead of the consumer and not delivered, for whoever lacks room: each is made
-    /// again by the consumer when it comes to it. A split still being read or decoded is left to end. On any flow.
+    /// again by the consumer when it comes to it. A split still being read or decoded is left to end. On any flow. Whether
+    /// there was a batch to let go of.
     /// </summary>
-    private void LetAheadGo()
+    private bool LetAheadGo()
     {
         if (_extras is not LaneWindow lanes)
         {
-            return;
+            return false;
         }
 
+        bool any = false;
         using (EnterLanes())
         {
             if (_disposed)
             {
-                return;
+                return false;
             }
 
             for (long split = _delivered; split < _started - lanes.Queued; split++)
@@ -3499,6 +3504,7 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
                 lane.Context.ResetBatch();
                 lane.Context.LetKeptGo();
                 lane.Dropped = true;
+                any = true;
             }
 
             // And the blocks the lanes that hold no split keep for their next batch.
@@ -3507,6 +3513,8 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
                 lanes.LaneAt(i).Context.LetKeptGo();
             }
         }
+
+        return any;
     }
 
     /// <summary>

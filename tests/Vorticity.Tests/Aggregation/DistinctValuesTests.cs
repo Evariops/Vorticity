@@ -179,7 +179,6 @@ public sealed partial class DistinctValuesTests
             }
         }
 
-        all.Remove(0);
         Dictionary<int, int> expected = all.GroupBy(v => (int)(DistinctValues<long>.Hash(v) >> (64 - bits))).ToDictionary(g => g.Key, g => g.Count());
         long[] values = new long[perLane];
         for (int part = 0; part < parts; part++)

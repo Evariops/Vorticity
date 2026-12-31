@@ -309,14 +309,19 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     private (long ByRange, long ByCode, long Hashed) _pastBlocks;
 
     /// <summary>
-    /// Whether its state can go to pages: its keys and every aggregate have a form that goes there and comes back, and no order
-    /// keeps its best groups alone. A table of one group goes when its distinct values may be many.
+    /// Whether its state can go to pages: its keys and every aggregate have a form that goes there and comes back. A table of
+    /// one group goes when its distinct values may be many.
     /// </summary>
+    /// <remarks>
+    /// The best groups of an order go too: one dropped meanwhile had as many better ones as the query takes, which are in the
+    /// pages, so that whatever a group made for it again holds, it is not among the first of them all. The groups first met do
+    /// while none was dropped, and every one is kept from then on.
+    /// </remarks>
     internal bool CanLayOut
     {
         get
         {
-            if (Top is not null || _counts || _chunked || _componentKeys is not null || Keys is { Spills: false } || (Keys is null && !CountsPairs))
+            if ((Top is { FirstMet: true } && HasDropped) || _counts || _chunked || _componentKeys is not null || Keys is { Spills: false } || (Keys is null && !CountsPairs))
             {
                 return false;
             }
@@ -345,14 +350,81 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             return;
         }
 
+        int refused = 0;
+        long reached = 0;
         while (true)
         {
             using Step step = await _space.StepAsync(cancellationToken);
             if (IsLost || TryProcess(batch))
             {
+                FoldMore();
                 return;
             }
+
+            long now = Reached(batch);
+            refused = now > reached ? 1 : refused + 1;
+            reached = Math.Max(reached, now);
+            if (refused >= MostRefused)
+            {
+                // Laid out meanwhile, the table began again from an empty one, and went no further.
+                FoldLess(batch);
+                refused = 0;
+            }
         }
+    }
+
+    /// <summary>The times the same rows are refused room before fewer are folded at once.</summary>
+    private const int MostRefused = 3;
+
+    /// <summary>The fewest rows an aggregate that grows folds at once.</summary>
+    private const int LeastRows = 64;
+
+    // Where the part of the batch being folded starts, and the rows of a part: the whole batch, unless the memory never has
+    // room for what all of its rows make; and the rows of a part the aggregates that grow fold at once.
+    private int _partFrom;
+    private int _partRows = int.MaxValue;
+    private int _growsBy = int.MaxValue;
+
+    /// <summary>The rows of the part of <paramref name="batch"/> being folded.</summary>
+    private int PartOf(RecordBatch batch) => Math.Min(_partRows, batch.RowCount - _partFrom);
+
+    /// <summary>How far the table is in <paramref name="batch"/>: the rows its parts before had, and those each aggregate that grows took of this one.</summary>
+    private long Reached(RecordBatch batch)
+    {
+        long reached = (long)_partFrom * (Slots.Length + 1);
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            reached += _done[i] ? PartOf(batch) : Slots[i].Folded;
+        }
+
+        return reached;
+    }
+
+    /// <summary>
+    /// The memory does not have the room for what the rows make from an empty table: half as many at once, for the aggregates
+    /// that grow, and for the keys themselves when none of those took any yet.
+    /// </summary>
+    private void FoldLess(RecordBatch batch)
+    {
+        if (batch.CarriesStates)
+        {
+            return;
+        }
+
+        int rows = PartOf(batch);
+        _growsBy = Math.Max(LeastRows, Math.Min(_growsBy, rows) / 2);
+        if (rows > 1 && !Array.Exists(_done, static done => done) && !Array.Exists(Slots, static slot => slot.Folded > 0))
+        {
+            _partRows = rows / 2;
+            Unready();
+        }
+    }
+
+    /// <summary>A batch is folded: the next one is in parts twice as large.</summary>
+    private void FoldMore()
+    {
+        _partRows = _partRows > int.MaxValue / 2 ? int.MaxValue : _partRows * 2;
+        _growsBy = _growsBy > int.MaxValue / 2 ? int.MaxValue : _growsBy * 2;
     }
 
     /// <summary>
@@ -422,9 +494,9 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
     /// <summary>
     /// The table stays in memory, read outside any step, until <see cref="Unpin()"/>: its groups alone, those of a span no row met
-    /// dropped. By <paramref name="reader"/>, its lane's room or the state it goes to, that lane waits for memory meanwhile.
+    /// dropped. The lane that calls this is the one that reads it from then on.
     /// </summary>
-    internal async ValueTask PinAsync(CancellationToken cancellationToken, MemoryHolder? reader = null)
+    internal async ValueTask PinAsync(CancellationToken cancellationToken)
     {
         if (_space is null)
         {
@@ -439,7 +511,6 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
                 Begin();
                 DropUnmet();
                 _space.IsPinned = true;
-                _space.PinnedFor = reader;
                 return;
             }
             catch (NoRoomException)
@@ -485,15 +556,29 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     }
 
 
+    /// <summary>Part of the groups of <paramref name="other"/>, which this table takes in, went to the pages both share.</summary>
+    internal void SharesAside(AggregationPartition other) => _isLaidOut |= other._isLaidOut;
+
     /// <summary>
     /// The distinct values of one share are counted, and forgotten; after the <paramref name="last"/> share, the counts are all
     /// that is left of them.
     /// </summary>
     internal async ValueTask EndPassAsync(bool last, CancellationToken cancellationToken)
     {
-        using Step step = await _space!.StepAsync(cancellationToken);
-        Begin();
-        EndPass(last);
+        while (true)
+        {
+            using Step step = await _space!.StepAsync(cancellationToken);
+            try
+            {
+                Begin();
+                EndPass(last);
+                return;
+            }
+            catch (NoRoomException)
+            {
+                // Begun at the next step.
+            }
+        }
     }
 
     private void EndPass(bool last)
@@ -533,9 +618,10 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         return table;
     }
 
+
     /// <summary>What the operators read of the groups it holds, all of them, pinned or within a step.</summary>
     internal AggregationOutcome Outcome(Room? room) =>
-        _closed.IsDefault ? AggregationOutcome.Of(_plan, Slots, Keys, room) : AggregationOutcome.Of(_plan, Slots, Keys, room, _closed.AsSpan(0, _closedCount));
+        _closed.IsDefault ? AggregationOutcome.Of(_plan, Slots, Keys, room, _chunked) : AggregationOutcome.Of(_plan, Slots, Keys, room, _closed.AsSpan(0, _closedCount));
 
     /// <summary>
     /// The stream is done with the table, but for <paramref name="groups"/>, which are complete and all it gives, in that order:
@@ -552,12 +638,14 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         _componentKeys = null;
     }
 
-    /// <summary>The table goes on with the rows <paramref name="before"/> was at, whose counts it adds to its own: the blocks settled ahead of them.</summary>
+    /// <summary>
+    /// The table goes on with the rows <paramref name="before"/> was at, whose counts it adds to its own: the blocks settled ahead
+    /// of them. Its key blocks come with the groups it takes in (<see cref="TakeInAsync"/>).
+    /// </summary>
     internal void GoOn(AggregationPartition before)
     {
         (_settling, _settledNext, _settledEnd) = (before._settling, before._settledNext, before._settledEnd);
         _rowsFolded = before._rowsFolded;
-        _pastBlocks = before.Blocks;
         _pastGrowth = before.Growth;
         ActiveTicks = before.ActiveTicks;
     }
@@ -586,10 +674,8 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             return;
         }
 
-        if (other._space is { } read)
-        {
-            read.PinnedFor = _space;
-        }
+        // Pinned, it is this lane that reads it from here on.
+        other._space?.Use();
 
         while (true)
         {
@@ -696,6 +782,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         _isLaidOut = true;
         (long range, long code, long hashed) = Keys?.Blocks ?? default;
         _pastBlocks = (_pastBlocks.ByRange + range, _pastBlocks.ByCode + code, _pastBlocks.Hashed + hashed);
+        _top = Top is { FirstMet: true } ? null : _top;
         ReturnTables();
         Renew();
     }
@@ -845,6 +932,13 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         Known = 0;
         _takenFrom = -1;
         _twins = null;
+
+        // What the top knew of the groups by their numbers. The next one met may have rows in the pages: it stays open.
+        LastValueGroup = -1;
+        TopFrontier = -1;
+        JudgedGroups = 0;
+        _edges.Clear();
+        _opening = Top is { Closed: true };
     }
 
     /// <summary>
@@ -854,14 +948,15 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// </summary>
     private Packets NewAside()
     {
+        if (_isRead)
+        {
+            // Its reader's alone, whatever the lanes of its pass share: it finds what it had not read, in its order.
+            return new Packets(Work!, bits: 0, isInOrder: true);
+        }
+
         if (Shared is { } shared)
         {
             return shared;
-        }
-
-        if (_isRead)
-        {
-            return new Packets(Work!, bits: 0, isInOrder: true);
         }
 
         bool byValue = CountsPairs && (Keys is null || Present / Math.Max(1, Keys.Count) > Work!.PageBytes / 4);
@@ -1500,7 +1595,10 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         }
     }
 
-    private readonly KeyTop? _top;
+    private KeyTop? _top;
+
+    /// <summary>Whether a top of the groups first met dropped one, whose rows are lost.</summary>
+    internal bool HasDropped { get; set; }
 
     // On a top of closed groups: whether the range the partition reads has met no value yet, whose first group is then one a
     // range before may hold rows of; the first and the last group of each range it met, ascending; those and the ones open
@@ -1767,7 +1865,14 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             }
 
             TakeSharedEdge();
-            Fold(batch);
+            do
+            {
+                Fold(batch);
+                _partFrom += PartOf(batch);
+            }
+            while (_partFrom < batch.RowCount);
+
+            _partFrom = 0;
             _foldedWhole = true;
         }
 
@@ -2065,7 +2170,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         if (Keys is null)
         {
             FoldOne(number, arena, rows, selection);
-            _rowsFolded += rows;
+            _rowsFolded += Math.Min(rows, PartOf(batch));
             Unready();
             return;
         }
@@ -2091,7 +2196,9 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         if (Slots.Length == 0 && _componentKeys is null && _streaming < 0 && Top is null
             && Keys.TryMeet(arena, _nodes.AsSpan(0, _keyCount), rows, selection))
         {
-            _rowsFolded += rows;
+            // Known from here on, though they have no state: laid out, they would be met no more.
+            EnsureGroups(Keys.Count);
+            _rowsFolded += Math.Min(rows, PartOf(batch));
             Unready();
             return;
         }
@@ -2180,7 +2287,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
                 }
             }
 
-            _rowsFolded += rows;
+            _rowsFolded += Math.Min(rows, PartOf(batch));
             Unready();
             return;
         }
@@ -2217,7 +2324,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             slot.StepRows(input, _rowGroups.AsSpan(0, rows));
         }
 
-        _rowsFolded += rows;
+        _rowsFolded += Math.Min(rows, PartOf(batch));
         Unready();
     }
 
@@ -2243,6 +2350,17 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             }
 
             _nodes[c] = node;
+        }
+
+        if (_partFrom > 0 || _partRows < rows)
+        {
+            Scratch.Grow(ref _narrowed, (rows + 63) >> 6);
+            selection = Part(selection, _partFrom, _partFrom + PartOf(batch), _narrowed.AsSpan(0, (rows + 63) >> 6));
+            _selected = Selected.Narrowed;
+            if (selection.IndexOfAnyExcept(0UL) < 0)
+            {
+                return false;
+            }
         }
 
         // A row whose key lies past the worst of the top's groups is not grouped, nor folded.
@@ -2293,6 +2411,21 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         return true;
     }
 
+    /// <summary>The rows of <paramref name="selection"/>, every one when it is empty, from <paramref name="from"/> to <paramref name="to"/>, written into <paramref name="part"/>.</summary>
+    private static ReadOnlySpan<ulong> Part(ReadOnlySpan<ulong> selection, int from, int to, Span<ulong> part)
+    {
+        for (int word = 0; word < part.Length; word++)
+        {
+            int first = word << 6;
+            ulong kept = selection.IsEmpty ? ulong.MaxValue : selection[word];
+            kept &= from <= first ? ulong.MaxValue : from - first >= 64 ? 0 : ulong.MaxValue << (from - first);
+            kept &= to - first >= 64 ? ulong.MaxValue : to <= first ? 0 : (1UL << (to - first)) - 1;
+            part[word] = kept;
+        }
+
+        return part;
+    }
+
     /// <summary>Folds the rows into the one group there is: the aggregates that grow first.</summary>
     private void FoldOne(long number, CanonicalArena arena, int rows, ReadOnlySpan<ulong> selection)
     {
@@ -2301,47 +2434,67 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             int i = at % Slots.Length;
             if (_inputs[i] != Settled && Slots[i].Grows == at < Slots.Length && !_done[i] && Folds(i))
             {
-                Slots[i].StepRange(Input(number, arena, i, rows, selection), Slots[i].Folded, rows, 0);
+                BatchInput input = Input(number, arena, i, rows, selection);
+                while (Slots[i].Folded < rows)
+                {
+                    int to = Slots[i].Grows ? (int)Math.Min(rows, (long)Slots[i].Folded + _growsBy) : rows;
+                    Slots[i].StepRange(input, Slots[i].Folded, to, 0);
+                    Slots[i].Folded = to;
+                }
+
                 Folded(i);
             }
         }
     }
 
     /// <summary>
-    /// Folds the aggregates whose states grow with the values they meet, each over the whole batch; one a step was refused room
-    /// for goes on from the row it stopped at. Whether each row's group is written for all of them.
+    /// Folds the aggregates whose states grow with the values they meet, each over the whole batch, or as many rows at once as
+    /// the memory was found to have room for; one a step was refused room for goes on from the row it stopped at, or from the
+    /// first of those. Whether each row's group is written for all of them.
     /// </summary>
     private bool FoldGrowing(long number, CanonicalArena arena, int rows, ReadOnlySpan<ulong> selection, bool ranged)
     {
         bool filled = !ranged || _componentKeys is not null;
-        for (int i = 0; i < Slots.Length; i++)
+        for (int from = 0; from < rows;)
         {
-            if (!Slots[i].Grows || _done[i] || !Folds(i))
+            int to = (int)Math.Min(rows, (long)from + _growsBy);
+            from = to;
+            for (int i = 0; i < Slots.Length; i++)
             {
-                continue;
-            }
-
-            BatchInput input = Input(number, arena, i, rows, selection);
-            if (ranged && Slots[i].Folded == 0 && ((long)_ranges.Count * ShortRange <= rows || Slots[i].FoldsRanges(input)))
-            {
-                Slots[i].StepRanges(input, _ranges);
-                Folded(i);
-                continue;
-            }
-
-            if (!filled)
-            {
-                Span<int> fill = _rowGroups.AsSpan(0, rows);
-                for (int r = 0; r < _ranges.Count; r++)
+                if (!Slots[i].Grows || _done[i] || !Folds(i) || Slots[i].Folded >= to)
                 {
-                    fill[_ranges.StartAt(r).._ranges.EndAt(r)].Fill(_ranges.GroupAt(r));
+                    continue;
                 }
 
-                filled = true;
-            }
+                BatchInput input = Input(number, arena, i, rows, selection);
+                if (ranged && _growsBy >= rows && Slots[i].Folded == 0 && ((long)_ranges.Count * ShortRange <= rows || Slots[i].FoldsRanges(input)))
+                {
+                    Slots[i].StepRanges(input, _ranges);
+                    Folded(i);
+                    continue;
+                }
 
-            Slots[i].StepRows(input.Window(Slots[i].Folded, rows), _rowGroups.AsSpan(0, rows));
-            Folded(i);
+                if (!filled)
+                {
+                    Span<int> fill = _rowGroups.AsSpan(0, rows);
+                    for (int r = 0; r < _ranges.Count; r++)
+                    {
+                        fill[_ranges.StartAt(r).._ranges.EndAt(r)].Fill(_ranges.GroupAt(r));
+                    }
+
+                    filled = true;
+                }
+
+                Slots[i].StepRows(input.Window(Slots[i].Folded, to), _rowGroups.AsSpan(0, rows));
+                if (to == rows)
+                {
+                    Folded(i);
+                }
+                else
+                {
+                    Slots[i].Folded = to;
+                }
+            }
         }
 
         return filled;

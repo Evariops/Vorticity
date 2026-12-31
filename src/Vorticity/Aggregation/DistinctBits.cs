@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -281,12 +280,12 @@ internal sealed class DistinctBits(TableArrays account)
     }
 
     /// <summary>
-    /// Every value <c>v</c> held, of a span that starts at 0, become <c>numbers[v]</c>, each lesser than or equal to <c>v</c>
-    /// and no two alike: a row at a time, read from <paramref name="row"/>, a copy of it.
+    /// Every value <c>v</c> held, a number from 0, becomes <c>numbers[v]</c>, no two alike and none past how many they are:
+    /// fewer than a row has bits for, so that the span starts at 0 from then on. A row at a time, read from
+    /// <paramref name="row"/>, a copy of it.
     /// </summary>
     internal void Renumber(ReadOnlySpan<int> numbers, Span<ulong> row)
     {
-        Debug.Assert(_low == 0, "The values are numbers from 0.");
         long most = long.MinValue;
         for (int group = 0; group < _groups; group++)
         {
@@ -297,13 +296,14 @@ internal sealed class DistinctBits(TableArrays account)
             {
                 for (ulong word = row[w]; word != 0; word &= word - 1)
                 {
-                    int number = numbers[(w << WordBits) + BitOperations.TrailingZeroCount(word)];
+                    int number = numbers[(int)(_low + ((long)w << WordBits) + BitOperations.TrailingZeroCount(word))];
                     most = Math.Max(most, number);
                     words[number >> WordBits] |= 1UL << number;
                 }
             }
         }
 
+        _low = 0;
         _least = Count > 0 ? 0 : long.MaxValue;
         _most = most;
     }

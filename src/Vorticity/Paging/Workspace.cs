@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
@@ -63,6 +64,9 @@ internal sealed class Workspace : MemoryHolder, IDisposable
 
     // A layout that a failure of the disk stopped halfway, which goes on before anything else; one the state itself failed.
     private bool _halfway;
+
+    private bool _gaveNothing;
+    private bool _gavePage;
     private ExceptionDispatchInfo? _failure;
 
     /// <summary>The memory of <paramref name="user"/>'s state, a lane of <paramref name="work"/> (<see cref="Work.Open"/>).</summary>
@@ -109,6 +113,12 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// <summary>Whether laying it out gives enough back: it holds a quarter more than the last layout left it with.</summary>
     internal bool CanGive => !IsPinned && _failure is null && Present > Math.Max(Atomic.Read(in _least) * 5 / 4, _scratchBytes + ((long)LeastPages * Work.PageBytes));
 
+    /// <summary>
+    /// Whether the last layout gave no page, and no step went through since: what the state holds is what the step it is refused
+    /// leaves behind each time. It may go for others to get on, but laid out again for itself it would get nowhere.
+    /// </summary>
+    internal bool GaveNothing => _gaveNothing;
+
     /// <summary>Whether laying it out gives anything back: for the last resort, when nothing else moves.</summary>
     internal bool HasMore => !IsPinned && _failure is null && Present > Math.Max(Atomic.Read(in _least), _scratchBytes);
 
@@ -122,6 +132,8 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// <exception cref="ObjectDisposedException">The space, or its work, ended.</exception>
     internal StepAwaitable StepAsync(CancellationToken cancellationToken)
     {
+        // Known by the engine as this lane's, whoever opened it.
+        Use();
         if (!cancellationToken.IsCancellationRequested && TryHold())
         {
             if (_ready)
@@ -145,16 +157,15 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         get => Volatile.Read(ref _pinned);
         set
         {
-            PinnedFor = null;
+            if (value)
+            {
+                // Whoever pins it reads it.
+                Use();
+            }
+
             Volatile.Write(ref _pinned, value);
         }
     }
-
-    /// <summary>
-    /// What the lane that reads the state pinned waits for memory by, its room or the state it merges into: while that does
-    /// not wait, the lane goes on, and will let the state go. Null when nothing tells.
-    /// </summary>
-    internal MemoryHolder? PinnedFor { get; set; }
 
     /// <summary>
     /// The lane is done with its state: lays it out in pages, as the engine would for want of room. The pages stay in memory
@@ -235,14 +246,15 @@ internal sealed class Workspace : MemoryHolder, IDisposable
 
         if (_credit < size)
         {
-            long pages = Work.InPages(size - _credit);
-            if (!Engine.TryTake(this, pages))
+            // Laid out, what it lacks and no more: the one page kept for that is then enough, whatever is left of the last.
+            long more = IsGiving ? size - _credit : Work.InPages(size - _credit);
+            if (!Engine.TryTake(this, more, isNeeded: true))
             {
-                Wanted = pages;
+                Wanted = more;
                 return false;
             }
 
-            _credit += pages;
+            _credit += more;
         }
 
         if (IsOwed)
@@ -267,7 +279,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         }
 
         long pages = Work.InPages(bytes - _credit);
-        if (IsAtRest || !Engine.TryTake(this, pages))
+        if (IsAtRest || !Engine.TryTake(this, pages, isNeeded: false))
         {
             return false;
         }
@@ -309,6 +321,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     {
         byte[] bytes = Out(page);
         Atomic.Write(ref _present, _present - bytes.Length);
+        _gavePage = true;
         return bytes;
     }
 
@@ -383,6 +396,23 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     }
 
     /// <summary>
+    /// What a space at rest took and did not cut into blocks, which it gives back: 0 while a step holds it. Under the engine's
+    /// lock, for whoever lacks room.
+    /// </summary>
+    internal long GiveIdle()
+    {
+        if (!TryHold())
+        {
+            return 0;
+        }
+
+        long idle = _credit;
+        _credit = 0;
+        LetGo();
+        return idle;
+    }
+
+    /// <summary>
     /// The step ends. Short of room, it asks again for all it needed: a growth that takes two blocks and is refused the second
     /// returned the first, whose room someone else may have by then. Unless it gives pages back, and keeps the room it has.
     /// </summary>
@@ -403,6 +433,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         }
         else
         {
+            _gaveNothing = false;
             unused -= unused % Work.PageBytes;
             if (IsOwed)
             {
@@ -478,70 +509,98 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     private async Task SettleAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!await Engine.TurnAsync(this, laysOut: false, cancellationToken).ConfigureAwait(false))
+        while (true)
         {
-            throw new VortexMemoryException(string.Create(
-                CultureInfo.InvariantCulture,
-                $"One step asks for {Wanted:N0} bytes at once, and its state holds {Present:N0}: more than the {Work.Limit:N0} bytes its memory budget has."));
-        }
-
-        try
-        {
-            // First of all: its room is asked for once, and what follows can fail.
-            if (_scratchBytes > 0 && _scratch is null)
+            if (!await Engine.TurnAsync(this, laysOut: false, cancellationToken).ConfigureAwait(false))
             {
-                _scratch = Blocks.Rent<byte>(_scratchBytes).Array();
-                Cut(_scratchBytes);
+                throw new VortexMemoryException(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"One step asks for {Wanted:N0} bytes at once, and its state holds {Present:N0}: more than the {Work.Limit:N0} bytes its memory budget has."));
             }
 
-            _failure?.Throw();
-            if (_halfway)
+            bool isSettled = false;
+            try
             {
-                Engine.GoesOn(Work, begins: true);
-                try
+                // First of all: its room is asked for once, and what follows can fail.
+                if (_scratchBytes > 0 && _scratch is null)
                 {
-                    await LayAsync(cancellationToken).ConfigureAwait(false);
-                }
-                finally
-                {
-                    Engine.GoesOn(Work, begins: false);
+                    _scratch = Blocks.Rent<byte>(_scratchBytes).Array();
+                    Cut(_scratchBytes);
                 }
 
                 _failure?.Throw();
-            }
+                if (_halfway)
+                {
+                    await GoOnAsync(cancellationToken).ConfigureAwait(false);
+                    _failure?.Throw();
+                }
+                else
+                {
+                    await ReadBackAsync(cancellationToken).ConfigureAwait(false);
+                    _ready = true;
+                }
 
-            while (_away.TryPeek(out AwayPage page))
+                _scratchUsed = 0;
+                isSettled = _ready;
+            }
+            finally
             {
-                byte[] bytes = Blocks.Rent<byte>(Work.PageBytes).Array();
-                bool read = false;
-                try
+                if (!isSettled)
                 {
-                    await Work.File.ReadAsync(page.Address, bytes.AsMemory(0, page.Used), cancellationToken).ConfigureAwait(false);
-                    read = true;
+                    long unused = _credit;
+                    _credit = 0;
+                    LetGo();
+                    Engine.StepEnded(Work, unused);
                 }
-                finally
-                {
-                    if (!read)
-                    {
-                        Blocks.ReturnBytes(bytes);
-                    }
-                }
-
-                _away.Pop();
-                Work.File.Free(page.Address);
-                _places[page.Place].Bytes = bytes;
-                Cut(bytes.Length);
             }
 
-            _scratchUsed = 0;
-            _ready = true;
+            if (isSettled)
+            {
+                return;
+            }
+
+            // Laid out, it asks for the room of its pages on disk again: a layout waits holding nothing.
+        }
+    }
+
+    /// <summary>Goes on with a layout that a failure stopped halfway.</summary>
+    private async ValueTask GoOnAsync(CancellationToken cancellationToken)
+    {
+        Engine.GoesOn(begins: true);
+        try
+        {
+            await LayAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            if (!_ready)
+            Engine.GoesOn(begins: false);
+        }
+    }
+
+    /// <summary>Reads the pages received while they lay on disk, whose room was lent.</summary>
+    private async ValueTask ReadBackAsync(CancellationToken cancellationToken)
+    {
+        while (_away.TryPeek(out AwayPage page))
+        {
+            byte[] bytes = Blocks.Rent<byte>(Work.PageBytes).Array();
+            bool read = false;
+            try
             {
-                EndStep();
+                await Work.File.ReadAsync(page.Address, bytes.AsMemory(0, page.Used), cancellationToken).ConfigureAwait(false);
+                read = true;
             }
+            finally
+            {
+                if (!read)
+                {
+                    Blocks.ReturnBytes(bytes);
+                }
+            }
+
+            _away.Pop();
+            Work.File.Free(page.Address);
+            _places[page.Place].Bytes = bytes;
+            Cut(bytes.Length);
         }
     }
 
@@ -552,6 +611,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     private async ValueTask LayAsync(CancellationToken cancellationToken)
     {
         IsGiving = true;
+        _gavePage &= _halfway;
         _halfway = true;
         _ready = false;
         try
@@ -563,10 +623,18 @@ internal sealed class Workspace : MemoryHolder, IDisposable
                     return;
                 }
 
+                // It waits holding no more than its state: what is left of the page kept for layouts would be missing to
+                // another, that this one may wait for.
+                long unused = _credit;
+                _credit = 0;
+                Wanted += unused;
+                Engine.StepEnded(Work, unused);
                 await Engine.TurnAsync(this, laysOut: true, cancellationToken).ConfigureAwait(false);
             }
 
             _halfway = false;
+            _gaveNothing = !_gavePage;
+            _gavePage = false;
             _ready = _failure is null && _away.Count == 0 && (_scratchBytes == 0 || _scratch is not null);
             Atomic.Write(ref _least, _present);
         }
@@ -614,6 +682,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// <summary><paramref name="size"/> bytes go from the credit to the blocks, or come back.</summary>
     private void Cut(long size)
     {
+        Debug.Assert(size <= _credit, "More bytes cut into blocks than were taken.");
         _credit -= size;
         Atomic.Write(ref _present, _present + size);
     }

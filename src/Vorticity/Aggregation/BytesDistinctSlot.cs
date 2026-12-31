@@ -641,11 +641,9 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
                 }
             }
 
-            if (_pairs.TryRenumber(numbers))
-            {
-                _values.Retain(kept[..count]);
-                _codesOf = default;
-            }
+            _pairs.Renumber(numbers);
+            _values.Retain(kept[..count]);
+            _codesOf = default;
         }
         finally
         {

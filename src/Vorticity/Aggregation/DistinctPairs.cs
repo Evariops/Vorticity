@@ -648,22 +648,17 @@ internal sealed class DistinctPairs<TValue>
 
     /// <summary>
     /// The value <c>v</c> of every pair becomes <c>numbers[v]</c>, which keeps two values two, in the blocks they are in: values
-    /// that are numbers of others, most of them forgotten. False, and nothing done, for bits that do not begin at 0.
+    /// that are numbers of others, most of them forgotten, which become the first ones.
     /// </summary>
-    internal bool TryRenumber(ReadOnlySpan<int> numbers)
+    internal void Renumber(ReadOnlySpan<int> numbers)
     {
         if (_bits is { } bits)
         {
-            if (bits.Low != 0)
-            {
-                return false;
-            }
-
             ScratchBlock<ulong> row = default;
             Scratch.Grow(ref row, bits.Stride);
             bits.Renumber(numbers, row.AsSpan(0, bits.Stride));
             Scratch.Return(ref row);
-            return true;
+            return;
         }
 
         foreach (ref Pair pair in _pairs.AsSpan(0, _count))
@@ -672,7 +667,6 @@ internal sealed class DistinctPairs<TValue>
         }
 
         Reindex();
-        return true;
     }
 
     /// <summary>The slots, the tags and the chains made again from the pairs, in the blocks they are in.</summary>

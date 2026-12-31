@@ -141,7 +141,8 @@ internal sealed class OrderedSpill<T, TOrder> : ISpillable, IDisposable
 /// </summary>
 /// <remarks>
 /// The entries are read within steps, a few at a time, and handed on in a block of their own: between two, the pages read go
-/// back to the front of their runs when others need the room.
+/// back to the front of their runs when others need the room. Pages that go back time after time before any entry came out
+/// of them say that there is no room for as many: half of the runs are merged into one first.
 /// </remarks>
 internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
     where T : unmanaged
@@ -149,6 +150,9 @@ internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
 {
     // The entries of a page of the merged order.
     private const int MergedEntries = 1_024;
+
+    // How many times the pages read may go back with no entry given before fewer runs are read at once.
+    private const int MostEmptied = 3;
 
     // The space of the pages read, one a run; null for entries read where they lie, outside a work.
     private readonly Workspace? _space;
@@ -160,6 +164,7 @@ internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
     private bool _seated;
     private Block<T> _merged;
     private int _count;
+    private int _emptied;
 
     private OrderedEntries(Work? work) => _space = work?.Open(this);
 
@@ -258,6 +263,7 @@ internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
     bool ISpillable.ToPages(in Step step)
     {
         _seated = false;
+        _emptied++;
         foreach (Source source in _sources)
         {
             source.PutBack(in step);
@@ -279,8 +285,14 @@ internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
             return TryNext();
         }
 
+        _emptied = 0;
         while (true)
         {
+            if (_emptied > MostEmptied && _sources.Count > 2)
+            {
+                await NarrowAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             Task? landing;
             using (Step step = await _space.StepAsync(cancellationToken))
             {
@@ -295,6 +307,18 @@ internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
                 await HeldLane.AwaitAsync(new ValueTask(landing.WaitAsync(cancellationToken))).ConfigureAwait(false);
             }
         }
+    }
+
+    /// <summary>Merges the first half of the sources into one, what each has left of its run.</summary>
+    private async ValueTask NarrowAsync(CancellationToken cancellationToken)
+    {
+        await _space!.EmptyAsync(cancellationToken).ConfigureAwait(false);
+        int half = (_sources.Count + 1) / 2;
+        using OrderedEntries<T, TOrder> several = new OrderedEntries<T, TOrder>(_space.Work);
+        several._sources.AddRange(_sources[..half]);
+        _sources.RemoveRange(0, half);
+        _sources.Add(new Source(await several.WriteAsync(_space.Work, cancellationToken).ConfigureAwait(false)));
+        _emptied = 0;
     }
 
     /// <summary>Every source that has more stands on an entry, its page in memory; false when one is not yet: at the next step, once <paramref name="landing"/> is over when there is one.</summary>

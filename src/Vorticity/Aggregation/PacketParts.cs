@@ -70,8 +70,9 @@ internal sealed class TableParts(TableRows rows, PartLane lane) : ResultParts
 /// </summary>
 /// <remarks>
 /// The reader is a lane as well: with nothing ready it merges the next packet itself, so that a result read on one core is
-/// read on one core. A lane whose batch nobody has taken yet waits with its table at rest: the engine lays it out in pages if
-/// others lack room, and a reader that stopped holds up nobody.
+/// read on one core. A lane has one batch ready at once, and waits for the reader to take it with its table at rest: when
+/// others lack room the engine has the batch let go of, which is made again when its turn comes, and the table laid out in
+/// pages. A reader that stopped holds up nobody.
 /// </remarks>
 internal sealed class PacketParts : ResultParts
 {
@@ -87,7 +88,7 @@ internal sealed class PacketParts : ResultParts
 
     private readonly Lane _own;
     private readonly List<Lane> _lanes = [];
-    private readonly ChannelReader<PartSlate>? _built;
+    private readonly ChannelReader<Lane>? _built;
     private Begun<int> _running;
     private long _groups;
     private bool _stopped;
@@ -123,7 +124,7 @@ internal sealed class PacketParts : ResultParts
             return;
         }
 
-        Channel<PartSlate> built = Channel.CreateBounded<PartSlate>(new BoundedChannelOptions(beside) { SingleReader = true });
+        Channel<Lane> built = Channel.CreateBounded<Lane>(new BoundedChannelOptions(beside) { SingleReader = true });
         _built = built.Reader;
         for (int lane = 0; lane < beside; lane++)
         {
@@ -138,9 +139,9 @@ internal sealed class PacketParts : ResultParts
     {
         while (true)
         {
-            if (_built is not null && _built.TryRead(out PartSlate? ready))
+            if (_built is not null && _built.TryRead(out Lane? ready))
             {
-                return ready;
+                return await ready.TakeAsync(cancellationToken).ConfigureAwait(false);
             }
 
             if (await _own.NextAsync(cancellationToken).ConfigureAwait(false) is { } own)
@@ -166,9 +167,9 @@ internal sealed class PacketParts : ResultParts
         await _stopping.CancelAsync().ConfigureAwait(false);
         while (_built is not null && await WaitAsync(_built).ConfigureAwait(false))
         {
-            while (_built.TryRead(out PartSlate? ready))
+            while (_built.TryRead(out Lane? ready))
             {
-                ready.Release();
+                ready.Stop();
             }
         }
 
@@ -188,7 +189,7 @@ internal sealed class PacketParts : ResultParts
     }
 
     /// <summary>Whether a lane has more to say; a failure is not told a reader that stopped, but to the log.</summary>
-    private static async ValueTask<bool> WaitAsync(ChannelReader<PartSlate> built)
+    private static async ValueTask<bool> WaitAsync(ChannelReader<Lane> built)
     {
         try
         {
@@ -201,23 +202,13 @@ internal sealed class PacketParts : ResultParts
         }
     }
 
-    private async Task PublishAsync(Lane lane, ChannelWriter<PartSlate> writer)
+    private async Task PublishAsync(Lane lane, ChannelWriter<Lane> writer)
     {
-        while (await lane.NextAsync(_token).ConfigureAwait(false) is { } slate)
+        while (await lane.MakeReadyAsync(_token).ConfigureAwait(false))
         {
-            bool given = false;
-            try
-            {
-                await HeldLane.AwaitAsync(writer.WriteAsync(slate, _token)).ConfigureAwait(false);
-                given = true;
-            }
-            finally
-            {
-                if (!given)
-                {
-                    slate.Release();
-                }
-            }
+            // There is a place for each lane, which has one batch ready.
+            _ = writer.TryWrite(lane);
+            await HeldLane.AwaitReaderAsync(lane.WhenTakenAsync(), _token).ConfigureAwait(false);
 
             // Others may wait for the core: a query's packets do not keep it from the first to the last.
             await Lanes.YieldBehind();
@@ -225,7 +216,7 @@ internal sealed class PacketParts : ResultParts
         }
     }
 
-    private async ValueTask<int> CompleteAsync(Task[] lanes, ChannelWriter<PartSlate> writer)
+    private async ValueTask<int> CompleteAsync(Task[] lanes, ChannelWriter<Lane> writer)
     {
         Exception? failure = null;
         try
@@ -391,16 +382,81 @@ internal sealed class PacketParts : ResultParts
     /// <summary>One lane: a table at a time, its rows a batch at a time.</summary>
     private sealed class Lane(PacketParts parts, PartLane builds) : IAsyncDisposable
     {
+        private readonly Lock _gate = new Lock();
+        private readonly LaneSignal<bool> _taken = new LaneSignal<bool>();
         private TableRows? _rows;
 
+        // The batch ready for the reader, until it takes it or the engine has it let go of.
+        private PartSlate? _ready;
+
+        /// <summary>Makes the next batch ready ahead of the reader, whom the lane then waits for (<see cref="WhenTakenAsync"/>). False when no packet is left.</summary>
+        internal async ValueTask<bool> MakeReadyAsync(CancellationToken cancellationToken)
+        {
+            if (await NextAsync(cancellationToken, isAhead: true).ConfigureAwait(false) is not { } slate)
+            {
+                return false;
+            }
+
+            _taken.Reset();
+            lock (_gate)
+            {
+                _ready = slate;
+            }
+
+            builds.LetReadyGo ??= LetReadyGo;
+            builds.Room.HoldAhead();
+            return true;
+        }
+
+        /// <summary>Until the reader took the batch made ready.</summary>
+        internal ValueTask WhenTakenAsync() => _taken.WaitAsync();
+
+        /// <summary>The batch made ready, or made again here when it was let go of meanwhile; the lane then goes on. For the reader.</summary>
+        internal async ValueTask<PartSlate> TakeAsync(CancellationToken cancellationToken)
+        {
+            try
+            {
+                PartSlate? slate;
+                lock (_gate)
+                {
+                    (slate, _ready) = (_ready, null);
+                }
+
+                return slate ?? await _rows!.AgainAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _taken.Set(true);
+            }
+        }
+
+        /// <summary>Lets the batch made ready go for good, and the lane go on, which is told to stop.</summary>
+        internal void Stop()
+        {
+            LetReadyGo();
+            _taken.Set(true);
+        }
+
+        /// <summary>Lets go of the batch made ready, on the flow of whoever lacks the room.</summary>
+        private void LetReadyGo()
+        {
+            PartSlate? slate;
+            lock (_gate)
+            {
+                (slate, _ready) = (_ready, null);
+            }
+
+            slate?.Release();
+        }
+
         /// <summary>The next batch; null when no packet is left.</summary>
-        internal async ValueTask<PartSlate?> NextAsync(CancellationToken cancellationToken)
+        internal async ValueTask<PartSlate?> NextAsync(CancellationToken cancellationToken, bool isAhead = false)
         {
             while (true)
             {
                 if (_rows is { } rows)
                 {
-                    if (await rows.NextAsync(cancellationToken).ConfigureAwait(false) is { } slate)
+                    if (await rows.NextAsync(cancellationToken, isAhead).ConfigureAwait(false) is { } slate)
                     {
                         return slate;
                     }

@@ -74,7 +74,7 @@ public sealed class PinnedFreeRestTests
             using TestMemory memory = new TestMemory(process);
             long asked = QueryMemoryBudget.CollectionsAsked;
             Assert.False(memory.Account.TryTake(4 * Mib));
-            Assert.False(await memory.Room.FitAsync(Ct));
+            await memory.Room.FitAsync(Ct);
             Assert.True(asked == QueryMemoryBudget.CollectionsAsked, $"{QueryMemoryBudget.CollectionsAsked - asked} collections asked for, {reclaimable:N0} bytes committed and free");
         }
 

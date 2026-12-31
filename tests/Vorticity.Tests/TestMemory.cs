@@ -44,6 +44,8 @@ internal sealed class TestMemory : IDisposable
         {
             Assert.True(await Room.FitAsync(cancellationToken), $"there will never be room for {bytes:N0} bytes");
         }
+
+        Room.Settle();
     }
 
     /// <summary>Gives everything back.</summary>

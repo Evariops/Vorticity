@@ -289,6 +289,7 @@ internal sealed class KeyTop
             if (count > (final ? _keep : _ceiling))
             {
                 partition.Keep(Numbers.Upto(_keep));
+                partition.HasDropped = true;
             }
         }
         else if (count > (final ? _keep : _ceiling))

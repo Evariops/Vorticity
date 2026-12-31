@@ -667,6 +667,36 @@ internal sealed class BytesExtremeSlot<TResult> : AggregateSlot<TResult>, IBytes
         // The groups past them are emptied again when they are made.
         _groups = groups.Length;
         _held = held;
+        if (held == 0)
+        {
+            KeepOnePage();
+        }
+    }
+
+    /// <summary>No value is held any more: the page being filled serves again from its start, and the others go back.</summary>
+    private void KeepOnePage()
+    {
+        byte[]? kept = _fill < 0 ? null : _pages[_fill];
+        for (int p = 0; p < _pageCount; p++)
+        {
+            if (p != _fill)
+            {
+                GivePage(_pages[p]);
+            }
+
+            _pages[p] = null!;
+        }
+
+        _pageCount = 0;
+        _fill = -1;
+        _used = 0;
+        _paged = 0;
+        if (kept is not null)
+        {
+            _pages[_pageCount++] = kept;
+            _fill = 0;
+            _paged = kept.Length;
+        }
     }
 
     internal override TResult Result(int group) =>

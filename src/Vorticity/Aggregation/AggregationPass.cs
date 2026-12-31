@@ -253,22 +253,22 @@ internal sealed class AggregationPass : IDisposable
     }
 
     /// <summary>
-    /// Whether one table is to hold every group: one lane's alone, those of lanes that hold few of them, or those that cannot
-    /// be laid out in pages. Not once some of them were. Of tables that are pinned.
+    /// Whether one table is to hold every group: one lane's alone, those of lanes that hold few of them, or the best each, or
+    /// those that cannot be laid out in pages. Not once some of them were. Of tables that are pinned.
     /// </summary>
     private bool StaysWhole()
     {
         long groups = 0;
         long bytes = 0;
         long most = 0;
+        if (Array.Exists(_tables, static table => table!.HasAside))
+        {
+            return false;
+        }
+
         foreach (AggregationPartition? table in _tables)
         {
-            if (table!.HasAside)
-            {
-                return false;
-            }
-
-            if (!table.CanLayOut && table.RowsFolded > 0)
+            if ((table!.Top is not null || !table.CanLayOut) && table.RowsFolded > 0)
             {
                 return true;
             }

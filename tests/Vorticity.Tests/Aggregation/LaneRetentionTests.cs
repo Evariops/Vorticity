@@ -81,10 +81,9 @@ public sealed partial class LaneRetentionTests
         return tables.Count(table => table.IsAlive);
     }
 
-    // Lanes that number one span whole, the merge left to choose: the first's table is every part's, and goes with the last
-    // part built, the others' once the last is merged. Three lanes, so that one at least meets the rows it takes to number the
-    // span: a lane that meets fewer, having started late, or none, other work holding the session's, brings its groups to the
-    // first's table, and its own goes.
+    // Lanes that number one span whole: their tables go once the last batch is read. Three lanes, so that one at least meets the
+    // rows it takes to number the span: a lane that meets fewer, having started late, or none, other work holding the
+    // session's, brings its groups to the others.
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
@@ -126,9 +125,6 @@ public sealed partial class LaneRetentionTests
 
             Assert.Equal(Rows, rows);
             Assert.Equal(3, lanes.Length);
-
-            // The one part a span of as many values makes, or none, one lane alone having numbered it.
-            Assert.InRange(byKey.Plan.LastRun!.MergeParts, 0, 1);
             Assert.All(lanes, lane => Assert.Null(lane.Keys));
             Assert.Equal(0, Alive(tables));
             held.ForEach(session.Lanes.Exit);

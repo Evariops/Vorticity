@@ -107,7 +107,18 @@ internal sealed class PartLane : IDisposable
         _rows = whole ? null : builder.Rows();
         _room = work.OpenRoom();
         _room.Yields = true;
+        _room.LetAheadGo = () =>
+        {
+            LetReadyGo?.Invoke();
+            LetIdleGo();
+        };
     }
+
+    /// <summary>
+    /// Lets go of the batch made ready ahead of the reader, for whoever lacks the room, on any flow: with the stores no batch
+    /// lies in, all the lane has that can be made again. Null for a lane that makes none ready.
+    /// </summary>
+    internal Action? LetReadyGo { get; set; }
 
     /// <summary>What the lane waits for memory by.</summary>
     internal Room Room => _room;
@@ -190,7 +201,7 @@ internal sealed class PartLane : IDisposable
                 slate.Build(_columns, outcome, groups.AsSpan(from, rows), _room.Work.BatchBytes);
                 PartSlate built = slate;
                 slate = null;
-                _room.StandBehind();
+                _room.Settle();
                 return built;
             }
             catch (VortexMemoryException) when (_room.IsRefused)
@@ -253,6 +264,7 @@ internal sealed class PartLane : IDisposable
             if (!_released && !_room.Engine.IsShort(_room.Work))
             {
                 _slates.Push(slate);
+                _room.HoldAhead();
                 return;
             }
         }

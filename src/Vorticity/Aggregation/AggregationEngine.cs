@@ -719,6 +719,7 @@ internal static class AggregationEngine
             while (!table.IsFull && await read.NextAsync().ConfigureAwait(false) is { } range)
             {
                 await range.PinAsync(cancellationToken).ConfigureAwait(false);
+                table.SharesAside(range);
                 await table.MergeAsync(range, cancellationToken).ConfigureAwait(false);
             }
         }
