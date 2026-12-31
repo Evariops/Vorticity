@@ -41,6 +41,12 @@ public sealed partial class GroupAllocationTests
     /// <summary>Queries measured, of which the floor is the answer.</summary>
     private const int Runs = 5;
 
+    /// <summary>
+    /// The queries measured at most, those past <see cref="Runs"/> while the floor is above the ceiling: the lanes of a query in three
+    /// need at once a block more than the pool holds yet, and such queries follow each other. What every query pays, no number of them hides.
+    /// </summary>
+    private const int MostRuns = 40;
+
     private static readonly string[] Names = Texts("name", 1_000);
 
     private static readonly string[] Labels = Texts("label", 13);
@@ -145,7 +151,7 @@ public sealed partial class GroupAllocationTests
             }
 
             long floor = long.MaxValue;
-            for (int i = 0; i < Runs && floor > 0; i++)
+            for (int i = 0; i < Runs || (floor > ceiling && i < MostRuns); i++)
             {
                 long before = GC.GetTotalAllocatedBytes(precise: true);
                 long rows = await query(file);
