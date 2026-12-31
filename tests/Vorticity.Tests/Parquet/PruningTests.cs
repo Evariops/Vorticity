@@ -92,6 +92,11 @@ public sealed partial class PruningTests : IDisposable
             e => !(e.Id < 95_000),
             e => e.Value.IsNull & e.Id > 98_000,
             e => e.Id < 10 | e.Id > 99_990,
+            e => e.Id >= 20_000 & e.Id < 70_000,
+            e => e.Id >= 20_000 & e.Id < 70_000 & e.Bucket == 3,
+            e => e.Bucket == 3 & e.Id >= 16_384 & e.Value.IsNotNull,
+            e => (e.Id < 20_000 | e.Id >= 57_344) & e.Bucket == 3,
+            e => (e.Id < 20_000 | (e.Id >= 40_000 & e.Id < 60_000) | e.Id >= 90_000) & e.Id >= 0,
         ];
         foreach (Func<Probe<Event>, Predicate> filter in filters)
         {
@@ -99,7 +104,34 @@ public sealed partial class PruningTests : IDisposable
             List<Event> whole = await ReadAsync(file.Scan<Event>().Where(filter).With(new ScanOptions { UseStatistics = false }));
             Assert.Equal(whole, pruned);
             Assert.Equal(whole.Count, await file.Scan<Event>().Where(filter).CountAsync(Ct));
+            Assert.Equal(whole.OrderByDescending(e => e.Id), await ReadAsync(file.Scan<Event>().Where(filter).OrderByDescending(e => e.Id)));
+            Assert.Equal(
+                whole.Where(e => e.Id >= 25_000 && e.Id < 65_000),
+                await ReadAsync(file.Scan<Event>().Where(filter).Rows(new RowRange(25_000, 65_000))));
         }
+    }
+
+    /// <summary>
+    /// What the statistics prove of every row of a row group is not judged there, nor its column read for it: a period and something
+    /// else cost what the something else does over the period's rows.
+    /// </summary>
+    [Fact]
+    public async Task APredicateTrueOfAWholeRowGroupIsNotReadThere()
+    {
+        await using ParquetFile file = await OpenAsync();
+        RowRange from = new RowRange(2 * GroupRows, Rows);
+        Scan<Event> both = file.Scan<Event>().Where(e => e.Id >= 2 * GroupRows & e.Bucket == 3);
+        Scan<Event> one = file.Scan<Event>().Rows(from).Where(e => e.Bucket == 3);
+        Assert.Equal(await one.CountAsync(Ct), await both.CountAsync(Ct));
+        Assert.Equal((one.Metrics.Requests, one.Metrics.BytesRequested), (both.Metrics.Requests, both.Metrics.BytesRequested));
+        Assert.Equal(2, both.Metrics.BlocksPruned);
+
+        // One row group more, which the period cuts, is judged by both.
+        Scan<Event> cut = file.Scan<Event>().Where(e => e.Id >= (2 * GroupRows) - 10 & e.Bucket == 3);
+        _ = await cut.CountAsync(Ct);
+        Scan<Event> first = file.Scan<Event>().Rows(new RowRange(GroupRows, 2 * GroupRows)).Where(e => e.Id >= (2 * GroupRows) - 10 & e.Bucket == 3);
+        _ = await first.CountAsync(Ct);
+        Assert.Equal(one.Metrics.BytesRequested + first.Metrics.BytesRequested, cut.Metrics.BytesRequested);
     }
 
     [VortexRecord]

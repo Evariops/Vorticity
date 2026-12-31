@@ -64,6 +64,12 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
     /// </summary>
     private protected virtual bool ArrivesInOrder(ScanSpec spec) => false;
 
+    /// <summary>
+    /// The rows <paramref name="spec"/> asks for, run by run in the source's order, each with what is left of the filter to judge
+    /// there: where the source knows that some of it holds of every row of a part. Null for one run, judged by all of it.
+    /// </summary>
+    private protected virtual List<(RowRange Rows, VortexExpr? Filter)>? RunsOf(ScanSpec spec, ScanCounters metrics, object? part) => null;
+
     /// <summary>What the source is, as a refusal names it: "result", "Parquet file".</summary>
     private protected abstract string Kind { get; }
 
@@ -288,14 +294,73 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
             bool sorts = spec.OrderPath is not null && !source.ArrivesInOrder(spec);
             WorkOwner? owner = sorts && spec.Work is null ? new WorkOwner(QueryMemoryBudget.Start(source.Session)) : null;
             ScanSpec read = owner is null ? spec : spec.Under(owner.Work);
-            int[]? columns = source.ColumnsOf(read);
-            IAsyncEnumerator<RecordBatch> stream = part is null
-                ? source.StreamAsync(read, columns, metrics, cancellationToken)
-                : source.StreamAsync(read, columns, metrics, part, cancellationToken);
+            if (!sorts)
+            {
+                return KeptAsync(read, cancellationToken);
+            }
 
-            return spec.OrderPath is null ? new Enumerator(source, spec, stream, columns)
-                : !sorts ? new Enumerator(source, spec with { OrderPath = null, Descending = false }, stream, columns)
-                : new SortedEnumerator(source, read, stream, columns, owner, cancellationToken);
+            IAsyncEnumerator<RecordBatch> kept = KeptAsync(read with { Options = spec.Options with { Compact = true } }, cancellationToken);
+            return new SortedEnumerator(source, read, kept, owner, cancellationToken);
+        }
+
+        /// <summary>The rows <paramref name="read"/> keeps, in the source's order, whatever the one it asks for.</summary>
+        private IAsyncEnumerator<RecordBatch> KeptAsync(ScanSpec read, CancellationToken cancellationToken)
+        {
+            ScanSpec kept = read.OrderPath is null ? read : read with { OrderPath = null, Descending = false };
+            return source.RunsOf(kept, metrics, part) is { } runs
+                ? new RunsEnumerator(runs, (rows, filter) => StreamAsync(kept with { Rows = rows, Filter = filter }, cancellationToken))
+                : StreamAsync(kept, cancellationToken);
+        }
+
+        private Enumerator StreamAsync(ScanSpec kept, CancellationToken cancellationToken)
+        {
+            int[]? columns = source.ColumnsOf(kept);
+            IAsyncEnumerator<RecordBatch> stream = part is null
+                ? source.StreamAsync(kept, columns, metrics, cancellationToken)
+                : source.StreamAsync(kept, columns, metrics, part, cancellationToken);
+            return new Enumerator(source, kept, stream, columns);
+        }
+    }
+
+    /// <summary>The rows a spec keeps, a run after the other, each judged by what is left of its filter there.</summary>
+    private sealed class RunsEnumerator(
+        List<(RowRange Rows, VortexExpr? Filter)> runs, Func<RowRange, VortexExpr?, IAsyncEnumerator<RecordBatch>> read) : IAsyncEnumerator<RecordBatch>
+    {
+        private IAsyncEnumerator<RecordBatch>? _run;
+        private int _next;
+
+        public RecordBatch Current => _run?.Current ?? throw new InvalidOperationException("The stream has no current batch.");
+
+        [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
+        public async ValueTask<bool> MoveNextAsync()
+        {
+            while (true)
+            {
+                if (_run is not null)
+                {
+                    if (await _run.MoveNextAsync().ConfigureAwait(false))
+                    {
+                        return true;
+                    }
+
+                    await DisposeAsync().ConfigureAwait(false);
+                }
+
+                if (_next == runs.Count)
+                {
+                    return false;
+                }
+
+                (RowRange rows, VortexExpr? filter) = runs[_next++];
+                _run = read(rows, filter);
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            IAsyncEnumerator<RecordBatch>? run = _run;
+            _run = null;
+            return run?.DisposeAsync() ?? ValueTask.CompletedTask;
         }
     }
 
@@ -308,7 +373,7 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
     {
         private readonly StreamScanSource _source;
         private readonly ScanSpec _spec;
-        private readonly Enumerator _kept;
+        private readonly IAsyncEnumerator<RecordBatch> _kept;
         private readonly CancellationToken _cancellationToken;
 
         // The question the sort began, which ends with it; null for one that asks for the sort.
@@ -319,17 +384,16 @@ internal abstract class StreamScanSource : ScanSource, IRowsCapability, IStatist
 
         /// <param name="source">The source sorted.</param>
         /// <param name="spec">The spec, of the question whose memory the rows were read under and are sorted under.</param>
-        /// <param name="inner">The rows read.</param>
-        /// <param name="columns">The columns the rows hold.</param>
+        /// <param name="kept">The rows it keeps, in the source's order.</param>
         /// <param name="owner">The question the sort began, which ends with it; null for one that asks for the sort.</param>
         /// <param name="cancellationToken">Stops the sort.</param>
-        internal SortedEnumerator(StreamScanSource source, ScanSpec spec, IAsyncEnumerator<RecordBatch> inner, int[]? columns, WorkOwner? owner, CancellationToken cancellationToken)
+        internal SortedEnumerator(StreamScanSource source, ScanSpec spec, IAsyncEnumerator<RecordBatch> kept, WorkOwner? owner, CancellationToken cancellationToken)
         {
             _source = source;
             _spec = spec;
             _owner = owner;
             _cancellationToken = cancellationToken;
-            _kept = new Enumerator(source, spec with { OrderPath = null, Descending = false, Options = spec.Options with { Compact = true } }, inner, columns);
+            _kept = kept;
         }
 
         public RecordBatch Current => _sorted?.Current ?? throw new InvalidOperationException("The stream has no current batch.");
