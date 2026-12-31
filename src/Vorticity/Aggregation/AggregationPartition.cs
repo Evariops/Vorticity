@@ -473,9 +473,36 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Has the keys' index grow four times at once, rather than twice, while most rows still bring a new group and there is
+    /// room to spare: it places every group again each time, a fifth of a group by of ten million texts on one lane.
+    /// </summary>
+    private void Widen()
+    {
+        if (Keys is null || Known < _widenAt)
+        {
+            return;
+        }
+
+        bool isNew = (Known - _knownWidened) * 2L >= _rowsFolded - _rowsWidened;
+        (_knownWidened, _rowsWidened) = (Known, _rowsFolded);
+        _widenAt = checked((int)Math.Min(int.MaxValue, 4L * Known));
+        if (isNew && _widenAt < int.MaxValue)
+        {
+            Keys.TryReserve(_widenAt);
+        }
+    }
+
+    // The groups from which the index is looked at again (Widen), past a private cache to begin with, and those and the rows
+    // there were when it was last.
+    private int _widenAt = 1 << 16;
+    private int _knownWidened;
+    private long _rowsWidened;
+
     /// <summary>A batch is folded: the next one is in parts twice as large.</summary>
     private void FoldMore()
     {
+        Widen();
         _partRows = _partRows > int.MaxValue / 2 ? int.MaxValue : _partRows * 2;
         _growsBy = _growsBy > int.MaxValue / 2 ? int.MaxValue : _growsBy * 2;
     }
@@ -1672,7 +1699,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             _chunkRead = true;
         }
 
-        MergeStates(_chunkSlots!, Numbers.Upto(count), into);
+        MergeStates(_chunkSlots!, records: null, Numbers.Upto(count), into);
         _chunkRead = false;
     }
 
@@ -1710,7 +1737,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             }
 
             EnsureGroups(Keys?.Count ?? 1);
-            MergeStates(other.Slots, from, map);
+            MergeStates(other.Slots, other.Records, from, map);
             if (follows && (_streaming >= 0 || other.LastValueGroup >= 0))
             {
                 TakeLastValue(other, from, map, isEarlier);
@@ -1790,9 +1817,9 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
     /// <summary>
     /// Merges the states of groups <paramref name="from"/> of <paramref name="other"/> into <paramref name="into"/>: those that
-    /// grow first, each marked once merged, for the next attempt to pass over.
+    /// grow first, each marked once merged, for the next attempt to pass over. The others' lie in <paramref name="records"/>.
     /// </summary>
-    private void MergeStates(AggregateSlot[] other, ReadOnlySpan<int> from, ReadOnlySpan<int> into)
+    private void MergeStates(AggregateSlot[] other, GroupRecords? records, ReadOnlySpan<int> from, ReadOnlySpan<int> into)
     {
         for (int i = 0; i < Slots.Length; i++)
         {
@@ -1805,16 +1832,28 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             }
         }
 
-        for (int i = 0; i < Slots.Length; i++)
+        // Refused nothing any more. The records of the other's groups lie all over its table: asked of the caches a few at a time.
+        while (!from.IsEmpty)
         {
-            if (_inputs[i] != Settled && !Slots[i].Grows)
+            int count = Math.Min(MergedAtOnce, from.Length);
+            records?.Fetch(from[..count]);
+            for (int i = 0; i < Slots.Length; i++)
             {
-                Slots[i].MergeFrom(other[i], from, into);
+                if (_inputs[i] != Settled && !Slots[i].Grows)
+                {
+                    Slots[i].MergeFrom(other[i], from[..count], into[..count]);
+                }
             }
+
+            from = from[count..];
+            into = into[count..];
         }
 
         _done.AsSpan().Clear();
     }
+
+    /// <summary>The groups whose records a merge asks the caches for together.</summary>
+    private const int MergedAtOnce = 64;
 
     /// <summary>
     /// Room for the states of <paramref name="groups"/> groups. Refused, the new ones have none yet, and no row folded: their

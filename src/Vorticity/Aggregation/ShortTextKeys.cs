@@ -610,6 +610,8 @@ internal sealed class ShortTextKeys : GroupKeys
 
     internal override bool Spills => true;
 
+    internal override void TryReserve(int groups) => _words?.TryReserve(groups);
+
     internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
         if (_bytes is { } bytes)

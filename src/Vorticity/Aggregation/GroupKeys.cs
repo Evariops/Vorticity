@@ -270,6 +270,11 @@ internal abstract class GroupKeys
     /// <summary>The groups whose packets a caller of <see cref="PacketsOf"/> has room for on its stack.</summary>
     internal const int HashedAtOnce = 256;
 
+    /// <summary>Makes the index hold <paramref name="groups"/> groups before it grows again, if there is room to spare for that now.</summary>
+    internal virtual void TryReserve(int groups)
+    {
+    }
+
     /// <summary>
     /// The packet of <paramref name="into"/> each of <paramref name="groups"/> falls in, as many as <see cref="HashedAtOnce"/>:
     /// by its key's hash, or by its value where the packets are runs of values (<see cref="ValueRuns"/>).
@@ -2269,7 +2274,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     }
 
     /// <summary>Room for <paramref name="groups"/> groups in the index, if there is memory for it now.</summary>
-    private void TryReserve(int groups)
+    internal override void TryReserve(int groups)
     {
         if (Compact)
         {
@@ -2368,6 +2373,12 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         FixedKeys<TValue> into = (FixedKeys<TValue>)target;
         for (int i = 0; i < groups.Length; i++)
         {
+            // A packet's groups lie all over the table, a miss of the caches each.
+            if (i + MergedAhead < groups.Length)
+            {
+                AskFor(in _keys[groups[i + MergedAhead]]);
+            }
+
             int g = groups[i];
             map[i] = g == _null ? into.NullGroup() : into.Lookup(_keys[g]);
         }
@@ -2409,6 +2420,18 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     }
 
     internal override GroupKeys ForSpill(TableArrays? account) => new FixedKeys<TValue>(_shape, sorted: false, probeAhead: _probeAhead, account: account);
+
+    /// <summary>How far ahead of the group being merged a merge asks the caches for a key.</summary>
+    private const int MergedAhead = 24;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void AskFor(ref readonly TValue key)
+    {
+        if (Sse.IsSupported)
+        {
+            Sse.Prefetch0(Unsafe.AsPointer(ref Unsafe.AsRef(in key)));
+        }
+    }
 
     internal override int MetGroups => _unmet >= 0 ? Count - _unmet : Count;
 

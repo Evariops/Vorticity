@@ -21,7 +21,7 @@ internal sealed class AggregationPass : IDisposable
     private const long FewBytes = 32L << 20;
 
     /// <summary>The groups a packet is meant to hold, about: a table of them stays in the caches of a core.</summary>
-    private const int PacketGroups = 65_536;
+    private const int PacketGroups = 32_768;
 
     /// <summary>The bytes of the lanes' tables a packet is meant to merge, about.</summary>
     private const long PacketBytes = 8L << 20;
@@ -30,7 +30,7 @@ internal sealed class AggregationPass : IDisposable
     private const int ValuesPerPacket = 256;
 
     /// <summary>The bits of the most packets a pass that never lacked memory lays its groups out in.</summary>
-    private const int MostBits = 6;
+    private const int MostBits = 9;
 
     private AggregationPartition?[] _tables;
     private readonly AggregationPlan _plan;
