@@ -188,6 +188,7 @@ public sealed partial class ExternalSortTests
     [InlineData(1 << 20, true)]
     public async Task ASortLaidOutInPagesHoldsNoBlock(int budgetBytes, bool wrote)
     {
+        Assert.SkipUnless(Environment.Is64BitProcess || budgetBytes > 8 << 20, "a 32-bit process reads a file by copy, whose blocks are larger than this budget");
         Row[] rows = Rows_()[..60_000];
         string path = await WriteAsync(rows);
         string scratch = TestScratch.Create("vorticity-sort-");

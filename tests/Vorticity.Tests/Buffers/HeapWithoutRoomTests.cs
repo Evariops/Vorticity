@@ -12,7 +12,7 @@ using Xunit;
 
 namespace Vorticity.Tests.Buffers;
 
-public sealed class HeapWithoutRoomTests
+public sealed partial class HeapWithoutRoomTests
 {
     /// <summary>The variable that tells the process it is the child.</summary>
     private const string Child = "VORTICITY_HEAP_WITHOUT_ROOM_CHILD";
@@ -24,6 +24,7 @@ public sealed class HeapWithoutRoomTests
     [Theory]
     [InlineData(nameof(WhatThePoolKeepsGoesFirst))]
     [InlineData(nameof(ABlockWithNoRoomIsRefused))]
+    [InlineData(nameof(AQuestionGoesToDiskWhereTheHeapHasNoRoom))]
     public async Task AHeapWithoutRoomGivesWay(string child)
     {
         ProcessStartInfo start = HostProcess.Alone(typeof(HeapWithoutRoomTests), child);
@@ -88,6 +89,63 @@ public sealed class HeapWithoutRoomTests
         GC.KeepAlive(blocks);
         Console.WriteLine($"ENDED {filled} MiB");
     }
+
+    /// <summary>
+    /// A sort and a group by whose budget has room for all of them, in a heap that has not: their states go to disk, as they would
+    /// for want of a budget, and both answer.
+    /// </summary>
+    [Fact]
+    public async Task AQuestionGoesToDiskWhereTheHeapHasNoRoom()
+    {
+        SkipUnlessChild();
+        const int Count = 6_000_000;
+        const long Odd = unchecked((long)0x9E37_79B9_7F4A_7C15UL);
+        string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"vorticity-heap-{Guid.NewGuid():N}.vortex");
+        try
+        {
+            await using VortexSession session = VortexSession.Create(options =>
+            {
+                options.MemoryBudget = Budgets.Of(16L << 30, process: null);
+                options.MaxDegreeOfParallelism = 2;
+            });
+            await using (VortexFileWriter writer = session.CreateWriter<Pair>(path))
+            {
+                Pair[] rows = new Pair[100_000];
+                for (int from = 0; from < Count; from += rows.Length)
+                {
+                    for (int i = 0; i < rows.Length; i++)
+                    {
+                        rows[i] = new Pair(unchecked((from + i) * Odd), from + i);
+                    }
+
+                    await writer.WriteAsync<Pair>(rows, Ct);
+                }
+
+                await writer.CompleteAsync(Ct);
+            }
+
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            (long met, long last, long sum) = (0, long.MinValue, 0);
+            await foreach (Pair row in file.Scan<Pair>().Select(r => (r.Key, r.Value)).As<Pair>().OrderBy(r => r.Key).ToRecordsAsync(Ct))
+            {
+                Assert.True(row.Key > last);
+                last = row.Key;
+                sum += row.Value;
+                met++;
+            }
+
+            Assert.Equal((Count, (long)Count * (Count - 1) / 2), (met, sum));
+            Assert.Equal(Count, await file.Scan<Pair>().GroupBy(r => r.Key).Select(g => (g.Key, g.Sum(r => r.Value))).As<Pair>().CountAsync(Ct));
+            Console.WriteLine($"ENDED {met} rows");
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [VortexRecord]
+    public partial record struct Pair(long Key, long Value);
 
     /// <summary>Rents blocks until the heap has no room for one more: their MiB.</summary>
     private static int Fill(out List<Block<byte>> blocks)

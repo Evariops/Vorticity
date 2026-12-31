@@ -53,4 +53,5 @@ Vorticity.Tests.IO.LocalFileSourceTests.AScanOfManySegmentsSmallerThanAPageMapsT
 # the case is held to, and its arrays of references are half as long.
 Vorticity.Tests.Aggregation.PackedKeysTests.APackedKeySpilledReadsEachPartBackItsNullsIncluded
 Vorticity.Tests.Aggregation.ExternalSortTests.RunsMergeInTheOrderOfAKeyOfAnyKind
+Vorticity.Tests.Aggregation.ExternalSortTests.ASortLaidOutInPagesHoldsNoBlock
 Vorticity.Tests.Aggregation.WorkCounterTests.EveryQueryDoesTheWorkItDidAtOneLane

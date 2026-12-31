@@ -50,6 +50,12 @@ internal abstract class MemoryAccount
     internal abstract VortexMemoryException Refused(long bytes);
 
     /// <summary>
+    /// The exception a rent throws of <paramref name="bytes"/> the account had room for and the process's heap had not, once what the
+    /// pools kept went: who rented does with less, or gives back what it holds, as after any refusal.
+    /// </summary>
+    internal virtual VortexMemoryException HeapRefused(long bytes) => Refused(bytes);
+
+    /// <summary>
     /// A block of the library's pool of at least <paramref name="length"/> bytes aligned to <paramref name="alignment"/>, its
     /// bytes counted here until its last holder gives it back.
     /// </summary>

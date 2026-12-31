@@ -132,6 +132,13 @@ internal sealed class Room : MemoryHolder, IDisposable
         lock (_gate)
         {
             _kept = 0;
+            if (_isHeapFull)
+            {
+                // Waited for, the same block would be refused again.
+                _isHeapFull = false;
+                return new ValueTask<bool>(false);
+            }
+
             more = _need == 0 ? 0 : Work.InPages(_need) - _out - _credit;
             if (more <= 0)
             {
@@ -237,6 +244,22 @@ internal sealed class Room : MemoryHolder, IDisposable
 
         throw TooMuch();
     }
+
+    /// <summary>
+    /// The process's heap has no room for a block of <paramref name="bytes"/>, though the engine has: the attempt is one the memory
+    /// will never have room for, as it is (<see cref="FitAsync"/>).
+    /// </summary>
+    private void HeapRefused(long bytes)
+    {
+        lock (_gate)
+        {
+            _isHeapFull = true;
+            Atomic.Write(ref _need, Math.Max(_need, _out + bytes));
+        }
+    }
+
+    // Whether the heap refused the last attempt what the engine had room for.
+    private bool _isHeapFull;
 
     /// <summary>The next attempt is another one, smaller than the one refused: it waits for nothing the last one lacked.</summary>
     internal void Smaller() => Atomic.Write(ref _need, 0);
@@ -530,6 +553,12 @@ internal sealed class Room : MemoryHolder, IDisposable
         internal override bool TrySpare(long bytes) => room.TryTake(bytes, RoomUse.Ahead);
 
         internal override void Give(long bytes) => room.Give(bytes);
+
+        internal override VortexMemoryException HeapRefused(long bytes)
+        {
+            room.HeapRefused(bytes);
+            return Refused(bytes);
+        }
 
         internal override VortexMemoryException Refused(long bytes) =>
             new VortexMemoryException(string.Create(

@@ -233,14 +233,23 @@ internal sealed class BlockPool : IHeldMemory
         bool reused;
         try
         {
-            owner = RentCore(length, alignment, out reused);
+            try
+            {
+                owner = RentCore(length, alignment, out reused);
+            }
+            catch (OutOfMemoryException)
+            {
+                // What the process keeps for its next work goes first, which the collector could not take.
+                QueryMemoryBudget.Process.MakeRoom();
+                owner = RentCore(length, alignment, out reused);
+            }
         }
         catch (OutOfMemoryException)
         {
-            // The heap held to its limit had no room for the block, the pool's own memory given back first: a refusal the
-            // work recovers from, as its budget's, rather than the collector's exception, which ends a host.
+            // The heap held to its limit has no room for the block even then: a refusal the work recovers from, as its
+            // budget's, rather than the collector's exception, which ends a host.
             account.Give(capacity);
-            throw account.Refused(capacity);
+            throw account.HeapRefused(capacity);
         }
         catch
         {

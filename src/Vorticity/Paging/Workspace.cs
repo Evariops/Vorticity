@@ -73,6 +73,9 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     // back as they are. Refused that room, it would never give any.
     private bool _isEmptying;
 
+    // Whether the heap refused the step under way what the engine had room for: the state goes to pages before the next.
+    private bool _isHeapFull;
+
     private bool _gaveNothing;
     private int _layouts;
     private bool _gavePage;
@@ -312,8 +315,25 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// <summary>The step got further than the last one: what the state holds is worth laying out, if it must be. Within the step.</summary>
     internal void GoesFurther() => (_gaveNothing, _layouts) = (false, 0);
 
+    /// <summary>
+    /// The process's heap has no room for a block of <paramref name="bytes"/>, though the engine has: more is in it than the library
+    /// knows of, or no piece of it is as long. The step ends as one that was refused, and the state is laid out before the next,
+    /// which is all it can give the heap. False when it holds nothing that would go. Within the step.
+    /// </summary>
+    internal bool HeapRefused(long bytes)
+    {
+        if (IsGiving || IsPinned || Present <= _scratchBytes)
+        {
+            return false;
+        }
+
+        Wanted = Math.Max(Wanted, bytes);
+        _isHeapFull = true;
+        return true;
+    }
+
     /// <summary>The step does with less than it was refused: the next one waits for nothing. Within the step.</summary>
-    internal void AsksNothing() => Wanted = 0;
+    internal void AsksNothing() => (Wanted, _isHeapFull) = (0, false);
 
     /// <summary>The <paramref name="size"/> bytes the state took go back to the credit (<see cref="TryTake"/>).</summary>
     internal void Give(long size) => Cut(-size);
@@ -451,7 +471,17 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     internal void EndStep()
     {
         long unused = _credit;
-        if (Wanted > 0)
+        if (_isHeapFull)
+        {
+            // Room is not what it lacks.
+            (_isHeapFull, _halfway, _ready) = (false, true, false);
+            Wanted = 0;
+            if (IsOwed)
+            {
+                Engine.Forget(this);
+            }
+        }
+        else if (Wanted > 0)
         {
             _ready = false;
             if (IsOwed)
@@ -849,6 +879,12 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         internal override bool TrySpare(long bytes) => space.TryStock(bytes) && space.TryTake(bytes);
 
         internal override void Give(long bytes) => space.Give(bytes);
+
+        internal override VortexMemoryException HeapRefused(long bytes)
+        {
+            _ = space.HeapRefused(bytes);
+            return Refused(bytes);
+        }
 
         internal override VortexMemoryException Refused(long bytes) =>
             new VortexMemoryException(string.Create(CultureInfo.InvariantCulture, $"A state of {space.Present:N0} bytes waits for room for {bytes:N0} more."))
