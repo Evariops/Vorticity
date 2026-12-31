@@ -16,13 +16,13 @@ namespace Vorticity.Tests.Dataset;
 
 public sealed partial class WideTableCountsTests
 {
-    private const int Rows = 20_000;
+    private const int Rows = 60_000;
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [VortexRecord]
     public readonly partial record struct Wide(
-        int Day, string Key,
+        int Day, string Key, string Route,
         long N0, long N1, long N2, long N3, long N4, long N5, long N6, long N7, long N8, long N9, long N10, long N11, long N12, long N13, long N14,
         long N15, long N16, long N17, long N18, long N19, long N20, long N21, long N22, long N23, long N24, long N25, long N26, long N27, long N28,
         long N29, long N30, long N31, long N32, long N33, long N34, long N35, long N36, long N37, long N38, long N39, long N40, long N41, long N42,
@@ -36,7 +36,7 @@ public sealed partial class WideTableCountsTests
     private static long N(int row, int column) => (row * (column + 3L)) % 10_007;
 
     private static Wide Made(int row) => new Wide(
-        row % 2, $"key-{row % 5}",
+        row % 2, $"key-{row % 5}", $"/route/{row % 97}",
         N(row, 0), N(row, 1), N(row, 2), N(row, 3), N(row, 4), N(row, 5), N(row, 6), N(row, 7), N(row, 8), N(row, 9), N(row, 10), N(row, 11), N(row,
         12), N(row, 13), N(row, 14), N(row, 15), N(row, 16), N(row, 17), N(row, 18), N(row, 19), N(row, 20), N(row, 21), N(row, 22), N(row, 23),
         N(row, 24), N(row, 25), N(row, 26), N(row, 27), N(row, 28), N(row, 29), N(row, 30), N(row, 31), N(row, 32), N(row, 33), N(row, 34), N(row,
@@ -50,7 +50,67 @@ public sealed partial class WideTableCountsTests
         Assert.True(70 > CountsPlan.MostCarried, "The table has no number past those carried.");
         Wide[] rows = [.. Enumerable.Range(0, Rows).Select(Made)];
         await using MemoryObjectStore store = new MemoryObjectStore();
-        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Wide.Schema, new DatasetOptions
+        await using VortexDataset dataset = await WriteAsync(store, rows);
+        int counted = 0;
+        await foreach (PositionedObject held in dataset.ScanBuilder().ObjectsAsync(Ct))
+        {
+            (ColumnCounts? counts, _) = await dataset.ReadCountsAsync(held.Entry, 1, sketches: false, Ct);
+            if (counts is not null)
+            {
+                // The day is the first of them, and of so few values that it is counted as a column instead.
+                Assert.Equal(Enumerable.Range(3, CountsPlan.MostCarried - 1), counts.MeasureFields);
+                counted++;
+            }
+        }
+
+        Assert.True(counted > 0, "No object kept the counts of its keys.");
+        List<Sums> sums = await dataset.Scan<Wide>().GroupBy(static w => w.Key)
+            .Select(static g => (g.Key, g.Count(), g.Sum(static w => w.N0), g.Sum(static w => w.N69))).As<Sums>().ToRecordsAsync(Ct).ToListAsync(Ct);
+        Assert.Equal(
+            rows.GroupBy(static w => w.Key).Select(static g => new Sums(g.Key, g.Count(), g.Sum(static w => w.N0), g.Sum(static w => w.N69))).OrderBy(static s => s.Key, StringComparer.Ordinal),
+            sums.OrderBy(static s => s.Key, StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// The sketches of a column of five values take a third of a mebibyte an object, and those of one of ninety-seven six, past a
+    /// quarter of the object's data: the first keeps them, the second its counts alone, and a quantile by either is that of the rows.
+    /// </summary>
+    [Fact]
+    public async Task TheSketchesOfAnObjectTakeAShareOfItsData()
+    {
+        Wide[] rows = [.. Enumerable.Range(0, Rows).Select(Made)];
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using VortexDataset dataset = await WriteAsync(store, rows);
+        int seen = 0;
+        await foreach (PositionedObject held in dataset.ScanBuilder().ObjectsAsync(Ct))
+        {
+            (ColumnCounts? keys, ColumnSketches? keySketches) = await dataset.ReadCountsAsync(held.Entry, 1, sketches: true, Ct);
+            (ColumnCounts? routes, ColumnSketches? routeSketches) = await dataset.ReadCountsAsync(held.Entry, 2, sketches: true, Ct);
+            Assert.NotNull(keys);
+            Assert.NotNull(routes);
+            Assert.NotNull(keySketches);
+            Assert.Null(routeSketches);
+            seen++;
+        }
+
+        Assert.True(seen > 0, "The dataset holds no object.");
+        List<Medians> medians = await dataset.Scan<Wide>().GroupBy(static w => w.Route)
+            .Select(static g => (g.Key, g.Quantile(static w => w.N0, 0.5))).As<Medians>().ToRecordsAsync(Ct).ToListAsync(Ct);
+        Assert.Equal(97, medians.Count);
+        foreach (Medians median in medians)
+        {
+            long[] values = [.. rows.Where(w => w.Route == median.Route).Select(static w => w.N0).Order()];
+            Assert.InRange(median.Median!.Value, (values[(values.Length / 2) - 2] * 0.98) - 1, (values[(values.Length / 2) + 1] * 1.02) + 1);
+        }
+    }
+
+    [VortexRecord]
+    public readonly partial record struct Medians(string Route, double? Median);
+
+    /// <summary>A dataset of <paramref name="rows"/> by day, in the objects a merge writes, which keep their counts.</summary>
+    private static async Task<VortexDataset> WriteAsync(MemoryObjectStore store, Wide[] rows)
+    {
+        VortexDataset dataset = await VortexDataset.CreateAsync(store, Wide.Schema, new DatasetOptions
         {
             Layout = new DatasetLayout { Partition = LayoutValue.Column(nameof(Wide.Day)), SortKey = [LayoutValue.Column(nameof(Wide.Key))] },
             ContentsObjectBytes = 0,
@@ -63,26 +123,7 @@ public sealed partial class WideTableCountsTests
             await dataset.AppendAsync(draft, Ct);
         }
 
-        // The objects a merge writes keep their counts.
         Assert.NotEmpty(await dataset.ConsolidateAsync(Ct));
-
-        int counted = 0;
-        await foreach (PositionedObject held in dataset.ScanBuilder().ObjectsAsync(Ct))
-        {
-            (ColumnCounts? counts, _) = await dataset.ReadCountsAsync(held.Entry, 1, sketches: false, Ct);
-            if (counts is not null)
-            {
-                // The day is the first of them, and of so few values that it is counted as a column instead.
-                Assert.Equal(Enumerable.Range(2, CountsPlan.MostCarried - 1), counts.MeasureFields);
-                counted++;
-            }
-        }
-
-        Assert.True(counted > 0, "No object kept the counts of its keys.");
-        List<Sums> sums = await dataset.Scan<Wide>().GroupBy(static w => w.Key)
-            .Select(static g => (g.Key, g.Count(), g.Sum(static w => w.N0), g.Sum(static w => w.N69))).As<Sums>().ToRecordsAsync(Ct).ToListAsync(Ct);
-        Assert.Equal(
-            rows.GroupBy(static w => w.Key).Select(static g => new Sums(g.Key, g.Count(), g.Sum(static w => w.N0), g.Sum(static w => w.N69))).OrderBy(static s => s.Key, StringComparer.Ordinal),
-            sums.OrderBy(static s => s.Key, StringComparer.Ordinal));
+        return dataset;
     }
 }

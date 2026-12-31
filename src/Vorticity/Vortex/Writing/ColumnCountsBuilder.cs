@@ -567,6 +567,9 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
 
     // Whom the distinct columns' registers are counted for: the writer the counts are built for.
     private readonly MemoryAccount _account;
+
+    // The same for what the counts do without when there is no room: their sketches and their registers.
+    private readonly MemoryAccount _spare;
     private readonly CountsPlan _plan;
     private readonly int _limit;
     private readonly int _self;
@@ -618,6 +621,7 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
     internal ColumnCountsBuilder(ColumnSheetBuilder sheet, CountsPlan plan, int field, MemoryAccount account, int entryLimit = EntryLimit)
     {
         _account = account;
+        _spare = account.Spare();
         _sheet = sheet;
         _plan = plan;
         _field = field;
@@ -634,7 +638,7 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
             _sketches = new EntrySketches[_measures.Length];
             for (int k = 0; k < _measures.Length; k++)
             {
-                _sketches[k] = new EntrySketches(SketchBits);
+                _sketches[k] = new EntrySketches(SketchBits, _spare);
             }
 
             plan.Sketching(starts: true);
@@ -948,7 +952,18 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
                 continue;
             }
 
-            Span<byte> registers = Registers(ref distinct[w], _entries, _account);
+            Span<byte> registers;
+            try
+            {
+                registers = Registers(ref distinct[w], _entries, _spare);
+            }
+            catch (VortexMemoryException)
+            {
+                // As its sketches (Sketch).
+                ReleaseRegisters();
+                return;
+            }
+
             for (int row = 0; row < rows; row++)
             {
                 ulong hash = hashes[row];
@@ -1063,16 +1078,27 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
         }
     }
 
-    /// <summary>Adds the rows' values of each measure to the sketch of their entry, from the batch's row <paramref name="start"/>.</summary>
+    /// <summary>
+    /// Adds the rows' values of each measure to the sketch of their entry, from the batch's row <paramref name="start"/>. Short of
+    /// room for one, the column keeps none: they grow with what the rows hold, and nothing of the object gives any back before its
+    /// end. A question of quantiles then reads the rows.
+    /// </summary>
     private void Sketch(ReadOnlySpan<int> indexes, int start)
     {
-        for (int k = 0; k < _measures.Length; k++)
+        try
         {
-            MeasureRows held = BatchRows.Measure(_measures[k]);
-            if (!held.NoValue)
+            for (int k = 0; k < _measures.Length; k++)
             {
-                _sketches![k].Add(_entries, indexes, held.Buckets.AsSpan(start, indexes.Length));
+                MeasureRows held = BatchRows.Measure(_measures[k]);
+                if (!held.NoValue)
+                {
+                    _sketches![k].Add(_entries, indexes, held.Buckets.AsSpan(start, indexes.Length));
+                }
             }
+        }
+        catch (VortexMemoryException)
+        {
+            ReleaseSketches();
         }
     }
 
@@ -1298,6 +1324,40 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
     }
 
     /// <summary>
+    /// What the counts and their sketches weigh in the object, reckoned from the entries alone, before either is ordered: the words
+    /// of the records, and about a kibibyte a sketch and the registers of each wide column, where the end of the object keeps them
+    /// (<see cref="Finish"/>). 0 for what is not kept.
+    /// </summary>
+    internal (long Counts, long Sketches) Weigh()
+    {
+        if (_dropped || !_sheet.Counting)
+        {
+            return (0, 0);
+        }
+
+        long rows = _sheet.Rows - _sheet.Nulls;
+        long sketches = _sketches is not null && rows >= (long)SketchRows * _sheet.Distinct ? (long)_measures.Length * SketchSize : 0;
+        long registers = 0;
+        for (int w = 0; _distinct is not null && rows >= (long)AttachRows * _sheet.Distinct && w < _distinct.Length; w++)
+        {
+            registers += _plan.Wide[w].Live && _plan.Wide[w].Field != _field ? ColumnSheet.Registers : 0;
+        }
+
+        return ((long)_entries * _stride * sizeof(long), _entries * (sketches + registers));
+    }
+
+    /// <summary>The object keeps the counts without their sketches; without <paramref name="counts"/>, neither.</summary>
+    internal void Leave(bool counts)
+    {
+        ReleaseRegisters();
+        ReleaseSketches();
+        if (!counts)
+        {
+            Drop();
+        }
+    }
+
+    /// <summary>
     /// The counts' bytes and their sketches', once every row is in and every number settled, the sketches null when the
     /// column keeps none, the fields of the measures their records carry, and whether a budget left values out; null for a
     /// column that keeps no counts.
@@ -1386,7 +1446,7 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
         byte[]?[]? sketchBytes = _sketches is null || valid < (long)SketchRows * distinct ? null : new byte[]?[_entries * carried.Count];
         for (int c = 0; sketchBytes is not null && c < carried.Count; c++)
         {
-            _sketches![carried[c]].Seal(_entries);
+            _sketches![carried[c]].Seal(_entries, _account);
         }
 
         // The wide columns whose distinct values every entry keeps.

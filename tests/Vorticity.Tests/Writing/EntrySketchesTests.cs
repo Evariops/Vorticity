@@ -32,7 +32,7 @@ public sealed class EntrySketchesTests
             values[e] = [];
         }
 
-        using EntrySketches sketches = new EntrySketches(ColumnCountsBuilder.SketchBits);
+        using EntrySketches sketches = new EntrySketches(ColumnCountsBuilder.SketchBits, TestAccount.Shared);
         double[] odd = farApart
             ? [0.0, -0.0, double.NaN, double.PositiveInfinity, double.NegativeInfinity, double.Epsilon, -double.MaxValue]
             : [0.0, -0.0, double.NaN];
@@ -67,16 +67,16 @@ public sealed class EntrySketchesTests
             moved[into].AddRange(values[e]);
         }
 
-        using EntrySketches before = new EntrySketches(ColumnCountsBuilder.SketchBits);
+        using EntrySketches before = new EntrySketches(ColumnCountsBuilder.SketchBits, TestAccount.Shared);
         Feed(before, [.. rows.OrderBy(static row => row.Entry)]);
-        before.Seal(Entries);
+        before.Seal(Entries, TestAccount.Shared);
         for (int e = 0; e < Entries; e++)
         {
             Assert.Equal(Encoded(values[e]), before.Encoded(e));
         }
 
         sketches.Remap(to);
-        sketches.Seal(next);
+        sketches.Seal(next, TestAccount.Shared);
         for (int e = 0; e < next; e++)
         {
             Assert.Equal(Encoded(moved[e]), sketches.Encoded(e));
@@ -107,18 +107,18 @@ public sealed class EntrySketchesTests
         new Random(29).Shuffle(shuffled);
         foreach (List<(int Entry, double Value)> rows in new[] { runs, [.. shuffled] })
         {
-            using EntrySketches apart = new EntrySketches(ColumnCountsBuilder.SketchBits);
+            using EntrySketches apart = new EntrySketches(ColumnCountsBuilder.SketchBits, TestAccount.Shared);
             Feed(apart, rows);
-            apart.Seal(values.Length);
+            apart.Seal(values.Length, TestAccount.Shared);
             for (int e = 0; e < values.Length; e++)
             {
                 Assert.Equal(Encoded(values[e]), apart.Encoded(e));
             }
 
-            using EntrySketches merged = new EntrySketches(ColumnCountsBuilder.SketchBits);
+            using EntrySketches merged = new EntrySketches(ColumnCountsBuilder.SketchBits, TestAccount.Shared);
             Feed(merged, rows);
             merged.Remap([0, 1, 0]);
-            merged.Seal(2);
+            merged.Seal(2, TestAccount.Shared);
             Assert.Equal(Encoded([.. values[0], .. values[2]]), merged.Encoded(0));
             Assert.Equal(Encoded(values[1]), merged.Encoded(1));
         }
@@ -140,9 +140,9 @@ public sealed class EntrySketchesTests
         int[] entries = [.. integers.Select(_ => random.Next(Entries))];
         int[] buckets = new int[integers.Length];
         EntrySketches.Buckets(integers, signed, valid, buckets);
-        using EntrySketches sketches = new EntrySketches(ColumnCountsBuilder.SketchBits);
+        using EntrySketches sketches = new EntrySketches(ColumnCountsBuilder.SketchBits, TestAccount.Shared);
         sketches.Add(Entries, entries, buckets);
-        sketches.Seal(Entries);
+        sketches.Seal(Entries, TestAccount.Shared);
         for (int e = 0; e < Entries; e++)
         {
             List<double> expected = [.. Enumerable.Range(0, integers.Length)

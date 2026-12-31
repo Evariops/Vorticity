@@ -2565,6 +2565,62 @@ internal sealed class IndexWriter : IDisposable
     }
 
     /// <summary>
+    /// The share of the data the counts of an object's columns take at most, and their sketches as much: a quarter each. The lightest
+    /// are kept first, which are those of the fewest values.
+    /// </summary>
+    private const int CountsShare = 4;
+
+    /// <summary>The bytes the counts of an object may take whatever its data, and their sketches as much.</summary>
+    private const long LeastCounts = 1L << 20;
+
+    /// <summary>
+    /// Leaves out of an object of <paramref name="dataBytes"/> bytes of data the counts, and the sketches, of the columns whose own
+    /// would pass their share of it (<see cref="CountsShare"/>), once every row is in: a question of those reads the rows.
+    /// </summary>
+    /// <remarks>
+    /// Each value of each column of few values has a sketch of each number: 800,000 rows of 20 texts of a thousand values and 40
+    /// numbers, 77 MB of data, were written with 437 MB of them.
+    /// </remarks>
+    internal void FitCounts(long dataBytes)
+    {
+        if (_counts is not { } plan)
+        {
+            return;
+        }
+
+        plan.SettleWide(end: true);
+        List<(long Weight, int Field, ColumnCountsBuilder Counts)> counted = [];
+        List<(long Weight, int Field, ColumnCountsBuilder Counts)> sketched = [];
+        for (int field = 0; field < _fieldCount; field++)
+        {
+            if (CountsOf(field) is { } counts)
+            {
+                (long own, long sketches) = counts.Weigh();
+                counted.Add((own, field, counts));
+                sketched.Add((sketches, field, counts));
+            }
+        }
+
+        long most = Math.Max(LeastCounts, dataBytes / CountsShare);
+        Fit(sketched, most, keepsCounts: true);
+        Fit(counted, most, keepsCounts: false);
+
+        static void Fit(List<(long Weight, int Field, ColumnCountsBuilder Counts)> columns, long most, bool keepsCounts)
+        {
+            columns.Sort(static (a, b) => a.Weight != b.Weight ? a.Weight.CompareTo(b.Weight) : a.Field.CompareTo(b.Field));
+            long taken = 0;
+            foreach ((long weight, _, ColumnCountsBuilder counts) in columns)
+            {
+                taken += weight;
+                if (taken > most)
+                {
+                    counts.Leave(keepsCounts);
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// The counts builder of column <paramref name="field"/>, or null when it has none; asked once every row is in, it
     /// settles first which number columns are counted and which are carried, so that every column's counts carry the same.
     /// </summary>
