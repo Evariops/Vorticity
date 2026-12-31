@@ -869,6 +869,14 @@ million keys over twenty million rows, `order by max take 100` takes a sixth of 
 and at fourteen. A float's extreme keeps every group, since its NaN comes first from the largest and
 is passed over once a number comes, so a group's extreme would not only get better.
 
+A dataset's partitions cut some questions with nothing to merge. When a key of the groups is the column the
+partition reads, or the partition's own function of it, a group has all its rows in one partition: each partition,
+or some small ones together, is folded by one lane into the table its groups are read from. It takes objects whose
+summaries prove their one partition, and partitions even enough for the lanes: past a quarter more than a lane's
+part of the rows, the largest is better shared, and the lanes fold every range as they come. On sixteen partitions
+of 400,000 rows and three million groups by day and path, sixteen lanes took 280 ms rather than 330, and hold no
+group twice.
+
 What one lane keeps bounds what the others read. The worst of the groups a lane holds, once it has as many as
 the question takes, goes into the filter of each range of rows about to begin, for an integer key or a signed
 integer's extreme: the zones past it are left out, and in the others that column is judged first, so that a block

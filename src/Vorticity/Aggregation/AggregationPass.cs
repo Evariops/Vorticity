@@ -120,6 +120,7 @@ internal sealed class AggregationPass : IDisposable
         }
 
         AggregationPartition kind = _kind!;
+        using RunTables? together = _shared?.TakeTogether();
         int[] next = [-1];
         long[] counted = new long[_work.Lanes(Math.Min(_lanes, _packets.Count))];
         await Lanes.ForAsync(
@@ -132,7 +133,12 @@ internal sealed class AggregationPass : IDisposable
                     int packet;
                     while ((packet = Interlocked.Increment(ref next[0])) < _packets.Count)
                     {
-                        if (table?.TryTurnTo(_packets) != true)
+                        if (together?.Take(packet) is { } ready)
+                        {
+                            table?.Dispose();
+                            table = ready;
+                        }
+                        else if (table?.TryTurnTo(_packets) != true)
                         {
                             table?.Dispose();
                             table = kind.ForPacket(_packets, packet: packet);

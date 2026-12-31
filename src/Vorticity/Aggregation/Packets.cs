@@ -287,6 +287,21 @@ internal sealed class PassPackets(Work work)
         }
     }
 
+    /// <summary>
+    /// The tables of <paramref name="sections"/> sections of the rows none of whose groups has a row in another: a packet each, which
+    /// nothing is merged into.
+    /// </summary>
+    internal RunTables FoldApart(AggregationPartition table, int sections)
+    {
+        lock (_gate)
+        {
+            _settled = new Packets(work, System.Numerics.BitOperations.Log2((uint)Math.Max(1, sections - 1)) + 1);
+            RunTables apart = new RunTables(table.Alike(), _settled, sections);
+            Volatile.Write(ref _together, apart);
+            return apart;
+        }
+    }
+
     /// <summary>Settles <paramref name="packets"/>, when none were.</summary>
     internal Packets Settle(Packets packets)
     {

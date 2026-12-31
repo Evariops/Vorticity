@@ -37,10 +37,16 @@ internal sealed class RunTables : IDisposable
 
     /// <summary>Empty tables like <paramref name="kind"/>, which is theirs, one for each run of <paramref name="packets"/>.</summary>
     internal RunTables(AggregationPartition kind, Packets packets)
+        : this(kind, packets, packets.Count)
+    {
+    }
+
+    /// <summary>Empty tables like <paramref name="kind"/>, which is theirs, for the first <paramref name="count"/> of <paramref name="packets"/>: sections of the rows, each folded by one lane (<see cref="Of(int)"/>).</summary>
+    internal RunTables(AggregationPartition kind, Packets packets, int count)
     {
         _kind = kind;
         Packets = packets;
-        _runs = new Run[packets.Count];
+        _runs = new Run[count];
         for (int run = 0; run < _runs.Length; run++)
         {
             _runs[run] = new Run(kind.ForPacket(packets, packet: run));
@@ -58,8 +64,11 @@ internal sealed class RunTables : IDisposable
     internal static ValueRuns Of(long least, ulong span, bool areHeavy = false) =>
         new ValueRuns(least, span, Math.Max(areHeavy ? 0 : ValueRuns.CachedShift, System.Numerics.BitOperations.Log2(Math.Max(1, (span - 1) / MostRuns)) + 1));
 
-    /// <summary>The table of run <paramref name="run"/>, its taker's from now on, once every row is folded.</summary>
-    internal AggregationPartition? Take(int run) => _runs[run].Take();
+    /// <summary>The table of section <paramref name="section"/>, for the one lane that folds it.</summary>
+    internal AggregationPartition Of(int section) => _runs[section].Table;
+
+    /// <summary>The table of run <paramref name="run"/>, its taker's from now on, once every row is folded; null for a packet of none.</summary>
+    internal AggregationPartition? Take(int run) => run < _runs.Length ? _runs[run].Take() : null;
 
     /// <summary>Folds the rows of <paramref name="cut"/>, whose columns are nodes of <paramref name="arena"/>, each part into its run's table.</summary>
     internal async ValueTask FoldAsync(RowsByRun cut, CanonicalArena arena, CancellationToken cancellationToken)

@@ -132,7 +132,12 @@ internal static class AggregationEngine
             ?? (degree > 1 && pass.Take is null && !pass.MatchesNothing && source is not FileScanSource
                 ? source.Tasks is { } tasks ? await tasks.PiecesAsync(pass, degree, cancellationToken).ConfigureAwait(false) : null
                 : null);
-        int asked = ranges is null ? 1 : Math.Min(degree, ranges.Length);
+
+        // Groups that each lie in one section of the rows are folded there, by one lane, and merged with none.
+        RowRange[][]? sections = top is null && plan.Grouped && !exports && settling is null && pass is { Answering: null, Take: null, MatchesNothing: false } && !plan.KeepsFrequent && source.Tasks is { } cut
+            ? await cut.SectionsAsync(pass, plan.Keys, degree, cancellationToken).ConfigureAwait(false)
+            : null;
+        int asked = sections is not null ? Math.Min(degree, sections.Length) : ranges is null ? 1 : Math.Min(degree, ranges.Length);
         if (top is { Closed: true, Kept: > KeyTop.MostClosedAlone } && asked == 1)
         {
             top = null;
@@ -177,7 +182,11 @@ internal static class AggregationEngine
             }
 
             plan.Watch?.Invoke(tables);
-            if (ranges is null)
+            if (sections is not null)
+            {
+                await RunSectionsAsync(source, pass, metrics, packets.FoldApart(tables[0], sections.Length), sections, lanes, ahead, work, cancellationToken).ConfigureAwait(false);
+            }
+            else if (ranges is null)
             {
                 AggregationPartition only = tables[0];
                 if (settling is not null)
@@ -682,6 +691,33 @@ internal static class AggregationEngine
         }
 
         await partition.EndRangeAsync(started, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Folds each of <paramref name="sections"/>, the largest first, into its own table of <paramref name="tables"/>, by one lane from
+    /// its first range to its last: a group has no row in another, and is held once.
+    /// </summary>
+    private static async Task RunSectionsAsync(
+        ScanSource source, ScanSpec spec, ScanCounters metrics, RunTables tables, RowRange[][] sections, int lanes, int ahead, Work work, CancellationToken cancellationToken)
+    {
+        ScanSpec lane = spec with { Options = spec.Options with { DegreeOfParallelism = 1, Prefetch = 0 }, ReadAhead = ahead };
+        IAsyncDisposable? opened = source.Tasks?.OpenAhead(spec, Array.FindAll(Array.ConvertAll(sections, static ranges => ranges[0]), static range => !range.IsEmpty), metrics, cancellationToken);
+        await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable openedEnds = (opened ?? NoneOpened.Instance).ConfigureAwait(false);
+        await Lanes.ForAsync(
+            source.Session.Lanes, sections.Length, lanes,
+            async (section, token) =>
+            {
+                AggregationPartition table = tables.Of(section);
+                foreach (RowRange range in sections[section])
+                {
+                    await RunPartitionAsync(source, lane with { Rows = range }, metrics, table, token).ConfigureAwait(false);
+                }
+
+                table.FoldsNoMore();
+            },
+            cancellationToken,
+            work).ConfigureAwait(false);
+        metrics.NoteLanes(lanes);
     }
 
     /// <summary>

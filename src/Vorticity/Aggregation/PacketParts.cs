@@ -298,12 +298,14 @@ internal sealed class PacketParts : ResultParts
                 (of, packet) = _left.TryPop(out (Packets Of, int Packet) next) ? next : default;
             }
 
+            // One the lanes filled for the packet is its own; one read to its end serves another that has none.
+            AggregationPartition? ready = of is not null && _together?.Packets == of ? _together.Take(packet) : null;
             AggregationPartition? again = spare;
             spare = null;
-            if (of is null || again?.TryTurnTo(of) != true)
+            if (of is null || ready is not null || again?.TryTurnTo(of) != true)
             {
                 again?.Dispose();
-                again = null;
+                again = ready;
             }
 
             if (of is null)
@@ -311,7 +313,7 @@ internal sealed class PacketParts : ResultParts
                 return null;
             }
 
-            again ??= (_together?.Packets == of ? _together.Take(packet) : null) ?? _kind.ForPacket(of, packet: packet);
+            again ??= _kind.ForPacket(of, packet: packet);
             if (await MergeAsync(of, packet, again, cancellationToken).ConfigureAwait(false) is { } table)
             {
                 return table;

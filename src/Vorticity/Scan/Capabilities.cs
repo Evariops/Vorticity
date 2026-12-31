@@ -201,6 +201,13 @@ internal interface ITasksCapability
     ValueTask<RowRange[]?> PiecesAsync(ScanSpec spec, int degree, CancellationToken cancellationToken) => default;
 
     /// <summary>
+    /// The rows of <paramref name="spec"/> in sections none of whose groups by <paramref name="keys"/> has a row in another, each
+    /// the ranges of a lane from the first to the last: some of a dataset's partitions, when a key is the column they are of. As
+    /// even as <paramref name="degree"/> lanes need them, or null; so for a source with no such cut.
+    /// </summary>
+    ValueTask<RowRange[][]?> SectionsAsync(ScanSpec spec, IReadOnlyList<Aggregating.ColumnShape> keys, int degree, CancellationToken cancellationToken) => default;
+
+    /// <summary>
     /// Opens ahead, under <paramref name="pass"/>'s memory and as many at once as the session reads at once, what the pieces
     /// <paramref name="order"/> read, in the order a pass's lanes take them, noting the most opens in flight in
     /// <paramref name="metrics"/>: a lane that takes a piece finds its object open. Disposing gives back what no lane took.
