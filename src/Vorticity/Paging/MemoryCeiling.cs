@@ -51,6 +51,15 @@ internal class MemoryCeiling
     internal long Promised { get; set; }
 
     /// <summary>
+    /// The flows that make room under it and do not wait: laying a state out, writing pages, dropping what was read ahead. Their
+    /// end may do for who waits under it; what moves under another ceiling alone brings nothing back here.
+    /// </summary>
+    internal int Moving { get; set; }
+
+    /// <summary>Whether anything is on its way out under it.</summary>
+    internal bool IsMoving => Moving > 0 || Leaving > 0;
+
+    /// <summary>
     /// The page that nobody takes but who lays a state out: without it, states that all begin to at once would each wait for
     /// the first page of the others. The largest of the works' that began under it.
     /// </summary>
@@ -79,7 +88,8 @@ internal class MemoryCeiling
     /// <param name="isFixed">Of those, what cannot go to disk.</param>
     /// <param name="promised">What the states being laid out will give back more.</param>
     /// <param name="leaving">What the pages being written will.</param>
-    internal void Count(long taken = 0, long isFixed = 0, long promised = 0, long leaving = 0)
+    /// <param name="moving">The flows more that make room (<see cref="Moving"/>).</param>
+    internal void Count(long taken = 0, long isFixed = 0, long promised = 0, long leaving = 0, int moving = 0)
     {
         for (MemoryCeiling? ceiling = this; ceiling is not null; ceiling = ceiling.Parent)
         {
@@ -88,6 +98,7 @@ internal class MemoryCeiling
             ceiling.Fixed += isFixed;
             ceiling.Promised += promised;
             ceiling.Leaving += leaving;
+            ceiling.Moving += moving;
         }
     }
 

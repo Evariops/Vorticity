@@ -63,9 +63,6 @@ internal sealed class MemoryEngine
     private long _arrivals;
     private long _pass;
 
-    // The flows that carry out an answer now, and will ask again.
-    private int _moving;
-
     // Whether the line is being served; and whether memory came back meanwhile, for one more pass over it.
     private bool _isServing;
     private bool _isMore;
@@ -413,12 +410,12 @@ internal sealed class MemoryEngine
     }
 
     /// <summary>The owner of a state goes on, or is done, with a layout nobody asked it for: one that a failure stopped halfway.</summary>
-    internal void GoesOn(bool begins)
+    internal void GoesOn(Work work, bool begins)
     {
         lock (Gate)
         {
             // No one lacks anything for that: the others take what is free meanwhile.
-            _moving += begins ? 1 : -1;
+            Moves(work.Ceiling, begins ? 1 : -1);
             Serve();
         }
     }
@@ -605,6 +602,8 @@ internal sealed class MemoryEngine
 
     private static void Promise(Work work, long bytes) => work.Ceiling.Count(promised: bytes);
 
+    private static void Moves(MemoryCeiling ceiling, int change) => ceiling.Count(moving: change);
+
     private static void Depart(Work work, long bytes) => work.Ceiling.Count(leaving: bytes);
 
     /// <summary>Whether anyone lacks room under a ceiling <paramref name="work"/> is under.</summary>
@@ -740,7 +739,7 @@ internal sealed class MemoryEngine
                 IsWaitedAt(true);
             }
 
-            _moving -= laysOut ? 1 : 0;
+            Moves(holder.Work.Ceiling, laysOut ? -1 : 0);
 
             // Seen by a step that ends from here on, before the engine looks which steps are under way.
             waiter.LacksUnder(holder.Work.Ceiling);
@@ -757,7 +756,7 @@ internal sealed class MemoryEngine
             if (_line.Remove(waiter))
             {
                 LineIsShorter();
-                _moving += waiter.LaysOut ? 1 : 0;
+                Moves(waiter.Holder.Work.Ceiling, waiter.LaysOut ? 1 : 0);
                 waiter.LacksUnder(null);
                 waiter.TrySetCanceled(cancellationToken);
                 Serve();
@@ -785,7 +784,12 @@ internal sealed class MemoryEngine
 
     private void IsDone(Waiter waiter)
     {
-        _moving -= waiter.LaysOut ? 0 : 1;
+        if (waiter.Moves is { } ceiling)
+        {
+            Moves(ceiling, -1);
+            waiter.Moves = null;
+        }
+
         waiter.LacksUnder(null);
         _clearing.Remove(waiter);
     }
@@ -799,7 +803,17 @@ internal sealed class MemoryEngine
         _line.Remove(waiter);
         LineIsShorter();
         bool isMoving = answer.Kind is AnswerKind.Write or AnswerKind.LayOut or AnswerKind.Drop;
-        _moving += waiter.LaysOut || isMoving ? 1 : 0;
+        if (waiter.LaysOut)
+        {
+            Moves(waiter.Holder.Work.Ceiling, 1);
+        }
+        else if (isMoving)
+        {
+            // Where what it makes room of is: the layout itself, as it waits for a page, counts there too.
+            waiter.Moves = (answer.Space?.Work ?? answer.Room?.Work)?.Ceiling ?? waiter.Under ?? waiter.Holder.Work.Ceiling;
+            Moves(waiter.Moves, 1);
+        }
+
         if (isMoving && waiter.HasCleared)
         {
             _clearing.Add(waiter);
@@ -867,7 +881,7 @@ internal sealed class MemoryEngine
         {
             lock (Gate)
             {
-                _moving--;
+                Moves(page.Spool.Work.Ceiling, -1);
                 Lands(page, isWritten, written);
                 Serve();
             }
@@ -877,7 +891,7 @@ internal sealed class MemoryEngine
     /// <summary><paramref name="page"/> is about to be written. Under the lock.</summary>
     internal void Departs(LeavingPage page)
     {
-        _moving++;
+        Moves(page.Spool.Work.Ceiling, 1);
         Depart(page.Spool.Work, page.Bytes.Length);
     }
 
@@ -1208,7 +1222,7 @@ internal sealed class MemoryEngine
                         return Verdict.Answered;
                     }
 
-                    waiter.StuckPass = _moving > 0 || AnyGivesBack(full, room) ? waiter.StuckPass : _pass;
+                    waiter.StuckPass = full.IsMoving || AnyGivesBack(full, room) ? waiter.StuckPass : _pass;
                     return Verdict.Passed;
                 }
             }
@@ -1553,7 +1567,7 @@ internal sealed class MemoryEngine
     }
 
     /// <summary>
-    /// Nothing gives enough to be worth it. While anything moves, a step, a write, a layout, its end may do. When nothing
+    /// Nothing gives enough to be worth it. While anything moves under the ceiling, a step, a write, a layout, its end may do. When nothing
     /// does, any state that holds more than its last layout left goes, if they give the <paramref name="lack"/> together: gone for
     /// less, they would come back and go again for good. Not an older work's that waits as well, which would have this one's go in
     /// its turn: two that had each other's go would write for good, neither getting on. If there is none, whoever comes after is
@@ -1562,7 +1576,7 @@ internal sealed class MemoryEngine
     /// </summary>
     private Verdict TryLastResort(Waiter waiter, MemoryCeiling under, long lack)
     {
-        if (_moving > 0)
+        if (under.IsMoving)
         {
             return Verdict.Waits;
         }
@@ -1833,6 +1847,9 @@ internal sealed class MemoryEngine
 
         /// <summary>Whether it had another state laid out for what it asks: it has what that gave before those that did not.</summary>
         internal bool HasCleared => Cleared > 0;
+
+        /// <summary>The ceiling it makes room under, as it carries out an answer; null when it waits, or lays its own state out.</summary>
+        internal MemoryCeiling? Moves { get; set; }
 
         /// <summary>The states it had laid out for what it asks.</summary>
         internal int Cleared { get; set; }
