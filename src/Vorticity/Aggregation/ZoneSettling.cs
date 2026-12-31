@@ -76,7 +76,7 @@ internal sealed class ZoneSettling
             return null;
         }
 
-        return await PlanAsync(file, rows, pass.Filter, pass.Options.UseIndexes, plan, metrics, excluded: null, cancellationToken).ConfigureAwait(false);
+        return await PlanAsync(file, rows, pass.Filter, pass.Options.UseIndexes, plan, metrics, excluded: null, source.Session.DegreeOf(pass.Options.DegreeOfParallelism), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -100,13 +100,13 @@ internal sealed class ZoneSettling
         rows = rows.Intersect(new RowRange(0, file.RowCount));
         return !file.Schema.RootIsStruct || rows.IsEmpty || SplitPlan.NaturalBatchRows(file.LayoutTree) <= 0
             ? null
-            : await PlanAsync(file, rows, filter, indexes, plan, metrics, excluded, cancellationToken).ConfigureAwait(false);
+            : await PlanAsync(file, rows, filter, indexes, plan, metrics, excluded, degree: 1, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The settling of the blocks of <paramref name="file"/> within <paramref name="rows"/>, but those <paramref name="excluded"/> leaves a row out of.</summary>
     private static async ValueTask<ZoneSettling?> PlanAsync(
         VortexFile file, RowRange rows, VortexExpr? written, bool indexes, AggregationPlan plan, ScanCounters? metrics, IRowExclusion? excluded,
-        CancellationToken cancellationToken)
+        int degree, CancellationToken cancellationToken)
     {
         // The columns the keys and the extremes read, each once, as top-level fields of the file.
         List<Stored> columns = [];
@@ -158,7 +158,7 @@ internal sealed class ZoneSettling
         ZonePruningPlan.PruningPlan pruning = filter is null
             ? default
             : await ZonePruningPlan
-                .PlanAsync(file, tree, filter, cancellationToken, steps: null, metrics, indexes, proofs: true)
+                .PlanAsync(file, tree, filter, cancellationToken, steps: null, metrics, indexes, proofs: true, degree: degree)
                 .ConfigureAwait(false);
         BlockMask live = pruning.Live ?? new BlockMask(file.RowCount, blockRows);
         if (live.BlockRows != blockRows || (filter is not null && pruning.Zones is null))

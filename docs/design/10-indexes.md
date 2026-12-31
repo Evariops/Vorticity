@@ -728,6 +728,21 @@ the same words are what the predicate requires of a value before the index may r
 rare word, one line in 40 000 of 120 000 log lines, read 1 block of 18 with the postings, where a search
 of the column decoded all 18 *(measured, `DatasetTokenPostingsTests`)*.
 
+A filter also asks for pieces of words: `Contains("adlock")`, or `Contains("cache dead")`, whose first word ends
+there and whose second begins there. The index lists its words in order, so a piece is looked for among them, and the
+blocks left are those of the words that hold it. A piece that begins its word is a range of the list; any other is
+looked for in all of it, a megabyte of words at a time on the scan's lanes, and the lists of blocks are read for the
+segments that hold one alone. Three rules keep that from costing more than it saves:
+
+- a piece of fewer than three bytes is not looked for: some word of nearly every block holds it;
+- a run whose blocks others left fewer than one in eight of is not gone over;
+- the search ends as soon as each piece may be in every block left.
+
+A word cut to its first 64 bytes may hold any piece, but where it begins. On two million log lines, each with an
+identifier of its own, the case that makes the longest list, a piece found in five lines took 48 ms on one core, and 121
+without the index; on sixteen, 10 and 11. A piece of a frequent word costs the search besides the scan: 19 ms on
+sixteen cores, and 12 without the index.
+
 An append adds the kind's runs and never reads old ones back to merge them. A run keeps only the bits
 of its hashes its own pairs need, which a larger run cannot extend, so the runs are listed as they
 are, as a Bloom filter's are, and a probe reads one segment per run.

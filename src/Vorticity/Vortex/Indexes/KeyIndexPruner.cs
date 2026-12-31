@@ -11,6 +11,7 @@ using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.IO;
 using Vorticity.Types;
@@ -27,7 +28,7 @@ namespace Vorticity.Indexes;
 /// hold the key are read, all of them in one coalesced read, and a run whose segment table or
 /// payload does not make sense claims nothing for its blocks.
 /// </remarks>
-internal sealed class KeyIndexPruner
+internal sealed partial class KeyIndexPruner
 {
     private readonly VortexExpr _filter;
     private readonly Dictionary<string, Column> _columns;
@@ -213,7 +214,7 @@ internal sealed class KeyIndexPruner
             }
 
             Asked asked = prepared.For(key, layout, fold, predicates, hashed);
-            if (asked.Literals == 0)
+            if (asked.Literals == 0 && asked.Parts.Length == 0)
             {
                 continue;
             }
@@ -291,7 +292,8 @@ internal sealed class KeyIndexPruner
     /// <param name="live">The mask, which only loses blocks.</param>
     /// <param name="scope">A mask over the same blocks, live where the scan's rows reach; null for the whole file.</param>
     /// <param name="cancellationToken">Cancels the reads.</param>
-    internal async ValueTask RefineAsync(IIndexHost file, BlockMask live, BlockMask? scope, CancellationToken cancellationToken)
+    /// <param name="degree">The lanes the scan may take, the caller's included: the words of a token index are gone over on them.</param>
+    internal async ValueTask RefineAsync(IIndexHost file, BlockMask live, BlockMask? scope, CancellationToken cancellationToken, int degree = 1)
     {
         foreach (Column column in _columns.Values)
         {
@@ -302,6 +304,10 @@ internal sealed class KeyIndexPruner
         {
             await ClaimAsync(file, live, scope, cancellationToken).ConfigureAwait(false);
             Kill(live);
+            if (await ClaimPartsAsync(file, live, scope, degree, cancellationToken).ConfigureAwait(false))
+            {
+                Kill(live);
+            }
         }
         finally
         {
@@ -380,11 +386,7 @@ internal sealed class KeyIndexPruner
                 continue;
             }
 
-            // The runs' segments named, which the session's synopsis cache keeps as it keeps the directory.
-            ISegmentReader reader = file.IndexSourceOf(origin);
-            Segments += Scanning.ScanCounters.Unread(requests, reader, out long bytes);
-            Bytes += bytes;
-            await reader.ReadRegionsAsync(requests, batch.Regions, cancellationToken).ConfigureAwait(false);
+            await ReadAsync(file.IndexSourceOf(origin), requests, batch.Regions, cancellationToken).ConfigureAwait(false);
             using IndexContext lease = IndexContext.Of(file, origin);
             ScanContext context = lease.Context;
             foreach ((Column column, Run run, Fence fence, int low, int high, Slots held) in batch.Wanted)
@@ -399,6 +401,18 @@ internal sealed class KeyIndexPruner
                 }
             }
         }
+    }
+
+    /// <summary>Reads the regions of runs' segments named, which the session's synopsis cache keeps as it keeps the directory, and counts them.</summary>
+    private ValueTask ReadAsync(ISegmentReader reader, SegmentRequestSet requests, ReadOnlyMemory<IndexSegment> regions, CancellationToken cancellationToken)
+    {
+        int unread = Scanning.ScanCounters.Unread(requests, reader, out long bytes);
+        lock (_leaves)
+        {
+            (Segments, Bytes) = (Segments + unread, Bytes + bytes);
+        }
+
+        return HeldLane.AwaitAsync(reader.ReadRegionsAsync(requests, regions, cancellationToken));
     }
 
     /// <summary>Kills the blocks the claims prove the filter false in, a word of blocks at a time.</summary>
@@ -528,9 +542,12 @@ internal sealed class KeyIndexPruner
     /// <summary>What ends the key of a column's token index, which a column's path never holds.</summary>
     private const string TokenMark = "\0tokens";
 
-    /// <summary>The literals a text index of <paramref name="key"/> is asked for by <paramref name="match"/>: its words, or its trigrams.</summary>
-    private static List<byte[]> GramsOf(string key, StringMatchExpr match, bool fold) =>
-        key.EndsWith(TokenMark, StringComparison.Ordinal) ? Tokens.Required(match, fold) : Trigrams.Required(match, fold);
+    /// <summary>
+    /// The literals a text index of <paramref name="key"/> is asked for by <paramref name="match"/>: its words, those it holds a
+    /// piece of alone in <paramref name="parts"/>; or its trigrams.
+    /// </summary>
+    private static List<byte[]> GramsOf(string key, StringMatchExpr match, bool fold, List<WordPart>? parts = null) =>
+        key.EndsWith(TokenMark, StringComparison.Ordinal) ? Tokens.Required(match, fold, parts) : Trigrams.Required(match, fold);
 
     private static void CollectEqualities(
         VortexExpr expr,
@@ -833,16 +850,19 @@ internal sealed class KeyIndexPruner
     /// than the lookups, and a dataset would pay it again at each of its objects. Nothing changes it
     /// once built, so the lanes share it without a lock.
     /// </remarks>
-    private sealed class Asked
+    private sealed partial class Asked
     {
         /// <summary>Each literal's slot, the first when the filter names one twice.</summary>
         private readonly Dictionary<FilterLiteral, int> _slots;
 
         // Per literal slot, the presence sets it feeds, a list threaded through two arrays: each
         // slot's first feed, and per feed its set and the slot's next feed.
-        private readonly int[] _firstFeed;
+        private int[] _firstFeed;
         private readonly List<int> _feedSet = [];
         private readonly List<int> _nextFeed = [];
+
+        /// <summary>The pieces of words asked for, each with its presence set.</summary>
+        private readonly List<(WordPart Part, int Set)> _parts = [];
 
         /// <summary>Per presence set, whether it can prove absence: its question names keys, and every one encodes.</summary>
         private readonly List<bool> _keyed = [];
@@ -873,6 +893,18 @@ internal sealed class KeyIndexPruner
             }
 
             Plan(filter, key);
+
+            // A piece of a word is a literal of no key past the others, which feeds its set.
+            Parts = [.. _parts];
+            FirstWord = LeastStart();
+            Array.Resize(ref _firstFeed, literals.Count + Parts.Length);
+            for (int part = 0; part < Parts.Length; part++)
+            {
+                _firstFeed[literals.Count + part] = _feedSet.Count;
+                _feedSet.Add(Parts[part].Set);
+                _nextFeed.Add(-1);
+            }
+
             FirstFeed = _firstFeed;
             FeedSet = [.. _feedSet];
             NextFeed = [.. _nextFeed];
@@ -902,7 +934,10 @@ internal sealed class KeyIndexPruner
         /// <summary>For a float zero, the other zero's key.</summary>
         internal byte[]?[] OtherZeros { get; }
 
-        /// <summary>Per literal, its first feed, or -1.</summary>
+        /// <summary>The pieces of words asked for, piece <c>p</c> as literal <see cref="Literals"/> + <c>p</c>, each with the presence set it feeds alone.</summary>
+        internal (WordPart Part, int Set)[] Parts { get; }
+
+        /// <summary>Per literal, then per piece of a word, its first feed, or -1.</summary>
         internal int[] FirstFeed { get; }
 
         /// <summary>Per feed, the presence set it fills.</summary>
@@ -961,13 +996,21 @@ internal sealed class KeyIndexPruner
 
                 case StringMatchExpr match when TrigramKey(match.Field.Path) == key || TokenKey(match.Field.Path) == key:
                 {
-                    // Absent as soon as one required trigram or word is: a matching value holds them all.
+                    // Absent as soon as one required trigram, word or piece of a word is: a matching value holds them all.
                     int first = -1;
                     int count = 0;
-                    foreach (byte[] trigram in GramsOf(key, match, Fold))
+                    List<WordPart> parts = [];
+                    foreach (byte[] trigram in GramsOf(key, match, Fold, parts))
                     {
                         int set = Ask(FilterLiteral.From(trigram));
                         first = count++ == 0 ? set : first;
+                    }
+
+                    foreach (WordPart part in parts)
+                    {
+                        _parts.Add((part, _keyed.Count));
+                        first = count++ == 0 ? _keyed.Count : first;
+                        _keyed.Add(true);
                     }
 
                     Questions[expr] = (first, count);
@@ -1073,7 +1116,7 @@ internal sealed class KeyIndexPruner
     /// the filter the blocks where one of its keys was seen. A covered block holds none of a
     /// question's keys but those its presence set records, so the question is false there.
     /// </summary>
-    private sealed class Column
+    private sealed partial class Column
     {
         private readonly bool _rows;
         private readonly bool _hashes;
@@ -1314,11 +1357,12 @@ internal sealed class KeyIndexPruner
             }
         }
 
-        /// <summary>Claims every block of the run: none holds a key but where a lookup finds one.</summary>
+        /// <summary>Claims every block of the run: none holds a key but where a lookup finds one. The pieces of words may be in any of them.</summary>
         internal void Cover(IndexRun run)
         {
             (ulong first, ulong end) = BlocksOf(run);
             Fill(Covered, first, end, true);
+            PartsMayBeIn(run, true);
         }
 
         /// <summary>Lifts the run's claim: a lookup in it failed.</summary>
@@ -1434,23 +1478,11 @@ internal sealed class KeyIndexPruner
                     return true;
                 }
 
-                int offsetsNode = Decode(context, requests.GetBuffer(slots[1]), _u32, entries + 1);
-                CanonicalNode offsetArray = context.Canonical.GetNode(offsetsNode);
-                if (offsetArray.Kind != CanonicalKind.Primitive || offsetArray.PType != PType.U32 || offsetArray.Length != entries + 1)
+                if (!TryPostings(context, requests.GetBuffer(slots[1]), requests.GetBuffer(slots[2]), entries, out ReadOnlySpan<uint> starts, out ReadOnlySpan<uint> blocks))
                 {
                     return false;
                 }
 
-                ReadOnlySpan<uint> starts = offsetArray.Values.Cast<uint>();
-                int listLength = checked((int)starts[entries]);
-                int listsNode = Decode(context, requests.GetBuffer(slots[2]), _u32, listLength);
-                CanonicalNode lists = context.Canonical.GetNode(listsNode);
-                if (lists.Kind != CanonicalKind.Primitive || lists.PType != PType.U32 || lists.Length != listLength)
-                {
-                    return false;
-                }
-
-                ReadOnlySpan<uint> blocks = lists.Values.Cast<uint>();
                 foreach ((int literal, int first, int end) in Match(keyNode, low, high))
                 {
                     MarkPostings(literal, first, end, starts, blocks, firstBlock);
@@ -1515,6 +1547,30 @@ internal sealed class KeyIndexPruner
                 }
             }
 
+            return true;
+        }
+
+        /// <summary>The lists of a segment of <paramref name="entries"/> postings: key <c>k</c>'s blocks from <c>starts[k]</c> to <c>starts[k + 1]</c>. False when they are not that.</summary>
+        private bool TryPostings(
+            ScanContext context, VortexBuffer offsets, VortexBuffer lists, int entries, out ReadOnlySpan<uint> starts, out ReadOnlySpan<uint> blocks)
+        {
+            starts = default;
+            blocks = default;
+            CanonicalNode ends = context.Canonical.GetNode(Decode(context, offsets, _u32, entries + 1));
+            if (ends.Kind != CanonicalKind.Primitive || ends.PType != PType.U32 || ends.Length != entries + 1)
+            {
+                return false;
+            }
+
+            starts = ends.Values.Cast<uint>();
+            int length = checked((int)starts[entries]);
+            CanonicalNode all = context.Canonical.GetNode(Decode(context, lists, _u32, length));
+            if (all.Kind != CanonicalKind.Primitive || all.PType != PType.U32 || all.Length != length)
+            {
+                return false;
+            }
+
+            blocks = all.Values.Cast<uint>();
             return true;
         }
 

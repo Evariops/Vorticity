@@ -120,7 +120,7 @@ internal static class AggregationEngine
         if (settling is null && degree > 1 && pass.Take is null && pass.Filter is { } kept && pass.Options.UseStatistics && source is FileScanSource file)
         {
             BlockMask? live = await ZonePruningPlan
-                .RefineAsync(file.File, file.File.LayoutTree, FunctionFieldExpr.Ranges(kept), cancellationToken, steps: null, metrics, pass.Options.UseIndexes)
+                .RefineAsync(file.File, file.File.LayoutTree, FunctionFieldExpr.Ranges(kept), cancellationToken, steps: null, metrics, pass.Options.UseIndexes, Degree(source, pass))
                 .ConfigureAwait(false);
             pass = pass with { Analysis = new ScanAnalysis(live) };
         }
