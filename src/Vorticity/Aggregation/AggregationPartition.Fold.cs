@@ -119,6 +119,16 @@ internal sealed partial class AggregationPartition
             }
         }
 
+        if (_plan.KeepsFrequent)
+        {
+            if (Known >= 2 * AggregationPlan.FrequentGroups && Keys is { NumberedByValue: false })
+            {
+                await DoAsync(static (table, _) => table.ForgetRare(), on: 0, cancellationToken).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
         if (GoesInPackets())
         {
             _rowsInPackets = _rowsFolded;
@@ -127,6 +137,91 @@ internal sealed partial class AggregationPartition
             await EmptyAsync(cancellationToken).ConfigureAwait(false);
             _writer.Keeps = false;
         }
+    }
+
+    /// <summary>
+    /// Takes off every count what the first group past <see cref="AggregationPlan.FrequentGroups"/> has, the largest first, and
+    /// forgets the groups nothing is left of.
+    /// </summary>
+    /// <remarks>
+    /// As many rows at least go from each of the groups before that one, which itself goes: what is taken off a count, over the
+    /// whole pass, is no more than the rows by the groups kept. A group of more rows than that is there at the end (J. Misra and
+    /// D. Gries, <i>Finding repeated elements</i>, 1982).
+    /// </remarks>
+    private void ForgetRare()
+    {
+        AggregateSlot<long> slot = (AggregateSlot<long>)Slots[0];
+        int groups = Known;
+        ScratchBlock<long> counts = default;
+        ScratchBlock<int> kept = default;
+        try
+        {
+            Scratch.Grow(ref counts, 2 * groups);
+            Scratch.Grow(ref kept, groups);
+            Span<long> all = counts.AsSpan(0, groups);
+            long before = 0;
+            for (int group = 0; group < groups; group++)
+            {
+                all[group] = slot.Result(group);
+                before += all[group];
+            }
+
+            Span<long> sorted = counts.AsSpan(groups, groups);
+            all.CopyTo(sorted);
+            long less = RankedAt(sorted, AggregationPlan.FrequentGroups);
+            int left = 0;
+            long after = 0;
+            for (int group = 0; group < groups; group++)
+            {
+                kept[left] = group;
+                left += all[group] > less ? 1 : 0;
+                after += Math.Max(0, all[group] - less);
+            }
+
+            ReadOnlySpan<int> those = kept.AsSpan(0, left);
+            ((ICounts)slot).Lessen(those, less);
+            Keep(those);
+            _plan.Lessened(less, before - after);
+        }
+        finally
+        {
+            Scratch.Return(ref counts);
+            Scratch.Return(ref kept);
+        }
+    }
+
+    /// <summary>The count at place <paramref name="rank"/> of <paramref name="counts"/>, the largest first; they are left in another order.</summary>
+    private static long RankedAt(Span<long> counts, int rank)
+    {
+        // Most are of a few rows: counted by their value.
+        Span<int> small = stackalloc int[256];
+        small.Clear();
+        int large = 0;
+        foreach (long count in counts)
+        {
+            if (count < small.Length)
+            {
+                small[(int)count]++;
+            }
+            else
+            {
+                large++;
+            }
+        }
+
+        if (large > rank)
+        {
+            counts.Sort();
+            return counts[counts.Length - 1 - rank];
+        }
+
+        int value = small.Length - 1;
+        for (int past = large + small[value]; past <= rank; past += small[value])
+        {
+            value--;
+        }
+
+        return value;
     }
 
     // The rows of the batch cut by the runs of the tables the lanes fold into together.

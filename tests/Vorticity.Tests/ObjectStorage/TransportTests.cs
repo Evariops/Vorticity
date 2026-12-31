@@ -104,7 +104,7 @@ public sealed class TransportTests
         using S3Emulator emulator = new S3Emulator();
         int lost = 0;
         emulator.Hold = (request, _, token) =>
-            request.Method == HttpMethod.Head && Interlocked.Decrement(ref lost) >= 0 ? Task.Delay(Timeout.Infinite, token) : Task.CompletedTask;
+            request.Method == HttpMethod.Head && Interlocked.Decrement(ref lost) >= 0 ? new TaskCompletionSource().Task.WaitAsync(token) : Task.CompletedTask;
         await using S3ObjectStore store = Store(emulator, new StoreTransportOptions { RetryBaseDelay = TimeSpan.Zero, FirstByteTimeout = TimeSpan.FromMinutes(5) });
         Assert.Equal(PutOutcome.Created, await store.PutIfAbsentAsync("known", new byte[] { 1 }, ct));
         for (int i = 0; i < FirstByteWait.LeastAnswers; i++)

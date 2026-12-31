@@ -969,6 +969,21 @@ Vorticity: ref struct Vorticity.FilterHandler
 Vorticity:     ctor FilterHandler(int, int, Scan)
 Vorticity:     method void AppendFormatted<T>(T)
 Vorticity:     method void AppendLiteral(string)
+Vorticity: struct Vorticity.FrequentValue<T> : IEquatable<FrequentValue<T>>
+Vorticity:     ctor FrequentValue<T>(T, long)
+Vorticity:     method bool Equals(FrequentValue<T>)
+Vorticity:     method bool Equals(object)
+Vorticity:     method bool op_Equality(FrequentValue<T>, FrequentValue<T>)
+Vorticity:     method bool op_Inequality(FrequentValue<T>, FrequentValue<T>)
+Vorticity:     method int GetHashCode()
+Vorticity:     method string ToString()
+Vorticity:     method void Deconstruct(out T, out long)
+Vorticity:     property T Value { get; init; }
+Vorticity:     property long Count { get; init; }
+Vorticity: sealed class Vorticity.FrequentValues<T>
+Vorticity:     property IReadOnlyList<FrequentValue<T>> Values { get; }
+Vorticity:     property long MostLeftOut { get; }
+Vorticity:     property long Rows { get; }
 Vorticity: struct Vorticity.Group<TRecord, TKey>
 Vorticity:     method Group<TRecord, TKey> Where(Func<Probe<TRecord>, Predicate>)
 Vorticity:     method OrderedGroup<TRecord> OrderedBy<TOrder>(Func<Probe<TRecord>, Sym<TOrder>>)
@@ -2035,6 +2050,7 @@ Vorticity:     method Scan<TRecord> Where(Func<Probe<TRecord>, Predicate>)
 Vorticity:     method Scan<TRecord> With(ScanOptions)
 Vorticity:     method Scan<TRecord> WithCancellation(CancellationToken)
 Vorticity:     method Scan<TRecord>.AsyncEnumerator<TRecord> GetAsyncEnumerator(CancellationToken = default)
+Vorticity:     method ValueTask<FrequentValues<T>> MostFrequentAsync<T>(Func<Probe<TRecord>, Sym<T>>, int, CancellationToken = default)
 Vorticity:     method ValueTask<IReadOnlyList<Scan<TRecord>>> SplitAsync(int, CancellationToken = default)
 Vorticity:     method ValueTask<IReadOnlyList<VariantPaths>> PathsAsync(Func<Probe<TRecord>, ITuple>, PathsOptions = default, CancellationToken = default)
 Vorticity:     method ValueTask<Nullable<double>> AverageAsync<T>(Func<Probe<TRecord>, Sym<Nullable<T>>>, CancellationToken = default)
