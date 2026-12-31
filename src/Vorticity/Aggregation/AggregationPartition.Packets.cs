@@ -117,6 +117,7 @@ internal sealed partial class AggregationPartition
 
         if (held.Packets.ByValue)
         {
+            _writer.Note(held.Packets);
             Held = held;
             return true;
         }
@@ -496,6 +497,14 @@ internal sealed partial class AggregationPartition
         return table;
     }
 
+    /// <summary>An empty table that lays out by key what it takes of <paramref name="of"/>, packets by value (<see cref="PacketParts.ByKeyAsync"/>).</summary>
+    internal AggregationPartition ByKey(Packets of)
+    {
+        AggregationPartition table = Alike();
+        table._aside = new Packets(Work!, Packets.DeeperBits, of.KeyDepth);
+        return table;
+    }
+
     /// <summary>Takes the groups of <paramref name="other"/>, a lane's that is pinned and read no more, which is let go of.</summary>
     internal async ValueTask MergeAsync(AggregationPartition other, CancellationToken cancellationToken)
     {
@@ -669,7 +678,7 @@ internal sealed partial class AggregationPartition
             return shared.For(this);
         }
 
-        return CountsByValue ? new Packets(Work!, Packets.DeeperBits, byValue: true) : new Packets(Work!, Packets.DeeperBits, _depth);
+        return CountsByValue ? new Packets(Work!, Packets.DeeperBits, byValue: true) { KeyDepth = _depth } : new Packets(Work!, Packets.DeeperBits, _depth);
     }
 
     /// <summary>Absorbs the next chunk of <paramref name="from"/>, or all those of its next page; false past the last.</summary>

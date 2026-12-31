@@ -362,6 +362,7 @@ internal sealed class PacketParts : ResultParts
 
             await table.EmptyAsync(cancellationToken).ConfigureAwait(false);
             Packets aside = table.TakeAside()!;
+            aside = await ByKeyAsync(_kind, aside, cancellationToken).ConfigureAwait(false);
             if (aside.ByValue)
             {
                 merged = await CountAsync(_kind, aside, cancellationToken).ConfigureAwait(false);
@@ -390,6 +391,33 @@ internal sealed class PacketParts : ResultParts
                 _left.Push((packets, packet));
             }
         }
+    }
+
+    /// <summary>
+    /// <paramref name="packets"/>, or when they cut the values of too many groups for one table to count, the same groups in packets
+    /// by key, each of a part of the groups with all their values.
+    /// </summary>
+    /// <remarks>
+    /// Values are cut for a few groups that have too many of them. The lanes settle for it on the groups they met first, which a key
+    /// whose rows lie together makes few: twelve thousand of three hundred values each were cut again without end, each share having
+    /// all their keys.
+    /// </remarks>
+    internal static async ValueTask<Packets> ByKeyAsync(AggregationPartition kind, Packets packets, CancellationToken cancellationToken)
+    {
+        if (!packets.HasManyGroups(kind.Work!.Limit) || packets.KeyDepth > MostDepth)
+        {
+            return packets;
+        }
+
+        using AggregationPartition table = kind.ByKey(packets);
+        for (int share = 0; share < packets.Count; share++)
+        {
+            await table.AbsorbAsync(packets, share, cancellationToken).ConfigureAwait(false);
+            packets.LetGo(share);
+        }
+
+        await table.EmptyAsync(cancellationToken).ConfigureAwait(false);
+        return table.TakeAside()!;
     }
 
     /// <summary>
@@ -554,7 +582,7 @@ internal sealed class PacketParts : ResultParts
                     continue;
                 }
 
-                Packets packets = await _rows.CutAsync(cancellationToken).ConfigureAwait(false);
+                Packets packets = await ByKeyAsync(parts._kind, await _rows.CutAsync(cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
                 TableRows cut = _rows;
                 _rows = null;
                 await cut.DisposeAsync().ConfigureAwait(false);

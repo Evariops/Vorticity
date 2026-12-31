@@ -665,6 +665,8 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
     /// <summary>The bytes of a group's values, at the mean of all.</summary>
     internal override long PairBytes(int group) => _values.Count == 0 ? 0 : Result(group) * (_values.Footprint / _values.Count);
 
+    internal override long ValuesOf(int group) => Result(group);
+
     /// <summary>Each group's values, their number first; or its count, once that is all there is.</summary>
     internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
     {

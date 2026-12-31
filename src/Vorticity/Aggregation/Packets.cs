@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using Vorticity.Buffers;
 using Vorticity.Execution;
+using Vorticity.Indexes;
 using Vorticity.Paging;
 
 namespace Vorticity.Aggregating;
@@ -51,6 +52,7 @@ internal sealed class Packets
         IsInOrder = isInOrder;
         _pages = new Spool?[1 << bits];
         _large = new List<Spool>?[1 << bits];
+        _met = byValue ? new byte[1 << MetPrecision] : [];
     }
 
     /// <summary>Packets of the groups of an integer key whose values lie side by side, each a run of <paramref name="runs"/>.</summary>
@@ -85,6 +87,49 @@ internal sealed class Packets
 
     /// <summary>Whether they cut the distinct values of the groups, and not the groups.</summary>
     internal bool ByValue { get; }
+
+    /// <summary>Of packets by value, the bits of the keys' hash that all their groups share: a table that merged a packet by key cut them.</summary>
+    internal int KeyDepth { get; init; }
+
+    // Of packets by value, a sketch of their groups: each packet has them all, whichever table laid them out.
+    private readonly byte[] _met = [];
+
+    private const int MetPrecision = 8;
+
+    /// <summary>
+    /// Whether they cut the values of more groups than one table counts under <paramref name="limit"/> bytes: each packet has the
+    /// keys of all of them, however few of their values, and cut again it would weigh as much.
+    /// </summary>
+    internal bool HasManyGroups(long limit)
+    {
+        if (!ByValue)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            return HyperLogLog.Estimate(_met, MetPrecision) > Math.Max(LeastGroups, limit / BytesOfAGroup);
+        }
+    }
+
+    /// <summary>The bytes of the memory a group whose values are counted a share at a time is worth: its states, and its part of a share.</summary>
+    private const int BytesOfAGroup = 16 << 10;
+
+    private const int LeastGroups = 64;
+
+    /// <summary>Notes the groups of <paramref name="hashes"/>, about to be laid out by value.</summary>
+    internal void Meets(ReadOnlySpan<ulong> hashes)
+    {
+        lock (_gate)
+        {
+            foreach (ulong hash in hashes)
+            {
+                ref byte held = ref _met[HyperLogLog.Register(hash, MetPrecision)];
+                held = Math.Max(held, HyperLogLog.Rank(hash, MetPrecision));
+            }
+        }
+    }
 
     /// <summary>
     /// Whether one table alone lays its groups out here, whole and in the order they are to be read: a chunk no page holds
@@ -469,6 +514,11 @@ internal sealed class PacketWriter(AggregationPartition table)
         _held = 0;
         _aim = 64;
         _met = table.ToLayOut();
+        if (into.ByValue && table.Keys is { } keys)
+        {
+            NoteGroups(into, keys);
+        }
+
         _taken = table.Held?.Leave();
         _pageGroups = step.Space.Work.PageBytes / sizeof(int);
         _windowEnd = 0;
@@ -480,6 +530,34 @@ internal sealed class PacketWriter(AggregationPartition table)
         else
         {
             _packet = into.Count;
+        }
+    }
+
+    /// <summary>Notes the groups of the table, which stays where it is, among those of <paramref name="into"/>, packets by value.</summary>
+    internal void Note(Packets into)
+    {
+        if (table.Keys is { } keys)
+        {
+            _met = default;
+            NoteGroups(into, keys);
+        }
+    }
+
+    private void NoteGroups(Packets into, GroupKeys keys)
+    {
+        Span<int> groups = stackalloc int[64];
+        Span<ulong> hashes = stackalloc ulong[64];
+        int count = CountOf(_met, table.Known);
+        for (int from = 0; from < count; from += groups.Length)
+        {
+            int some = Math.Min(groups.Length, count - from);
+            for (int i = 0; i < some; i++)
+            {
+                groups[i] = _met.IsDefault ? from + i : _met[from + i];
+            }
+
+            keys.Hashes(groups[..some], hashes[..some]);
+            into.Meets(hashes[..some]);
         }
     }
 

@@ -380,6 +380,89 @@ public sealed class MemoryEngineTests : IDisposable
     }
 
     /// <summary>
+    /// A state past half of the memory waits for an older work's end, as long as some lane computes. Not once it had another state go
+    /// for the room it lacks: held back then, it would leave it to the merge it had go, which reads its pages again, and have them go
+    /// again for good.
+    /// </summary>
+    [Fact]
+    public async Task Who_had_a_state_go_takes_its_room()
+    {
+        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        stop.CancelAfter(TimeSpan.FromSeconds(20));
+        MemoryEngine engine = new MemoryEngine(64 * Page, Page);
+        using Work oldest = engine.Begin(new PageFileOptions(_directory));
+        using Work older = engine.Begin(new PageFileOptions(_directory));
+        using Work younger = engine.Begin(new PageFileOptions(_directory));
+        using Workspace holds = oldest.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(holds, 8);
+        using Workspace stays = older.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(stays, 14);
+        KeptPages grows = new KeptPages(older, older.NewSpool());
+        grows.Pages.AddRange(await RentAsync(grows.Space, 24));
+        KeptPages merge = new KeptPages(younger, to: null, isReader: true);
+        for (int laid = 0; laid < 2; laid++)
+        {
+            // Of what it reads, its own layout would get it nowhere from here on.
+            merge.Pages.AddRange(await RentAsync(merge.Space, 1));
+            await merge.Space.EmptyAsync(Token);
+        }
+
+        TaskCompletionSource isRead = new TaskCompletionSource();
+        Task<int> merging = new OtherLane().RunAsync(async () =>
+        {
+            // The batch it builds: what it holds of it comes back as it goes on.
+            using Room batch = younger.OpenRoom();
+            Assert.True(batch.Account.TryTake(2 * Page));
+            for (int turn = 1; ; turn++)
+            {
+                while (merge.Pages.Count < 12)
+                {
+                    using Step step = await merge.Space.StepAsync(stop.Token);
+                    while (merge.Pages.Count < 12 && step.TryRentPage(out Block page))
+                    {
+                        merge.Pages.Add(page);
+                    }
+                }
+
+                isRead.TrySetResult();
+                while (turn == 1 && engine.State.Waiting == 0)
+                {
+                    // It asks for more once the other waits: first, it would have the other's state go, and rightly.
+                    stop.Token.ThrowIfCancellationRequested();
+                    await Task.Yield();
+                }
+
+                using (Step step = await merge.Space.StepAsync(stop.Token))
+                {
+                    if (merge.Pages.Count == 12 && step.TryRent(8 * Page, out _))
+                    {
+                        return turn;
+                    }
+                }
+            }
+        });
+        await isRead.Task.WaitAsync(stop.Token);
+        int kept = 0;
+        await new OtherLane().RunAsync(async () =>
+        {
+            for (bool rented = false; !rented;)
+            {
+                using Step step = await grows.Space.StepAsync(stop.Token);
+                rented = step.TryRent(8 * Page, out _);
+            }
+
+            kept = grows.Pages.Count;
+            grows.Space.Dispose();
+            stays.Dispose();
+            return true;
+        });
+
+        Assert.Equal(24, kept);
+        Assert.InRange(await merging, 1, 20);
+        merge.Space.Dispose();
+    }
+
+    /// <summary>
     /// Two lanes each read a table that stays, and wait for a batch the rest of the memory never holds; nor does it hold the pages
     /// and the batch of any of three merges. What they read goes for a lane once, not each time it comes back: the lane is then
     /// told to cut its batch, and everyone ends.

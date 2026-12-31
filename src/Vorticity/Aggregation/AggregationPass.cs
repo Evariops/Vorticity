@@ -203,6 +203,14 @@ internal sealed class AggregationPass : IDisposable
         AggregationPartition? table = await JoinAsync(cancellationToken).ConfigureAwait(false);
         if (table is null)
         {
+            if (_held is { } held && _packets.HasManyGroups(_work.Limit))
+            {
+                await held.LayOutAsync(cancellationToken).ConfigureAwait(false);
+                held.Dispose();
+                _held = null;
+            }
+
+            _packets = _held is null ? await PacketParts.ByKeyAsync(_kind!, _packets, cancellationToken).ConfigureAwait(false) : _packets;
             if (!_packets.ByValue)
             {
                 return Packed(_kind!, builder, cancellationToken);
@@ -315,6 +323,7 @@ internal sealed class AggregationPass : IDisposable
 
                 _packets = await rows.CutAsync(cancellationToken).ConfigureAwait(false);
                 kind = table.Alike();
+                _packets = await PacketParts.ByKeyAsync(kind, _packets, cancellationToken).ConfigureAwait(false);
             }
             finally
             {

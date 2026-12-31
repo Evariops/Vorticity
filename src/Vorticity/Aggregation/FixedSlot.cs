@@ -1414,6 +1414,8 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
 
     internal override long PairBytes(int group) => Result(group) * Unsafe.SizeOf<TValue>();
 
+    internal override long ValuesOf(int group) => Result(group);
+
     internal override void ReadStates(ref SpillReader reader, int count)
     {
         EnsureGroups(count);
