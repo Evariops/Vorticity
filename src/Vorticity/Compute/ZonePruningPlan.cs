@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Metadata;
 using Vorticity.Execution;
@@ -46,6 +47,7 @@ internal static class ZonePruningPlan
     /// reads as "every split is live", the same object graph it has without a filter.
     /// </returns>
     /// <param name="indexes">Whether the file's index directory takes part (<c>WithIndexes</c>).</param>
+    /// <param name="degree">The lanes the scan may take, the caller's included, for what the indexes read at length.</param>
     /// <remarks>
     /// The zone map is first in line: it is already loaded and answers from min/max and null
     /// counts. The Bloom filters come next, over the blocks still live, and the list stops at an
@@ -54,8 +56,8 @@ internal static class ZonePruningPlan
     /// </remarks>
     internal static async ValueTask<BlockMask?> RefineAsync(
         VortexFile file, LayoutTree tree, VortexExpr filter, CancellationToken cancellationToken,
-        List<PruningStep>? steps = null, Scanning.ScanCounters? metrics = null, bool indexes = true) =>
-        (await PlanAsync(file, tree, filter, cancellationToken, steps, metrics, indexes).ConfigureAwait(false)).Live;
+        List<PruningStep>? steps = null, Scanning.ScanCounters? metrics = null, bool indexes = true, int degree = 1) =>
+        (await PlanAsync(file, tree, filter, cancellationToken, steps, metrics, indexes, degree: degree).ConfigureAwait(false)).Live;
 
     /// <summary>The mask, and the structures that refined it -- which a count asks again, per block.</summary>
     /// <param name="Live">The mask of live blocks, or null when no structure can prune anything.</param>
@@ -90,6 +92,7 @@ internal static class ZonePruningPlan
     /// nothing.
     /// </param>
     /// <param name="question">What the question the scan belongs to read already, its variant directories kept for its other scans; null for none.</param>
+    /// <param name="degree">The lanes the scan may take, the caller's included, for what the indexes read at length.</param>
     // This method and the three the zone maps' read goes through keep their frames. A local file's read resumes on the
     // pool on macOS and Windows, and whether it has finished by the time it is awaited is a race: a frame of the runtime
     // was allocated each time it had not, 1 096 bytes for the four, on some opens of a filtered scan and not on others.
@@ -97,7 +100,7 @@ internal static class ZonePruningPlan
     internal static async ValueTask<PruningPlan> PlanAsync(
         VortexFile file, LayoutTree tree, VortexExpr filter, CancellationToken cancellationToken,
         List<PruningStep>? steps = null, Scanning.ScanCounters? metrics = null, bool indexes = true,
-        BlockMask? scope = null, bool proofs = false, Indexes.QuestionReads? question = null)
+        BlockMask? scope = null, bool proofs = false, Indexes.QuestionReads? question = null, int degree = 1)
     {
         long blockRows = Scanning.SplitPlan.NaturalBatchRows(tree);
 
@@ -211,7 +214,7 @@ internal static class ZonePruningPlan
         if (locating is not null && !live.IsEmpty)
         {
             before = Counted(live, scope);
-            await locating.RefineAsync(file, live, scope, cancellationToken).ConfigureAwait(false);
+            await locating.RefineAsync(file, live, scope, cancellationToken, degree).ConfigureAwait(false);
             Scanning.ScanCounters.Note(metrics, locating.Segments, locating.Bytes);
             Diagnostics.VortexEventSource.RunsRead(locating.Segments);
             steps?.Add(new PruningStep("locating index", before - Counted(live, scope), locating.Segments, locating.Bytes));
@@ -233,7 +236,7 @@ internal static class ZonePruningPlan
         Scanning.ScanCounters? metrics, CancellationToken cancellationToken)
     {
         List<VortexExpr> conjuncts = [];
-        Conjuncts(filter, conjuncts);
+        GroupPredicates.Conjuncts(filter, conjuncts);
         foreach (VortexExpr conjunct in conjuncts)
         {
             (VortexExpr? excluded, VortexExpr? found, FieldExpr? field) = conjunct switch
@@ -270,19 +273,6 @@ internal static class ZonePruningPlan
             int dot = field.Path.IndexOf('.', StringComparison.Ordinal);
             int at = file.DType.Kind == DTypeKind.Struct ? file.DType.IndexOfField(dot < 0 ? field.Path : field.Path[..dot]) : -1;
             return at >= 0 && at < tree.Root.ChildCount ? LayoutTree.BytesUnder(tree.Root.GetChild(at), file.SegmentSpecs) : 0;
-        }
-
-        static void Conjuncts(VortexExpr expr, List<VortexExpr> into)
-        {
-            if (expr is LogicalExpr { IsAnd: true } and)
-            {
-                Conjuncts(and.Left, into);
-                Conjuncts(and.Right, into);
-            }
-            else
-            {
-                into.Add(expr);
-            }
         }
     }
 

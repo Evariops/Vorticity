@@ -556,13 +556,31 @@ internal sealed class SettledSlot<TResult> : AggregateSlot<TResult>
     }
 }
 
+/// <summary>The counts of a slot, which a table that forgets the groups of few rows takes some off (<see cref="AggregationPlan.KeepsFrequent"/>).</summary>
+internal interface ICounts
+{
+    /// <summary>Takes <paramref name="by"/> rows off the count of each of <paramref name="groups"/>, which has more.</summary>
+    void Lessen(ReadOnlySpan<int> groups, long by);
+}
+
 /// <summary>
 /// The rows of each group, nulls included, counted in <typeparamref name="TCount"/>: 32 bits where the
 /// source's rows stay below 2^32, which no group's count can then pass, 64 where they are not known.
 /// </summary>
-internal sealed class CountSlot<TCount> : RecordSlot<TCount, long>
+internal sealed class CountSlot<TCount> : RecordSlot<TCount, long>, ICounts
     where TCount : unmanaged, IBinaryInteger<TCount>
 {
+    /// <inheritdoc/>
+    void ICounts.Lessen(ReadOnlySpan<int> groups, long by)
+    {
+        StateView<TCount> counts = States;
+        TCount less = TCount.CreateChecked(by);
+        foreach (int group in groups)
+        {
+            counts[group] -= less;
+        }
+    }
+
     internal override TCount Seed => TCount.Zero;
 
     /// <summary>The counts, for a slot that counts the rows it folds into them (<see cref="AggregateSlot.StepRowsCounted"/>).</summary>

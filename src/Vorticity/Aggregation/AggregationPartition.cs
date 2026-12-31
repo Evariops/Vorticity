@@ -137,6 +137,13 @@ internal sealed partial class AggregationPartition : ISpillable, IDisposable
         }
 
         Keys = keys ?? (plan.Grouped ? plan.CreateKeys(sorted, facts, _arrays) : null);
+        if (plan.KeepsFrequent && Keys is { NumberedByValue: true, ValueSpan.Span: > 2UL * AggregationPlan.FrequentGroups } numbered)
+        {
+            // A table of every value of the span would forget none.
+            Keys = numbered.ForSpill(_arrays);
+            numbered.Release();
+        }
+
         Streams = streaming >= 0;
         if (streaming >= 0 && _keyCount > 1)
         {
@@ -704,6 +711,8 @@ internal sealed partial class AggregationPartition : ISpillable, IDisposable
         }
 
         _chunkSlots = null;
+        _cut?.Release();
+        _cut = null;
         _arrays?.LetGo();
         GiveBackRowGroups();
         LetFiltersGo();

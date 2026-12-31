@@ -11,7 +11,9 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Expressions;
 using Vorticity.Paging;
+using Vorticity.Types;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -330,6 +332,12 @@ internal abstract class GroupKeys
     /// <summary>Reads as many keys as <paramref name="groups"/> holds, written by <see cref="WriteKeys"/>, each one's group here into it, added when new.</summary>
     internal virtual void ReadKeys(ref SpillReader reader, Span<int> groups) => throw NotSpilled();
 
+    /// <summary>
+    /// The run of <paramref name="into"/> the key of each row of node <paramref name="node"/> is in, a null's the last, into
+    /// <paramref name="runs"/>: of a key whose <see cref="ValueSpan"/> it cuts.
+    /// </summary>
+    internal virtual void RunsOf(CanonicalArena arena, int node, ValueRuns into, Span<ushort> runs) => throw new NotSupportedException("These keys are in no runs of values.");
+
     /// <summary>An empty index a part of a spill is read back into: hashed, never by value, its arrays from <paramref name="account"/>.</summary>
     internal virtual GroupKeys ForSpill(TableArrays? account) => Fresh();
 
@@ -377,6 +385,9 @@ internal abstract class GroupKeys
     /// </summary>
     internal virtual bool Narrow(
         CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, int frontier, bool descending, Span<ulong> narrowed) => false;
+
+    /// <summary>The key of <paramref name="group"/> as a filter compares it: of one column of integers; null for any other, and for the null's group.</summary>
+    internal virtual FilterLiteral? LiteralOf(int group) => null;
 
     /// <summary>
     /// Whether the groups are numbered by the key's value, in a table the statistics bound: such a key
@@ -975,6 +986,10 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     /// group per run or per code, and the floats, whose NaN and zeros an order places apart from
     /// their values, are left whole.
     /// </summary>
+    internal override FilterLiteral? LiteralOf(int group) =>
+        !Integers || group == _null || _shape.Kind != StorageKind.Primitive ? null
+        : _shape.PType.IsUnsignedInteger() ? FilterLiteral.From(unchecked((ulong)Integer(_keys[group]))) : FilterLiteral.From(Integer(_keys[group]));
+
     internal override bool Narrow(
         CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, int frontier, bool descending, Span<ulong> narrowed)
     {
@@ -2509,6 +2524,26 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         }
 
         return count;
+    }
+
+    internal override void RunsOf(CanonicalArena arena, int node, ValueRuns into, Span<ushort> runs)
+    {
+        ReadOnlySpan<TValue> values = FixedReader.Values(arena, node, _shape.Kind, ref _values, out ReadOnlySpan<ulong> valid);
+        values = values[..runs.Length];
+        long least = into.Least;
+        ulong span = into.Span;
+        int shift = into.Shift;
+        ushort past = (ushort)(into.Count - 1);
+        for (int row = 0; row < values.Length; row++)
+        {
+            ulong number = (ulong)(Integer(values[row]) - least);
+            runs[row] = number < span ? (ushort)(number >> shift) : past;
+        }
+
+        for (int row = 0; !valid.IsEmpty && row < runs.Length; row++)
+        {
+            runs[row] = StorageValues.IsValid(valid, row) ? runs[row] : past;
+        }
     }
 
     internal override GroupKeys ForRun(ValueRuns runs, int packet, TableArrays? account)

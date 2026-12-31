@@ -52,12 +52,13 @@ public sealed class ContainerMemoryTests
     [Fact]
     public void TheProcesssCgroupIsTheOneItsHierarchyNames()
     {
-        Assert.Equal("/kubepods/pod1/c2", ContainerMemory.CgroupPath("0::/kubepods/pod1/c2\n", v2: true));
-        Assert.Equal("/", ContainerMemory.CgroupPath("0::/\n", v2: true));
+        Assert.Equal("/kubepods/pod1/c2", Cgroup.PathOf("0::/kubepods/pod1/c2\n", controller: null));
+        Assert.Equal("/", Cgroup.PathOf("0::/\n", controller: null));
         const string V1 = "12:pids:/docker/a\n9:memory:/docker/a\n4:cpu,cpuacct:/docker/a\n";
-        Assert.Equal("/docker/a", ContainerMemory.CgroupPath(V1, v2: false));
-        Assert.Equal("/", ContainerMemory.CgroupPath(V1, v2: true));
-        Assert.Equal("/", ContainerMemory.CgroupPath(null, v2: false));
+        Assert.Equal("/docker/a", Cgroup.PathOf(V1, "memory"));
+        Assert.Equal("/docker/a", Cgroup.PathOf(V1, "cpu"));
+        Assert.Equal("/", Cgroup.PathOf(V1, controller: null));
+        Assert.Equal("/", Cgroup.PathOf(null, "memory"));
     }
 
     /// <summary>

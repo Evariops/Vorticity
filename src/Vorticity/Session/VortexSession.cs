@@ -111,7 +111,8 @@ public sealed class VortexSessionOptions
     /// </para>
     /// <para>
     /// The process's cores are what <see cref="Environment.ProcessorCount"/> says: a container's limit rounded up to a whole
-    /// core, and the cores the process may run on.
+    /// core, and the cores the process may run on. On Linux they are read again every second, and follow a container given more
+    /// or fewer while it runs, unless the host set <c>DOTNET_PROCESSOR_COUNT</c>.
     /// </para>
     /// <para>
     /// All the work of the session counts together: the questions its callers await, however many at once, their scans'

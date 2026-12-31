@@ -93,6 +93,56 @@ public sealed class TransportTests
         Assert.Contains(timed, t => t.Operation == "HeadObject");
     }
 
+    /// <summary>
+    /// Once a service answered enough reads at once, one it does not answer is sent again after two seconds, not after the
+    /// deadline a service in trouble needs; the attempt that follows has that long.
+    /// </summary>
+    [Fact]
+    public async Task ALostReadIsSentAgainAsSoonAsTheAnswersSayItIsLate()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using S3Emulator emulator = new S3Emulator();
+        int lost = 0;
+        emulator.Hold = (request, _, token) =>
+            request.Method == HttpMethod.Head && Interlocked.Decrement(ref lost) >= 0 ? new TaskCompletionSource().Task.WaitAsync(token) : Task.CompletedTask;
+        await using S3ObjectStore store = Store(emulator, new StoreTransportOptions { RetryBaseDelay = TimeSpan.Zero, FirstByteTimeout = TimeSpan.FromMinutes(5) });
+        Assert.Equal(PutOutcome.Created, await store.PutIfAbsentAsync("known", new byte[] { 1 }, ct));
+        for (int i = 0; i < FirstByteWait.LeastAnswers; i++)
+        {
+            Assert.NotNull(await store.HeadAsync("known", ct));
+        }
+
+        Volatile.Write(ref lost, 1);
+        Stopwatch watch = Stopwatch.StartNew();
+        Assert.NotNull(await store.HeadAsync("known", ct));
+        Assert.InRange(watch.Elapsed, FirstByteWait.Least - TimeSpan.FromMilliseconds(100), TimeSpan.FromMinutes(1));
+    }
+
+    [Fact]
+    public void AFirstAttemptWaitsAsTheAnswersBeforeItSay()
+    {
+        TimeSpan most = TimeSpan.FromSeconds(15);
+        FirstByteWait wait = new FirstByteWait();
+        for (int i = 0; i < FirstByteWait.LeastAnswers; i++)
+        {
+            Assert.Equal(most, wait.Of(most));
+            wait.Answered(TimeSpan.FromMilliseconds(30));
+        }
+
+        Assert.Equal(FirstByteWait.Least, wait.Of(most));
+        Assert.Equal(TimeSpan.FromSeconds(1), wait.Of(TimeSpan.FromSeconds(1)));
+
+        // The service slows down as a whole: each answer that took seconds is waited for longer next.
+        TimeSpan before = wait.Of(most);
+        for (int i = 0; i < 8; i++)
+        {
+            wait.Answered(TimeSpan.FromSeconds(4));
+        }
+
+        Assert.InRange(wait.Of(most), TimeSpan.FromSeconds(4), most);
+        Assert.True(wait.Of(most) > before);
+    }
+
     [Fact]
     public async Task ASlowBodyThatProgressesIsWaitedForPastTheFirstByteDeadline()
     {

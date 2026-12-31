@@ -1057,7 +1057,7 @@ internal sealed class ScanBuilder
 
         Compute.ZonePruningPlan.PruningPlan pruning = _filter is not null && _prune
             ? await Compute.ZonePruningPlan
-                .PlanAsync(_file, tree, _filter, cancellationToken, steps: null, metrics: null, _indexes, proofs: terminal && extreme is null, question: _question)
+                .PlanAsync(_file, tree, _filter, cancellationToken, steps: null, metrics: null, _indexes, proofs: terminal && extreme is null, question: _question, degree: _degree)
                 .ConfigureAwait(false)
             : default;
         if (extreme is not null && (_tiers & TerminalTiers.ZoneBounds) != 0)
@@ -1276,7 +1276,7 @@ internal sealed class ScanBuilder
         List<PruningStep> steps = [];
         Compute.ZonePruningPlan.PruningPlan pruning = analyze && _filter is not null && _prune
             ? await Compute.ZonePruningPlan
-                .PlanAsync(_file, tree, _filter, cancellationToken, steps, metrics: null, _indexes, Scope(tree, rows, natural), proofs: true)
+                .PlanAsync(_file, tree, _filter, cancellationToken, steps, metrics: null, _indexes, Scope(tree, rows, natural), proofs: true, degree: _degree)
                 .ConfigureAwait(false)
             : default;
         Compute.BlockMask? live = pruning.Live;

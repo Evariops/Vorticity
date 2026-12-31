@@ -20,7 +20,8 @@ namespace Vorticity.Parquet.Reading;
 /// </summary>
 /// <remarks>
 /// A row group the footer's statistics prove the filter selects no row of is not read; one they
-/// prove the count of is counted without being read. A count that asks only for rows is the
+/// prove the count of is counted without being read; and a predicate they prove true of its every
+/// row is not judged there, nor its column read for it (<see cref="FilterRuns"/>). A count that asks only for rows is the
 /// footer's, read with no request.
 /// </remarks>
 internal sealed partial class ParquetScanSource(ParquetFile file) : StreamScanSource, IRowsCapability, IStatisticsCapability, ITasksCapability
@@ -463,12 +464,15 @@ internal sealed partial class ParquetScanSource(ParquetFile file) : StreamScanSo
         // analyze, the footer alone: its statistics prune row groups, nothing else is read.
         ParquetFooter footer = file.Footer;
         RowGroupPlan plan = RowGroupPlan.For(file, spec);
-        FilterColumns? filter = FilterColumns.For(file, spec);
         int batchRows = ParquetBatches.RowsOf(spec);
+
+        // What each run of row groups is left to judge, and to read for it.
+        RunFilter[] filters = FilterRuns.Of(file, spec, plan.Read, out _) is { } parts
+            ? [.. parts.ConvertAll(part => RunFilter.Of(file, spec with { Filter = part.Filter }, part.Rows.End))]
+            : [RunFilter.Of(file, spec, long.MaxValue)];
+        int run = 0;
         ScanCounters blooms = new();
         ScanCounters indexes = new();
-        bool bloom = filter is not null && spec.Options.UseIndexes && BloomPruning.Asks(spec.Filter!);
-        using DictionaryPruning? dictionaries = DictionaryPruning.For(filter, MemoryAccount.Kept);
         ScanCounters dictionaryReads = new();
         using SegmentRequestSet requests = new() { Account = MemoryAccount.Kept };
         long rows = 0;
@@ -495,6 +499,12 @@ internal sealed partial class ParquetScanSource(ParquetFile file) : StreamScanSo
             }
 
             RowGroupEntry entry = footer.RowGroups[group];
+            while (entry.FirstRow >= filters[run].End)
+            {
+                run++;
+            }
+
+            (_, FilterColumns? filter, bool bloom, DictionaryPruning? dictionaries) = filters[run];
             int blocks = (int)((entry.RowCount + batchRows - 1) / batchRows);
             rows += entry.RowCount;
             Array.Clear(locations);
@@ -566,6 +576,7 @@ internal sealed partial class ParquetScanSource(ParquetFile file) : StreamScanSo
             }
         }
 
+        Array.ForEach(filters, static filter => filter.Dictionaries?.Dispose());
         requests.Release();
         int indexSegments = (int)indexes.SegmentRequests;
         long indexBytes = indexes.BytesRequested;
@@ -598,11 +609,35 @@ internal sealed partial class ParquetScanSource(ParquetFile file) : StreamScanSo
             rows, plan.Blocks, live, segments + indexSegments, bytes + indexBytes, !spec.MatchesNothing && (live > 0 || plan.Blocks == 0), pruning, count, order);
     }
 
+    /// <summary>What prunes the row groups of a run, which ends before row <see cref="End"/>, past the footer's statistics.</summary>
+    private readonly record struct RunFilter(long End, FilterColumns? Columns, bool AsksBlooms, DictionaryPruning? Dictionaries)
+    {
+        internal static RunFilter Of(ParquetFile file, ScanSpec spec, long end)
+        {
+            FilterColumns? columns = FilterColumns.For(file, spec);
+            return new RunFilter(
+                end, columns, columns is not null && spec.Options.UseIndexes && BloomPruning.Asks(spec.Filter!), DictionaryPruning.For(columns, MemoryAccount.Kept));
+        }
+    }
+
     private protected override IAsyncEnumerator<RecordBatch> StreamAsync(ScanSpec spec, int[]? columns, ScanCounters metrics, CancellationToken cancellationToken)
     {
         RowGroupPlan plan = RowGroupPlan.For(file, spec);
         metrics.AddBlocksPruned(plan.PrunedBlocks);
         return new ParquetScan(file, spec, columns, plan.Read, metrics, cancellationToken);
+    }
+
+    private protected override List<(RowRange Rows, VortexExpr? Filter)>? RunsOf(ScanSpec spec, ScanCounters metrics, object? part)
+    {
+        bool[] read = part as bool[] ?? RowGroupPlan.For(file, spec).Read;
+        List<(RowRange Rows, VortexExpr? Filter)>? runs = FilterRuns.Of(file, spec, read, out int skippedBlocks);
+        if (runs is not null && part is null)
+        {
+            // Those a run goes over are counted as it is read.
+            metrics.AddBlocksPruned(skippedBlocks);
+        }
+
+        return runs;
     }
 
     /// <summary>The batches of the row groups <paramref name="part"/> marks: a count's, of those its statistics did not decide.</summary>

@@ -534,7 +534,7 @@ internal sealed class KeyOrderedBatches : IAsyncEnumerable<RecordBatch>
             if (_owner._prune && _owner._filter is not null)
             {
                 pruning = await ZonePruningPlan
-                    .PlanAsync(file, _scan.Tree, _owner._filter, _token, steps: null, _scan.Metrics, _owner._indexes)
+                    .PlanAsync(file, _scan.Tree, _owner._filter, _token, steps: null, _scan.Metrics, _owner._indexes, degree: _scan.Degree)
                     .ConfigureAwait(false);
                 _live = pruning.Live;
 

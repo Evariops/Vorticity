@@ -138,6 +138,32 @@ internal sealed class AggregationPlan
     /// </summary>
     internal bool ZonesAtEveryDegree { get; set; }
 
+    /// <summary>
+    /// Whether the groups of few rows may be forgotten, of a plan that counts the rows of each and nothing else: a lane's table then
+    /// holds <see cref="FrequentGroups"/> of them, or as many again before it is cut, and the counts are of some rows less than
+    /// there were (<see cref="LastLessened"/>).
+    /// </summary>
+    internal bool KeepsFrequent { get; set; }
+
+    /// <summary>The groups a table keeps when it forgets those of few rows: as many as a private cache holds, met again and again.</summary>
+    internal const int FrequentGroups = 16_384;
+
+    /// <summary>The most rows any count of the last run lacks, and a group forgotten had: those each lane took off, summed.</summary>
+    internal long LastLessened => Atomic.Read(ref _lessened);
+
+    /// <summary>The rows the last run took off its counts, all the groups' together.</summary>
+    internal long LastForgotten => Atomic.Read(ref _forgotten);
+
+    private long _lessened;
+    private long _forgotten;
+
+    /// <summary>A lane took <paramref name="each"/> rows at most off each of its groups, <paramref name="rows"/> in all.</summary>
+    internal void Lessened(long each, long rows)
+    {
+        Atomic.Add(ref _lessened, each);
+        Atomic.Add(ref _forgotten, rows);
+    }
+
     /// <summary>What the plan's last run did, lane by lane, and its merge; null before one.</summary>
     internal AggregationRun? LastRun { get; set; }
 
@@ -179,6 +205,8 @@ internal sealed class AggregationPlan
         Atomic.Exchange(ref _rowsReadAgain, 0);
         Atomic.Exchange(ref _readAgainTicks, 0);
         Atomic.Exchange(ref _settleTicks, 0);
+        Atomic.Exchange(ref _lessened, 0);
+        Atomic.Exchange(ref _forgotten, 0);
     }
 
     /// <summary>The most bytes the plan's last run held of its memory budget at once.</summary>
@@ -510,6 +538,9 @@ internal sealed record AggregationRun(AggregationRun.Lane[] Lanes, long MergeTic
 {
     /// <summary>The groups the merge put into another table.</summary>
     internal long MergeEntries { get; init; }
+
+    /// <summary>Whether the lanes folded their rows into one table a run of values (<see cref="RunTables"/>).</summary>
+    internal bool IsTogether { get; init; }
 
     /// <summary>One lane's counts.</summary>
     /// <param name="ActiveTicks">The time its passes took, in <see cref="Stopwatch"/> ticks.</param>

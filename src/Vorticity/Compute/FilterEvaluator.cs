@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Buffers;
@@ -105,7 +106,7 @@ internal sealed class FilterEvaluator
         if (reorders && filter is LogicalExpr { IsAnd: true })
         {
             System.Collections.Generic.List<VortexExpr> conjuncts = [];
-            Conjuncts(filter, conjuncts);
+            GroupPredicates.Conjuncts(filter, conjuncts);
             if (conjuncts.Count <= MostConjuncts)
             {
                 _conjuncts = [.. conjuncts];
@@ -120,19 +121,6 @@ internal sealed class FilterEvaluator
                 Reorder();
             }
         }
-    }
-
-    /// <summary>The operands of <paramref name="filter"/> joined by AND, at any depth, in the order written.</summary>
-    private static void Conjuncts(VortexExpr filter, System.Collections.Generic.List<VortexExpr> into)
-    {
-        if (filter is LogicalExpr { IsAnd: true } and)
-        {
-            Conjuncts(and.Left, into);
-            Conjuncts(and.Right, into);
-            return;
-        }
-
-        into.Add(filter);
     }
 
     /// <summary>

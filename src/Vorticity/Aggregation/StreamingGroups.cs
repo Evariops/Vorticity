@@ -735,7 +735,7 @@ internal sealed class StreamingGroupBatches : ResultBatches
         if (settling is null && pass.Filter is { } filter && pass.Options.UseStatistics && host.Source is FileScanSource file)
         {
             BlockMask? live = await ZonePruningPlan
-                .RefineAsync(file.File, file.File.LayoutTree, FunctionFieldExpr.Ranges(filter), _cancellationToken, steps: null, host.Counters, pass.Options.UseIndexes)
+                .RefineAsync(file.File, file.File.LayoutTree, FunctionFieldExpr.Ranges(filter), _cancellationToken, steps: null, host.Counters, pass.Options.UseIndexes, degree)
                 .ConfigureAwait(false);
             pass = pass with { Analysis = new ScanAnalysis(live) };
         }

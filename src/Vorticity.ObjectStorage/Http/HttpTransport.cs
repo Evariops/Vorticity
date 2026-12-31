@@ -45,6 +45,9 @@ internal sealed class HttpTransport : IAsyncDisposable
     private readonly string _provider;
     private readonly Func<HttpResponseMessage, CancellationToken, ValueTask<ServiceError>> _readError;
     private readonly RetryBudget _budget = new RetryBudget();
+
+    // How long the service takes to answer a read, which sends nothing.
+    private readonly FirstByteWait _firstBytes = new FirstByteWait();
     private readonly ConcurrencyLimit _limit;
 
     // The process's budget, which the stores share, and this store's own rate under it, which its service's throttles halve.
@@ -175,6 +178,7 @@ internal sealed class HttpTransport : IAsyncDisposable
             ServiceError? refused = null;
             HttpResponseMessage? response = null;
             bool notApplied = false;
+            bool goesAtOnce = false;
             await _limit.EnterAsync(cancellationToken).ConfigureAwait(false);
             int episode = _limit.Episode;
 
@@ -191,11 +195,18 @@ internal sealed class HttpTransport : IAsyncDisposable
             }
 
             int budgeted = _rate.Episode;
-            long started = Stopwatch.GetTimestamp();
+            long started = _options.TimeProvider.GetTimestamp();
+            TimeSpan wait = attempt == 1 && idempotent && _options.MaxAttempts > 1 ? _firstBytes.Of(_options.FirstByteTimeout) : _options.FirstByteTimeout;
             try
             {
-                response = await FirstByteAsync(state, build, cancellationToken).ConfigureAwait(false);
-                StoreTelemetry.FirstByteAfter(Stopwatch.GetElapsedTime(started).TotalMilliseconds, operation, _provider);
+                (response, bool isRead) = await FirstByteAsync(state, build, wait, cancellationToken).ConfigureAwait(false);
+                TimeSpan elapsed = _options.TimeProvider.GetElapsedTime(started);
+                StoreTelemetry.FirstByteAfter(elapsed.TotalMilliseconds, operation, _provider);
+                if (isRead)
+                {
+                    _firstBytes.Answered(elapsed);
+                }
+
                 int status = (int)response.StatusCode;
                 StoreTelemetry.Request(operation, _provider, status);
                 if (!ServiceError.IsRetryable(status))
@@ -232,9 +243,10 @@ internal sealed class HttpTransport : IAsyncDisposable
             catch (OperationCanceledException timeout) when (!cancellationToken.IsCancellationRequested)
             {
                 StoreTelemetry.Request(operation, _provider, 0);
-                failure = $"no answer within {_options.FirstByteTimeout.TotalSeconds:0.###} s";
+                failure = $"no answer within {wait.TotalSeconds:0.###} s";
                 cause = timeout;
                 cost = RetryBudget.TimeoutCost;
+                goesAtOnce = wait < _options.FirstByteTimeout;
             }
             catch (Exception lost) when (lost is HttpRequestException or IOException or SocketException)
             {
@@ -268,28 +280,28 @@ internal sealed class HttpTransport : IAsyncDisposable
             }
 
             StoreTelemetry.Retried();
-            await DelayAsync(cost == 0 ? 0 : attempt, refused, cancellationToken).ConfigureAwait(false);
+            await DelayAsync(cost == 0 || goesAtOnce ? 0 : attempt, refused, cancellationToken).ConfigureAwait(false);
         }
     }
 
     /// <summary>
-    /// Sends one attempt's request and waits for its answer's headers: under the first-byte deadline, or,
-    /// for a body of the store's, under the stall deadline while the body goes and the first-byte
-    /// deadline from its end.
+    /// Sends one attempt's request and waits for its answer's headers, and whether it sent no body: <paramref name="wait"/> then,
+    /// or, for a body of the store's, under the stall deadline while the body goes and the first-byte deadline from its end.
     /// </summary>
     /// <exception cref="StoreRetryException">The deadline passed before the body ended, so the service never applied it.</exception>
-    private async ValueTask<HttpResponseMessage> FirstByteAsync<TState>(
-        TState state, Func<TState, CancellationToken, ValueTask<HttpRequestMessage>> build, CancellationToken cancellationToken)
+    private async ValueTask<(HttpResponseMessage Response, bool IsRead)> FirstByteAsync<TState>(
+        TState state, Func<TState, CancellationToken, ValueTask<HttpRequestMessage>> build, TimeSpan wait, CancellationToken cancellationToken)
     {
         HttpRequestMessage request = await build(state, cancellationToken).ConfigureAwait(false);
         SequenceContent? body = request.Content as SequenceContent;
 
-        using CancellationTokenSource deadline = Deadline(_options.FirstByteTimeout, cancellationToken, out CancellationTokenRegistration joined);
+        bool isRead = request.Content is null;
+        using CancellationTokenSource deadline = Deadline(isRead ? wait : _options.FirstByteTimeout, cancellationToken, out CancellationTokenRegistration joined);
         using CancellationTokenRegistration held = joined;
         body?.Watch(deadline, _options.StallTimeout, _options.FirstByteTimeout);
         try
         {
-            return await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+            return (await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false), isRead);
         }
         catch (OperationCanceledException missed) when (!cancellationToken.IsCancellationRequested && body is { Complete: false })
         {

@@ -261,6 +261,47 @@ internal sealed class PassPackets(Work work)
     /// <summary>The values of a column for each packet, at least, among the first groups of a table, for the packets to be cut by it.</summary>
     private const int ValuesPerPacket = 64;
 
+    /// <summary>The tables the lanes fold their rows into together; null while each has its own.</summary>
+    internal RunTables? Together => Volatile.Read(ref _together);
+
+    private RunTables? _together;
+
+    /// <summary>The tables of <see cref="Together"/>, the caller's from now on.</summary>
+    internal RunTables? TakeTogether() => Interlocked.Exchange(ref _together, null);
+
+    /// <summary>
+    /// The lanes fold together from now on, into a table for each run of the values of <paramref name="table"/>'s key: unless the
+    /// memory had a lane lay its groups out in other packets already.
+    /// </summary>
+    /// <param name="table">A lane's table.</param>
+    /// <param name="isHeavy">Whether a group's state is what takes the memory, and not its place in a table.</param>
+    internal void FoldTogether(AggregationPartition table, bool isHeavy)
+    {
+        lock (_gate)
+        {
+            if (_settled is null && table.Keys!.ValueSpan is { } known)
+            {
+                _settled = new Packets(work, RunTables.Of(known.Least, known.Span, isHeavy));
+                Volatile.Write(ref _together, new RunTables(table.Alike(), _settled));
+            }
+        }
+    }
+
+    /// <summary>
+    /// The tables of <paramref name="sections"/> sections of the rows none of whose groups has a row in another: a packet each, which
+    /// nothing is merged into.
+    /// </summary>
+    internal RunTables FoldApart(AggregationPartition table, int sections)
+    {
+        lock (_gate)
+        {
+            _settled = new Packets(work, System.Numerics.BitOperations.Log2((uint)Math.Max(1, sections - 1)) + 1);
+            RunTables apart = new RunTables(table.Alike(), _settled, sections);
+            Volatile.Write(ref _together, apart);
+            return apart;
+        }
+    }
+
     /// <summary>Settles <paramref name="packets"/>, when none were.</summary>
     internal Packets Settle(Packets packets)
     {
@@ -289,6 +330,9 @@ internal sealed class PassPackets(Work work)
 /// </summary>
 internal sealed record ValueRuns(long Least, ulong Span, int Shift)
 {
+    /// <summary>The values of a run whose table a private cache holds, as a power of two: 65 536.</summary>
+    internal const int CachedShift = 16;
+
     /// <summary>The runs, and the packet past them.</summary>
     internal int Count { get; } = checked((int)((Span + (1UL << Shift) - 1) >> Shift) + 1);
 

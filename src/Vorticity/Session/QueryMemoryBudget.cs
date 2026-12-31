@@ -156,7 +156,7 @@ public sealed class QueryMemoryBudget
         Timer timer;
         using (ExecutionContext.SuppressFlow())
         {
-            timer = new Timer(static budget => ((QueryMemoryBudget)budget!).ReadContainer(), this, Timeout.Infinite, Timeout.Infinite);
+            timer = new Timer(static budget => ((QueryMemoryBudget)budget!).ReadMachine(), this, Timeout.Infinite, Timeout.Infinite);
         }
 
         if (Interlocked.CompareExchange(ref _containerTimer, timer, null) is null)
@@ -283,6 +283,17 @@ public sealed class QueryMemoryBudget
         return string.Create(
             System.Globalization.CultureInfo.InvariantCulture,
             $"{RestBytes:N0}: {heap.Live:N0} live, {heap.Uncertain:N0} grown since the last full collection, {heap.PinnedFree:N0} free between the arrays of the pinned heap, which no collection gives back, {heap.Pending:N0} let go and not yet collected, and {container:N0} its container or its machine uses past the process's heap, other programs included; {heap.Reclaimable:N0} the collector keeps committed and free, which the next blocks take");
+    }
+
+    /// <summary>What the process has of its container or its machine, read again on the budget's timer: the memory, and the cores.</summary>
+    private void ReadMachine()
+    {
+        if (ContainerCores.Read() is { } cores)
+        {
+            LaneBudget.Follow(cores);
+        }
+
+        ReadContainer();
     }
 
     /// <summary>

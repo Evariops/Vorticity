@@ -151,8 +151,8 @@ public sealed class WriteAllocationTests
         // this SHAPE of data cost", which is the question a ratchet can answer. Whether our writer
         // re-elects the same encoding is a different question and `bench/crosscheck.sh` is where
         // it is asked.
-        ("encodings/fastlanes_delta", 9_060),   // 9 056 measured on 2026-12-31, 1 008 bytes more: the work of the write and that of the read back, by which they take their memory; 8 048 measured on 2026-12-29, 192 bytes more as high_cardinality_i64_r8193's above; 7 856 measured on 2026-12-29: 128 bytes more for what the writer waits for memory by, and 48 that came between the two dates; 7 680 measured on 2026-12-28, 72 bytes more: the file Vortex 0.99.0 wrote declares 50 array ids for 43, which the read back opens; 7 648 measured on 2026-11-22 with the reference to a nullable root's validity; 7 640 on 2026-11-21 with the open weights' counts and a batch's weight, 7 604 its ceiling before them; 7 352 measured earlier, including the file statistics segment: per file, not per row; 7 608 on 2026-10-27, 256 bytes more: the writer's fields for object dictionaries, chunk geometry and gathered columns, the NaN counts its blocks' statistics keep, and the read back's scan, which holds its granules' geometry and its pushed predicates
-        ("encodings/pco", 8_900),   // 8 896 measured on 2026-12-31, 1 008 bytes more: the work of the write and that of the read back, by which they take their memory; 7 888 measured on 2026-12-29, 192 bytes more as high_cardinality_i64_r8193's above; 7 696 measured on 2026-12-29: 128 bytes more for what the writer waits for memory by, and 8 that came between the two dates; 7 560 measured on 2026-10-27, 256 bytes more as fastlanes_delta's above; 7 304 measured in the suite before, where dynamic PGO adds the JIT's instrumentation, 72 bytes that are not the writer's; the read half reads its page sizes in place and keeps the chunk metadata, its ANS tables and the latent states from one decode to the next
+        ("encodings/fastlanes_delta", 9_092),   // 9 088 measured on 2026-12-31, 32 bytes more: the sums its blocks' statistics keep; 9 056 measured on 2026-12-31, 1 008 bytes more: the work of the write and that of the read back, by which they take their memory; 8 048 measured on 2026-12-29, 192 bytes more as high_cardinality_i64_r8193's above; 7 856 measured on 2026-12-29: 128 bytes more for what the writer waits for memory by, and 48 that came between the two dates; 7 680 measured on 2026-12-28, 72 bytes more: the file Vortex 0.99.0 wrote declares 50 array ids for 43, which the read back opens; 7 648 measured on 2026-11-22 with the reference to a nullable root's validity; 7 640 on 2026-11-21 with the open weights' counts and a batch's weight, 7 604 its ceiling before them; 7 352 measured earlier, including the file statistics segment: per file, not per row; 7 608 on 2026-10-27, 256 bytes more: the writer's fields for object dictionaries, chunk geometry and gathered columns, the NaN counts its blocks' statistics keep, and the read back's scan, which holds its granules' geometry and its pushed predicates
+        ("encodings/pco", 8_932),   // 8 928 measured on 2026-12-31, 32 bytes more as fastlanes_delta's above; 8 896 measured on 2026-12-31, 1 008 bytes more: the work of the write and that of the read back, by which they take their memory; 7 888 measured on 2026-12-29, 192 bytes more as high_cardinality_i64_r8193's above; 7 696 measured on 2026-12-29: 128 bytes more for what the writer waits for memory by, and 8 that came between the two dates; 7 560 measured on 2026-10-27, 256 bytes more as fastlanes_delta's above; 7 304 measured in the suite before, where dynamic PGO adds the JIT's instrumentation, 72 bytes that are not the writer's; the read half reads its page sizes in place and keeps the chunk metadata, its ANS tables and the latent states from one decode to the next
         // The read half of this axis decompresses through the scan's `ZstdFrameDecoder`, so a
         // change on the zstd read path can move this ceiling while the write path stays put.
         ("encodings/zstd", 9_828),   // 9 824 measured on 2026-12-31, 1 008 bytes more: the work of the write and that of the read back, by which they take their memory; 8 816 measured on 2026-12-29, 192 bytes more as high_cardinality_i64_r8193's above; 8 464 measured, the FSST table its trial trains reused, including the public writer and report and the text column's string bounds, whose two zone-map fields bring the writer's encoding table enough encodings to grow it once more
@@ -264,7 +264,8 @@ public sealed class WriteAllocationTests
     /// hundred and twentieth of it, so the claim holds with room; the ceiling is set just above the measurement
     /// as a ratchet, not as a target. It was 1 687 B while the columns compressed side by side kept
     /// their blobs, their new ids and their statistics in arrays of a column each; each chunk is now
-    /// emitted by a task of its own, which keeps them. The blob a column's chunk becomes is assembled in the one
+    /// emitted by a task of its own, which keeps them. It is 1 199 B since 2026-12-31, with the sums the statistics of a
+    /// column and of its open block keep. The blob a column's chunk becomes is assembled in the one
     /// workspace the writer keeps, and every column's zone map in the one scratch completions
     /// share, so a column adds none of either.
     /// </summary>
@@ -275,10 +276,10 @@ public sealed class WriteAllocationTests
     /// Bloom builder it abandons at the first block. A thousand columns therefore cost about 2 MB
     /// to write once, against 130 KiB of scratch.
     /// </remarks>
-    private const double PerColumnCeiling = 1_150.0;
+    private const double PerColumnCeiling = 1_210.0;
 
-    /// <summary>The wide schema's own ratchet, in bytes. Measured at 1 064 656 B, the batch built outside the measure.</summary>
-    private const long WideCeiling = 1_150_000;
+    /// <summary>The wide schema's own ratchet, in bytes. Measured at 1 212 472 B, the batch built outside the measure.</summary>
+    private const long WideCeiling = 1_225_000;
 
     /// <summary>
     /// The schema axis: a schema of a thousand columns costs a thousand small states and one

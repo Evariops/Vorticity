@@ -175,7 +175,7 @@ internal sealed class FilteredBatches : IAsyncEnumerable<RecordBatch>
                     ? new ZonePruningPlan.PruningPlan(_live, null)
                     : _prune && _filter is not null
                         ? await ZonePruningPlan
-                            .PlanAsync(_source.File, _source.Tree, _filter, _token, steps: null, _source.Metrics, _indexes, scope, question: _question)
+                            .PlanAsync(_source.File, _source.Tree, _filter, _token, steps: null, _source.Metrics, _indexes, scope, question: _question, degree: _source.Degree)
                             .ConfigureAwait(false)
                         : default;
 

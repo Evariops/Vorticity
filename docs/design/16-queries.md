@@ -56,6 +56,8 @@ two columns of a file, and it buys names, batches by default, and no cap on the 
 | on | operators | returns |
 |---|---|---|
 | `Scan<TRecord>` | `Where`, `Rows`, `OrderBy`, `OrderByDescending`, `With` | `Scan<TRecord>` |
+| `Scan<TRecord>` | `TakeBy(n, r => key)` | `Scan<TRecord>` over the rows kept ([`TakeBy`](#76-takeby)) |
+| `Scan<TRecord>` | `MostFrequentAsync(r => e, n)` | the values the column holds most often ([most frequent values](#81-the-most-frequent-values)) |
 | `Scan<TRecord>` | `Select(r => e)`, or `Select(r => (e1, e2, …))` | `Projection<T>`, or `Projection` for several values ([select on a scan](#73-select-on-a-scan)) |
 | `Scan<TRecord>` | `GroupBy(r => …)` | `GroupedScan<TRecord, TKey>` ([keys](#4-keys)) |
 | `GroupedScan` | `Where(g => …)`, `OrderBy`, `OrderByDescending`, `Skip`, `Take` | `GroupedScan`, and once ordered `OrderedGroupedScan`, which adds `ThenBy` and `ThenByDescending` |
@@ -867,6 +869,21 @@ million keys over twenty million rows, `order by max take 100` takes a sixth of 
 and at fourteen. A float's extreme keeps every group, since its NaN comes first from the largest and
 is passed over once a number comes, so a group's extreme would not only get better.
 
+A dataset's partitions cut some questions with nothing to merge. When a key of the groups is the column the
+partition reads, or the partition's own function of it, a group has all its rows in one partition: each partition,
+or some small ones together, is folded by one lane into the table its groups are read from. It takes objects whose
+summaries prove their one partition, and partitions even enough for the lanes: past a quarter more than a lane's
+part of the rows, the largest is better shared, and the lanes fold every range as they come. On sixteen partitions
+of 400,000 rows and three million groups by day and path, sixteen lanes took 280 ms rather than 330, and hold no
+group twice.
+
+What one lane keeps bounds what the others read. The worst of the groups a lane holds, once it has as many as
+the question takes, goes into the filter of each range of rows about to begin, for an integer key or a signed
+integer's extreme: the zones past it are left out, and in the others that column is judged first, so that a block
+none of whose rows reach the top has no other column decoded. The rows are cut in ranges on one lane too. On a time
+that climbs with the rows, the 25 first keys of 600,000 rows decode 16 blocks of 74 at one lane; several lanes each
+read their first range before any bound is known.
+
 An order on anything the groups hold keeps its top too where the key is one column of a file whose
 statistics say it is sorted. A key's rows then lie together, so a group is whole once the next key
 comes, but for the first and the last of each range of rows a lane reads, whose other rows a
@@ -971,6 +988,25 @@ On a log sorted by time the groups stream ([a group by that streams](#23-a-group
 the rollup of a year holds the endpoints of one hour, not of the year, and its averages are the same
 bits however the log was split ([sums](#51-sums-exact-and-the-same-bits-whatever-the-cut)).
 
+### 7.6 `TakeBy`
+
+`scan.TakeBy(n, r => r.Key)` keeps the first `n` rows of each value of a key, in the scan's order, or in the
+order of the file without one. A key of several columns is a tuple, and a null is a value like another. The
+rows kept come in the scan's order too, ties to the earlier row, so the answer is the same at any degree. The
+result is a `Scan<TRecord>`: a filter, a group by or a `Take` that follows applies to the rows kept.
+
+The key, the order and the place of each row are read alone, each lane its own part of the rows
+(`Scan/FirstRows.cs`). A lane sorts what it gathered as often as it doubles and keeps the first `n` rows of each
+value, so a key of few values holds a few rows whatever the file does. When its first 65 536 rows leave more than
+an eighth of them, the key has many values, and the lane gives its rows from then on to 128 parts, cut by the hash
+of the key, which all the lanes add to: each is sorted in a core's cache, cut down in the same way, and the lanes
+end the parts side by side. The other columns are then read at the places kept, those a question asks for alone.
+
+The rows are sorted by a hash of their key, 96 bits under a seed drawn once a process, rather than by the key: they
+have to lie together, in no order of the keys. A key that holds a decimal or a list is sorted by its own values. A
+source that reads no row by its place, a query's result, is read once, its rows carried whole through the sort.
+Everything held is a sort's ([memory](#95-memory)): it goes to the disk under a budget that has no room for it.
+
 ## 8. One row: the aggregates of the whole scan
 
 `scan.AggregateAsync(a => e)` computes one answer, and
@@ -994,6 +1030,31 @@ complete (see [answers without rows](12-index-reads.md#4-answers-without-rows)).
 and mean are always computed, never read from the statistics, because the writer summed in an order of
 its own, and an answer taken from there would change with the split of the data
 ([sums](#51-sums-exact-and-the-same-bits-whatever-the-cut)).
+
+### 8.1 The most frequent values
+
+`scan.MostFrequentAsync(r => r.Url, 10)` gives the ten values a column holds most often, their rows counted
+exactly, in a memory that does not grow with the values (`Scan/Scan.MostFrequent.cs`). The rows are read twice:
+
+1. Each lane groups its rows by the value, in a table it cuts down to 16 384 groups whenever it holds twice as
+   many: what the first group past those has is taken off every count, and the groups nothing is left of are
+   forgotten (J. Misra and D. Gries, *Finding repeated elements*, 1982). What a count lost is known, and is no
+   more than a 16 384th of the rows, over all the lanes.
+2. The values whose count, with what it may have lost, reaches the last of those asked for are counted again, by
+   an `In` the file's structures prune by.
+
+The answer is the same at any degree, although what each lane forgets is not: a column of at most 16 384 values
+is counted whole at the first read, and of any other, a value is given only when it has more rows than a
+16 384th of them, which no lane can have forgotten. `MostLeftOut` says how many rows a value left out may have.
+A column whose values are all rarer gives none, and a group by with an order and a `Take` gives its first ones,
+in a memory that grows with the values. A null is no value.
+
+For each group, the counts of the pairs and [`TakeBy`](#76-takeby) give the most frequent values:
+
+```csharp
+scan.GroupBy(r => (r.Tenant, r.Url)).Select(g => (g.Key.Tenant, g.Key.Url, g.Count())).As<Visits>()
+    .OrderByDescending(v => v.Count).TakeBy(10, v => v.Tenant)
+```
 
 ## 9. Execution
 
@@ -1154,8 +1215,14 @@ Pairs that turn out to come back often go to a table again.
 
 An integer key whose statistics bound a span its rows will mostly meet is numbered by its value less the
 least, on each lane once its first rows say so, when no filter leaves rows out, every state lies in the
-groups' records, and the lanes' spans together hold at most four groups a row: no key is hashed nor
-looked up, and the numbers no row met are left out as the table is read or laid out. A group by that
+groups' records, and the lanes' spans together hold at most two groups a row: no key is hashed nor
+looked up, and the numbers no row met are left out as the table is read or laid out. Past that, a table a
+lane is memory written and merged for nothing, and the lanes fold into the same ones: a table for each run of
+65 536 values, or a 128th of the span, which one lane has at a time. A lane cuts its batch by run, folds each
+part where nobody is, and comes back to the others. Every group is then held once, and nothing is left to
+merge. So it is, over a table for each 128th of the span, where an aggregate keeps a state apart for each
+group, a quantile or an approximate count, and the lanes would merge more than one of them for 32 rows. What the
+lanes had put in tables of their own by then joins those by pages. A group by that
 streams on a key the statistics bound to at most 4 096 groups holds each group's values in a set of its
 own, a value found at the first read. A distinct count with no key holds its values alone, each in its
 slot, homed by the top bits of its hash. A chosen row and a tie keep the earlier range's.

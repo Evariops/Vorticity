@@ -231,9 +231,14 @@ before 0.84 refuse a flat layout that carries any metadata, so a file that targe
 The file statistics are one `ArrayStats` per top-level column: the exact minimum and maximum of a
 numeric column, the null count, and whether the column ascends, in the reference's semantics (a null
 below every value, equal neighbours allowed by `is_sorted` and refused by `is_strict_sorted`, a NaN
-claiming nothing). They carry no sum. The Rust cross-check compares every one with its own
+claiming nothing). The Rust cross-check compares every one with its own
 recomputation. A text column's zones carry bounded minimum and maximum values, 16 bytes by default
 (`StringBoundBytes`), so that a text filter can prune.
+
+An integer's and a decimal's entry states their sum too, exact, in the 64 bits the format widens it to, so that a
+question that sums a whole column reads no row of it. There is none past 64 bits, nor of floats, whose last bits
+would follow the order of the writes; and an append onto a block that was not full states none, since it reads that
+block's rows again.
 
 `CompleteAsync` returns a `WriteReport`: the file's bytes by kind, the chunk sizes, per column the
 scheme of every chunk and how often plan memory held, and per index what was built and its bytes, or

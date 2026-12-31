@@ -30,30 +30,47 @@ internal static class TopRows
         ScanSource source, ScanSpec spec, ProjectedColumn[] columns, long keep, ScanCounters metrics,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        // One question: the places found and the rows sorted back under one memory, which the sources below take.
+        // One question: the places found and the rows sorted back under one memory, which the sources below take. Rows asked for by
+        // their places are few already: read as they are asked for, all of them sorted.
         using WorkLease lease = new WorkLease(spec.Work, source.Session);
-        Work work = lease.Work;
-        string path = spec.OrderPath!;
-        ScanSpec unordered = spec.Under(work) with { OrderPath = null, Descending = false };
-
-        // Rows asked for by their places are few already: read as they are asked for, all of them sorted.
-        if (spec.Take is null)
+        ScanSpec under = spec.Under(lease.Work);
+        IAsyncEnumerable<ReadOnlyMemory<long>>? places = spec.Take is null ? BestPlacesAsync(source, under, keep, metrics, cancellationToken) : null;
+        await foreach (RecordBatch batch in SortedAsync(source, under, columns, places, metrics, cancellationToken).ConfigureAwait(false))
         {
-            long[] places = await PlacesAsync(source, unordered, path, spec.Descending, keep, metrics, cancellationToken).ConfigureAwait(false);
-            if (places.Length == 0)
-            {
-                yield break;
-            }
-
-            unordered = unordered with { Filter = null, MatchesNothing = false, Rows = null, Take = places };
+            yield return batch;
         }
+    }
 
-        // The rows at those places, the columns the projection reads and the order's: sorted back by the order, a tie in the
-        // order of the places, which the take brings the rows in.
-        FieldMask mask = new FieldMaskBuilder().Include(spec.Projection ?? FieldMask.All).Include(ToolPaths.Resolve(source.Schema, path)).Build();
-        ScanSpec take = unordered with
+    /// <summary>The places of the best <paramref name="keep"/> rows <paramref name="spec"/> keeps in the order it asks; nothing when it keeps none.</summary>
+    private static async IAsyncEnumerable<ReadOnlyMemory<long>> BestPlacesAsync(
+        ScanSource source, ScanSpec spec, long keep, ScanCounters metrics, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        ScanSpec unordered = spec with { OrderPath = null, Descending = false };
+        long[] places = await PlacesAsync(source, unordered, spec.OrderPath!, spec.Descending, keep, metrics, cancellationToken).ConfigureAwait(false);
+        if (places.Length > 0)
         {
-            Projection = mask,
+            yield return places;
+        }
+    }
+
+    /// <summary>
+    /// The rows at <paramref name="places"/>, ascending from one part of them to the next, or those <paramref name="spec"/> keeps
+    /// when it is null, in the order the spec asks, a tie to the earlier place: each the <paramref name="columns"/> of a projection.
+    /// In the order of their places without one. All in the memory of the spec's work.
+    /// </summary>
+    internal static async IAsyncEnumerable<RecordBatch> SortedAsync(
+        ScanSource source, ScanSpec spec, ProjectedColumn[] columns, IAsyncEnumerable<ReadOnlyMemory<long>>? places, ScanCounters metrics,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        // The columns the projection reads and the order's: sorted back by the order, a tie in the order of the places, which the
+        // take brings the rows in.
+        string? path = spec.OrderPath;
+        FieldMaskBuilder mask = new FieldMaskBuilder().Include(spec.Projection ?? FieldMask.All);
+        ScanSpec take = spec with
+        {
+            Projection = (path is null ? mask : mask.Include(ToolPaths.Resolve(source.Schema, path))).Build(),
+            OrderPath = null,
+            Descending = false,
             PositionsUnread = false,
             KeepEncodings = false,
             SinkDecodes = false,
@@ -63,7 +80,7 @@ internal static class TopRows
         };
 
         // The projection's columns, then the order's, which the sort reads and does not deliver.
-        VortexField[] fields = new VortexField[columns.Length + 1];
+        VortexField[] fields = new VortexField[columns.Length + (path is null ? 0 : 1)];
         int[] delivered = new int[columns.Length];
         string order = "order";
         for (int c = 0; c < columns.Length; c++)
@@ -73,25 +90,36 @@ internal static class TopRows
             order = order.Length > columns[c].Name.Length ? order : columns[c].Name + "_";
         }
 
-        FieldExpr ordered = new ColumnFieldExpr(path);
-        fields[^1] = new VortexField(order, TypeOf(source, path));
+        FieldExpr? ordered = null;
+        if (path is not null)
+        {
+            ordered = new ColumnFieldExpr(path);
+            fields[^1] = new VortexField(order, TypeOf(source, path));
+        }
+
         VortexSchema schema = VortexSchema.Create(fields);
         DType dtype = VortexTypes.ToDType(schema, new DTypeArena());
         int[] nodes = new int[fields.Length];
-        SortKey key = new SortKey(new ColumnFieldExpr(order), fields[^1].Type, spec.Descending);
-        ExternalSort sort = new ExternalSort(source.Session, schema, [key], delivered, work, GroupBatches.Rows);
+        IAsyncEnumerable<RecordBatch> rows = places is null ? source.Rows.BatchesAsync(take, metrics) : AtAsync(source, take, places, metrics, cancellationToken);
+        if (ordered is null)
+        {
+            RecordBatch? current = null;
+            await foreach (RecordBatch batch in rows.WithCancellation(cancellationToken).ConfigureAwait(false))
+            {
+                current?.Dispose();
+                current = RecordBatch.Over(batch.Arena, Row(batch), 0, current);
+                yield return current;
+            }
+
+            yield break;
+        }
+
+        ExternalSort sort = new ExternalSort(source.Session, schema, [new SortKey(new ColumnFieldExpr(order), fields[^1].Type, spec.Descending)], delivered, spec.Work!, GroupBatches.Rows);
         await using (sort.ConfigureAwait(false))
         {
-            await foreach (RecordBatch batch in source.Rows.BatchesAsync(take, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
+            await foreach (RecordBatch batch in rows.WithCancellation(cancellationToken).ConfigureAwait(false))
             {
-                int rows = batch.RowCount;
-                for (int c = 0; c < columns.Length; c++)
-                {
-                    nodes[c] = columns[c].Node(batch.Arena, batch.RootIndex, rows, source.Session);
-                }
-
-                nodes[^1] = FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, ordered, rows);
-                await sort.AddAsync(batch.Arena, batch.Arena.AddStruct(dtype, rows, Validity.NonNullable, nodes), cancellationToken).ConfigureAwait(false);
+                await sort.AddAsync(batch.Arena, Row(batch), cancellationToken).ConfigureAwait(false);
             }
 
             IAsyncEnumerator<RecordBatch> sorted = sort.SortedAsync(cancellationToken);
@@ -101,6 +129,35 @@ internal static class TopRows
                 {
                     yield return sorted.Current;
                 }
+            }
+        }
+
+        int Row(RecordBatch batch)
+        {
+            for (int c = 0; c < columns.Length; c++)
+            {
+                nodes[c] = columns[c].Node(batch.Arena, batch.RootIndex, batch.RowCount, source.Session);
+            }
+
+            if (ordered is not null)
+            {
+                nodes[^1] = FilterEvaluator.Resolve(batch.Arena, batch.RootIndex, ordered, batch.RowCount);
+            }
+
+            return batch.Arena.AddStruct(dtype, batch.RowCount, Validity.NonNullable, nodes);
+        }
+    }
+
+    /// <summary>The rows at <paramref name="places"/>, a part of them after the other.</summary>
+    private static async IAsyncEnumerable<RecordBatch> AtAsync(
+        ScanSource source, ScanSpec take, IAsyncEnumerable<ReadOnlyMemory<long>> places, ScanCounters metrics, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        ScanSpec unfiltered = take with { Filter = null, MatchesNothing = false, Rows = null };
+        await foreach (ReadOnlyMemory<long> some in places.WithCancellation(cancellationToken).ConfigureAwait(false))
+        {
+            await foreach (RecordBatch batch in source.Rows.BatchesAsync(unfiltered with { Take = some }, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
+            {
+                yield return batch;
             }
         }
     }

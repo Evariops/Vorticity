@@ -147,7 +147,7 @@ internal sealed partial class TerminalScan
 
         ZonePruningPlan.PruningPlan pruning = _prune
             ? await ZonePruningPlan
-                .PlanAsync(_file, _tree, _filter, cancellationToken, steps: null, _metrics, _indexes, proofs: true)
+                .PlanAsync(_file, _tree, _filter, cancellationToken, steps: null, _metrics, _indexes, proofs: true, degree: _degree)
                 .ConfigureAwait(false)
             : default;
         return new KeptRows(_rows, pruning.Live, pruning.Zones, _excluded, filtered: true) { Plan = pruning };
@@ -250,7 +250,7 @@ internal sealed partial class TerminalScan
         SplitPlan plan = SplitPlan.Compute(_tree, _rows, in _mask, groups is null ? _cap : Math.Min(_cap, groups.GroupRows));
         ZonePruningPlan.PruningPlan pruning = planned ?? (_prune
             ? await ZonePruningPlan
-                .PlanAsync(_file, _tree, _filter, cancellationToken, steps: null, _metrics, _indexes, proofs: !stopAtFirst)
+                .PlanAsync(_file, _tree, _filter, cancellationToken, steps: null, _metrics, _indexes, proofs: !stopAtFirst, degree: _degree)
                 .ConfigureAwait(false)
             : default);
         BlockMask? live = pruning.Live;
@@ -1271,7 +1271,7 @@ internal sealed partial class TerminalScan
         SplitPlan plan = SplitPlan.Compute(_tree, _rows, in _mask, _cap);
         ZonePruningPlan.PruningPlan pruning = _prune && _filter is not null
             ? await ZonePruningPlan
-                .PlanAsync(_file, _tree, _filter, cancellationToken, steps: null, _metrics, _indexes, proofs: true)
+                .PlanAsync(_file, _tree, _filter, cancellationToken, steps: null, _metrics, _indexes, proofs: true, degree: _degree)
                 .ConfigureAwait(false)
             : default;
         BlockMask? live = pruning.Live;

@@ -144,8 +144,10 @@ internal sealed class ZonePruner : IBlockPruner
     /// not proven whole. What the statistics prove of the rows either side of them is
     /// <see cref="TryCount"/>.
     /// </remarks>
-    internal bool MustMatch(RowRange rows) =>
-        rows.IsEmpty || Verdict(_filter, rows).IsAllTrue;
+    internal bool MustMatch(RowRange rows) => MustMatch(_filter, rows);
+
+    /// <summary><see cref="MustMatch(RowRange)"/> of <paramref name="part"/>, one of the predicates the filter is made of.</summary>
+    internal bool MustMatch(VortexExpr part, RowRange rows) => rows.IsEmpty || Verdict(part, rows).IsAllTrue;
 
     /// <summary>
     /// How many rows of <paramref name="rows"/> the filter selects, when the zone maps decide

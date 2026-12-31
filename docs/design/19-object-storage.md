@@ -354,6 +354,13 @@ slows a put rather than failing it: the body is written in slices of 256 KiB, ea
 deadline back. An attempt abandoned before its body ends is cancelled, which closes its connection
 rather than draining it.
 
+The first attempt of a read, which sends no body, waits less once sixteen reads were answered: the mean of
+their first bytes and four times its mean deviation, as TCP waits for an acknowledgement ([RFC
+6298](https://www.rfc-editor.org/rfc/rfc6298)), two seconds at the least (`Http/FirstByteWait.cs`). A request
+lost on a bad connection is then sent again at once, where it held a whole question back for fifteen seconds.
+The attempts that follow have the whole deadline, and their answers count: a service that slows down as a
+whole is waited for longer a few reads later. The retry spends the budget as any other.
+
 | outcome | what the client does |
 |---|---|
 | 500, 502, 503, 504, 429, a connection refused or reset, a deadline missed | retried with exponential backoff and full jitter, from 50 ms to 20 s, honouring `Retry-After`, while the store's retry budget allows |

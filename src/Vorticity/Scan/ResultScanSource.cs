@@ -34,6 +34,12 @@ internal abstract class ResultQuery
     internal virtual IAsyncEnumerator<RecordBatch> BatchesAsync(Work? work, BatchHandover? handover, CancellationToken cancellationToken) =>
         BatchesAsync(cancellationToken);
 
+    /// <summary>
+    /// The same query giving the columns <paramref name="columns"/> of its result alone, ascending, for a scan of it that reads no
+    /// other: what they come from is then all it reads. Null for one that makes every column whatever it is asked.
+    /// </summary>
+    internal virtual ResultQuery? Only(int[] columns) => null;
+
     /// <summary>The plan of the query's scan.</summary>
     /// <summary>What running the query will do, reading the structures it would consult with <paramref name="analyze"/>.</summary>
     internal abstract ValueTask<ScanPlan> ExplainAsync(bool analyze, CancellationToken cancellationToken);
@@ -84,9 +90,11 @@ internal sealed class ResultScanSource : StreamScanSource
 
     private protected override string Kind => "result";
 
+    private protected override bool ReadsColumns => _query.Only([]) is not null;
+
     public override ValueTask<ScanPlan> ExplainAsync(ScanSpec spec, bool analyze, CancellationToken cancellationToken) => _query.ExplainAsync(analyze, cancellationToken);
 
-    /// <summary>The result's batches, every column of every row: the query delivers them as it runs.</summary>
+    /// <summary>The result's batches, every row of them, with the columns asked for when the query tells them apart: it delivers them as it runs.</summary>
     private protected override IAsyncEnumerator<RecordBatch> StreamAsync(ScanSpec spec, int[]? columns, ScanCounters metrics, CancellationToken cancellationToken) =>
-        _query.BatchesAsync(spec.Work, spec.Handover, cancellationToken);
+        ((columns is null ? null : _query.Only(columns)) ?? _query).BatchesAsync(spec.Work, spec.Handover, cancellationToken);
 }

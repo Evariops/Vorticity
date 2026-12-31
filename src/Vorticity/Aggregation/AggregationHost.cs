@@ -46,6 +46,14 @@ internal abstract class AggregationHost
         AggregationAnswer? answer = null;
         try
         {
+            if (AsGroups(plan, spec) is { } groups)
+            {
+                pass = await AggregationEngine.FoldAsync(Source, spec, Counters, groups, work, top: null, exports: false, cancellationToken).ConfigureAwait(false);
+                AggregateSlot[] count = [new SettledSlot<long>(await pass.CountGroupsAsync(cancellationToken).ConfigureAwait(false))];
+                plan.LastRun = groups.LastRun;
+                return new AggregationAnswer(new AggregationOutcome(plan, count, null, Blocks.Allocate<int>(1)), table: null, work);
+            }
+
             pass = await AggregationEngine.FoldAsync(Source, spec, Counters, plan, work, top: null, exports: false, cancellationToken).ConfigureAwait(false);
             AggregationPartition? table = null;
             if (pass.Answer is not { } outcome)
@@ -89,6 +97,22 @@ internal abstract class AggregationHost
             pass?.Dispose();
         }
     }
+
+    /// <summary>
+    /// The groups that <paramref name="plan"/>'s one answer is the number of: a count of the distinct texts of a column is that of
+    /// the groups by it, which go to their packets as they come and are each met in one. Null for any other question, and where
+    /// the statistics, or states the source keeps, tell the count.
+    /// </summary>
+    /// <remarks>
+    /// A set of the values on each lane, merged after, looked every text up twice, in tables that no cache holds. Integers stay
+    /// so: close together, they are a bit each.
+    /// </remarks>
+    private AggregationPlan? AsGroups(AggregationPlan plan, ScanSpec spec) =>
+        plan is { Grouped: false, Aggregates: [{ Kind: AggregateKind.CountDistinct, Filter: null, Input: { Kind: StorageKind.Bytes } input } counts] }
+            && (Source.States is null || !spec.Options.UseSynopses)
+            && (StatisticsView.For(Source, spec) is not { } known || counts.Settle(known) is null)
+            ? new AggregationPlan([], [input])
+            : null;
 
     /// <summary>
     /// Runs a query that does not stream: its pass, then the rows of its groups as <paramref name="builder"/> builds them, a

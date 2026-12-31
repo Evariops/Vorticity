@@ -107,6 +107,97 @@ internal sealed class AggregationPass : IDisposable
         }
     }
 
+    /// <summary>How many groups there are, a null's aside, of a pass with no aggregate: none of them is built.</summary>
+    internal async ValueTask<long> CountGroupsAsync(CancellationToken cancellationToken)
+    {
+        if (await JoinAsync(cancellationToken).ConfigureAwait(false) is { } joined)
+        {
+            using (joined)
+            {
+                await joined.PinAsync(cancellationToken).ConfigureAwait(false);
+                return ValuesOf(joined);
+            }
+        }
+
+        AggregationPartition kind = _kind!;
+        using RunTables? together = _shared?.TakeTogether();
+        int[] next = [-1];
+        long[] counted = new long[_work.Lanes(Math.Min(_lanes, _packets.Count))];
+        await Lanes.ForAsync(
+            _session.Lanes, counted.Length, counted.Length,
+            async (lane, token) =>
+            {
+                AggregationPartition? table = null;
+                try
+                {
+                    int packet;
+                    while ((packet = Interlocked.Increment(ref next[0])) < _packets.Count)
+                    {
+                        if (together?.Take(packet) is { } ready)
+                        {
+                            table?.Dispose();
+                            table = ready;
+                        }
+                        else if (table?.TryTurnTo(_packets) != true)
+                        {
+                            table?.Dispose();
+                            table = kind.ForPacket(_packets, packet: packet);
+                        }
+
+                        counted[lane] += await CountGroupsAsync(kind, table, _held, _packets, packet, token).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    table?.Dispose();
+                }
+            },
+            cancellationToken,
+            _work).ConfigureAwait(false);
+        long count = 0;
+        foreach (long some in counted)
+        {
+            count += some;
+        }
+
+        _plan.LastRun = _plan.LastRun! with { MergeTicks = Stopwatch.GetTimestamp() - _ended, MergeParts = _packets.Count };
+        return count;
+    }
+
+    /// <summary>The values of packet <paramref name="packet"/>, met in <paramref name="table"/>, empty; one that outgrows the memory is cut again.</summary>
+    private static async ValueTask<long> CountGroupsAsync(
+        AggregationPartition kind, AggregationPartition table, HeldTables? held, Packets of, int packet, CancellationToken cancellationToken)
+    {
+        if (held is not null)
+        {
+            await table.TakeHeldAsync(held, packet, cancellationToken).ConfigureAwait(false);
+        }
+
+        await table.AbsorbAsync(of, packet, cancellationToken).ConfigureAwait(false);
+        of.LetGo(packet);
+        await table.PinAsync(cancellationToken).ConfigureAwait(false);
+        if (!table.HasAside)
+        {
+            long values = ValuesOf(table);
+            table.Unpin(default, 0, 0);
+            return values;
+        }
+
+        long count = 0;
+        table.Unpin();
+        await table.EmptyAsync(cancellationToken).ConfigureAwait(false);
+        Packets deeper = table.TakeAside()!;
+        for (int smaller = 0; smaller < deeper.Count; smaller++)
+        {
+            using AggregationPartition some = kind.ForPacket(deeper, packet: smaller);
+            count += await CountGroupsAsync(kind, some, held: null, deeper, smaller, cancellationToken).ConfigureAwait(false);
+        }
+
+        return count;
+    }
+
+    private static long ValuesOf(AggregationPartition table) => table.GroupCount - (table.Keys!.NullNumber >= 0 ? 1 : 0);
+
     /// <summary>The rows of the groups of <paramref name="query"/>: of one table when they are few, or a packet of them at a time.</summary>
     internal async ValueTask<ResultParts> PartsAsync(AggregationQuery query, PartBuilder builder, CancellationToken cancellationToken)
     {
@@ -271,6 +362,7 @@ internal sealed class AggregationPass : IDisposable
         }
 
         _held?.Dispose();
+        _shared?.TakeTogether()?.Dispose();
         if (!_kindTaken)
         {
             _kind?.Dispose();
@@ -286,7 +378,7 @@ internal sealed class AggregationPass : IDisposable
         long groups = 0;
         long bytes = 0;
         long most = 0;
-        if (Array.Exists(_tables, static table => table!.HasAside || table.IsLaid))
+        if (_shared?.Together is not null || Array.Exists(_tables, static table => table!.HasAside || table.IsLaid))
         {
             return false;
         }
@@ -314,11 +406,12 @@ internal sealed class AggregationPass : IDisposable
     {
         _kindTaken |= ReferenceEquals(kind, _kind);
         int lanes = _work.Lanes(_lanes);
-        _plan.LastRun = _plan.LastRun! with { MergeParts = _packets.Count };
+        RunTables? together = _shared?.TakeTogether();
+        _plan.LastRun = _plan.LastRun! with { MergeParts = _packets.Count, IsTogether = together is not null };
         _plan.LastGroups = 0;
         HeldTables? held = _held;
         _held = null;
-        return new PacketParts(kind, _packets, held, builder, lanes, _session.Lanes, _ended, cancellationToken);
+        return new PacketParts(kind, _packets, held, together, builder, lanes, _session.Lanes, _ended, cancellationToken);
     }
 
     /// <summary>
@@ -329,12 +422,9 @@ internal sealed class AggregationPass : IDisposable
     {
         (long Least, ulong Span)? span = tables[0]!.Keys!.ValueSpan;
         return span is { } known && known.Span <= int.MaxValue && known.Span / SparseRun <= (ulong)groups && Array.TrueForAll(tables, table => table!.Keys!.ValueSpan == span)
-            ? new ValueRuns(known.Least, known.Span, RunBits)
+            ? new ValueRuns(known.Least, known.Span, ValueRuns.CachedShift)
             : null;
     }
-
-    /// <summary>The values of a run, as a power of two: 65 536, whose table stays in a private cache.</summary>
-    private const int RunBits = 16;
 
     /// <summary>The values of the span for each group the tables hold past which a run holds too few to be worth a packet.</summary>
     private const int SparseRun = 16;
@@ -374,16 +464,30 @@ internal sealed class AggregationPass : IDisposable
 
         _plan.LastRun = _plan.LastRun! with { MergeEntries = entries };
         AggregationPartition[] tables = Array.ConvertAll(_tables, static table => table!);
-        HeldTables held = _held = new HeldTables(tables, _packets);
-        _tables = [];
+
+        // Folded together, the packets have tables already, which no merge may let go of to begin again: what little the lanes had
+        // of their own before comes to them by pages, a chunk after the other.
+        HeldTables? held = _held = _shared.Together is null ? new HeldTables(tables, _packets) : null;
         await Lanes.ForAsync(
             _session.Lanes, tables.Length, tables.Length,
             async (lane, token) =>
             {
+                if (held is null)
+                {
+                    await tables[lane].EmptyAsync(token).ConfigureAwait(false);
+                    return;
+                }
+
                 await tables[lane].HoldAsync(held, token).ConfigureAwait(false);
             },
             cancellationToken,
             _work).ConfigureAwait(false);
+        if (held is null)
+        {
+            Array.ForEach(tables, static table => table.Dispose());
+        }
+
+        _tables = [];
     }
 
     /// <summary>

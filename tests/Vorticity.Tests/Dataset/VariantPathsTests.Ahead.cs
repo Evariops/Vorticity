@@ -42,7 +42,9 @@ public sealed partial class VariantPathsTests
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
         List<Event> rows = await FilledAsync(store, granuleRows: 64);
-        await using InFlightStore late = new InFlightStore(store);
+
+        // Long enough for a lane of a busy machine to ask for the next ones before the first is there.
+        await using InFlightStore late = new InFlightStore(store, milliseconds: 25);
         await using RangesAsked asked = new RangesAsked(late);
         await using VortexSession session = VortexSession.Create(static options => options.MaxDegreeOfParallelism = 1);
         await using VortexDataset dataset = await VortexDataset.OpenAsync(asked, new DatasetOptions { Session = session }, Ct);

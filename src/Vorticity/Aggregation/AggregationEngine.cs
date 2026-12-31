@@ -120,7 +120,7 @@ internal static class AggregationEngine
         if (settling is null && degree > 1 && pass.Take is null && pass.Filter is { } kept && pass.Options.UseStatistics && source is FileScanSource file)
         {
             BlockMask? live = await ZonePruningPlan
-                .RefineAsync(file.File, file.File.LayoutTree, FunctionFieldExpr.Ranges(kept), cancellationToken, steps: null, metrics, pass.Options.UseIndexes)
+                .RefineAsync(file.File, file.File.LayoutTree, FunctionFieldExpr.Ranges(kept), cancellationToken, steps: null, metrics, pass.Options.UseIndexes, Degree(source, pass))
                 .ConfigureAwait(false);
             pass = pass with { Analysis = new ScanAnalysis(live) };
         }
@@ -128,11 +128,16 @@ internal static class AggregationEngine
         // A file's rows are cut here, at its chunks; another source cuts its own, a dataset at its objects.
         // The first groups met are asked for in the order of the rows, a range after the other.
         bool isFirst = top is { EndsRead: true };
-        RowRange[]? ranges = isFirst ? StreamingRanges(source, pass, degree) : Ranges(source, pass, degree)
+        RowRange[]? ranges = isFirst ? StreamingRanges(source, pass, degree) : Ranges(source, pass, top is { Bounds: true } ? Math.Max(degree, BoundedCuts) : degree)
             ?? (degree > 1 && pass.Take is null && !pass.MatchesNothing && source is not FileScanSource
                 ? source.Tasks is { } tasks ? await tasks.PiecesAsync(pass, degree, cancellationToken).ConfigureAwait(false) : null
                 : null);
-        int asked = ranges is null ? 1 : Math.Min(degree, ranges.Length);
+
+        // Groups that each lie in one section of the rows are folded there, by one lane, and merged with none.
+        RowRange[][]? sections = top is null && plan.Grouped && !exports && settling is null && pass is { Answering: null, Take: null, MatchesNothing: false } && !plan.KeepsFrequent && source.Tasks is { } cut
+            ? await cut.SectionsAsync(pass, plan.Keys, degree, cancellationToken).ConfigureAwait(false)
+            : null;
+        int asked = sections is not null ? Math.Min(degree, sections.Length) : ranges is null ? 1 : Math.Min(degree, ranges.Length);
         if (top is { Closed: true, Kept: > KeyTop.MostClosedAlone } && asked == 1)
         {
             top = null;
@@ -177,7 +182,11 @@ internal static class AggregationEngine
             }
 
             plan.Watch?.Invoke(tables);
-            if (ranges is null)
+            if (sections is not null)
+            {
+                await RunSectionsAsync(source, pass, metrics, packets.FoldApart(tables[0], sections.Length), sections, lanes, ahead, work, cancellationToken).ConfigureAwait(false);
+            }
+            else if (ranges is null)
             {
                 AggregationPartition only = tables[0];
                 if (settling is not null)
@@ -244,6 +253,12 @@ internal static class AggregationEngine
     /// </summary>
     internal static int TotalAhead(long splitBytes) =>
         splitBytes <= 0 ? ReadAheadTotal : (int)Math.Clamp(ReadAheadTarget / splitBytes, ReadAheadTotal, ReadAheadMost);
+
+    /// <summary>
+    /// The lanes' cuts the rows of a top are read in at least, on fewer lanes too: a range takes the bound those before it set, and
+    /// the first is a thirty-second of the rows.
+    /// </summary>
+    private const int BoundedCuts = 8;
 
     /// <summary>The splits each of <paramref name="lanes"/> lanes reads ahead: its share of <paramref name="total"/>, two at least.</summary>
     private static int AheadOf(int lanes, int total) => Math.Max(BatchAsyncEnumerator.ReadAheadSplits, total / Math.Max(lanes, 1));
@@ -679,6 +694,33 @@ internal static class AggregationEngine
     }
 
     /// <summary>
+    /// Folds each of <paramref name="sections"/>, the largest first, into its own table of <paramref name="tables"/>, by one lane from
+    /// its first range to its last: a group has no row in another, and is held once.
+    /// </summary>
+    private static async Task RunSectionsAsync(
+        ScanSource source, ScanSpec spec, ScanCounters metrics, RunTables tables, RowRange[][] sections, int lanes, int ahead, Work work, CancellationToken cancellationToken)
+    {
+        ScanSpec lane = spec with { Options = spec.Options with { DegreeOfParallelism = 1, Prefetch = 0 }, ReadAhead = ahead };
+        IAsyncDisposable? opened = source.Tasks?.OpenAhead(spec, Array.FindAll(Array.ConvertAll(sections, static ranges => ranges[0]), static range => !range.IsEmpty), metrics, cancellationToken);
+        await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable openedEnds = (opened ?? NoneOpened.Instance).ConfigureAwait(false);
+        await Lanes.ForAsync(
+            source.Session.Lanes, sections.Length, lanes,
+            async (section, token) =>
+            {
+                AggregationPartition table = tables.Of(section);
+                foreach (RowRange range in sections[section])
+                {
+                    await RunPartitionAsync(source, lane with { Rows = range }, metrics, table, token).ConfigureAwait(false);
+                }
+
+                table.FoldsNoMore();
+            },
+            cancellationToken,
+            work).ConfigureAwait(false);
+        metrics.NoteLanes(lanes);
+    }
+
+    /// <summary>
     /// Fills <paramref name="table"/> with the groups first met, as many as its query takes: the ranges read side by side, each
     /// into a table of its own, and those tables taken in one after the other, in the order of the rows, until there are as many.
     /// </summary>
@@ -801,7 +843,10 @@ internal static class AggregationEngine
                     }
 
                     partition.Piece = at;
-                    await RunPartitionAsync(source, lane with { Rows = ranges[at] }, metrics, partition, token).ConfigureAwait(false);
+
+                    // Past what the ranges before it hold, a row changes nothing of the top.
+                    ScanSpec range = partition.Top is { Bounds: true } top && settling is null && lane.Answering is null ? lane with { Filter = top.Bounded(lane.Filter) } : lane;
+                    await RunPartitionAsync(source, range with { Rows = ranges[at] }, metrics, partition, token).ConfigureAwait(false);
                 }
 
                 pool?.Finished(shared);
