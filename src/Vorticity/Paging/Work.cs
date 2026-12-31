@@ -176,10 +176,11 @@ internal sealed class Work : IDisposable
     }
 
     /// <summary>
-    /// The lanes the work opens, of <paramref name="most"/>: as many as half its memory has <see cref="LanePages"/> pages for.
-    /// Short of memory a lane more would wait for the others, and make them write.
+    /// The lanes the work opens, of <paramref name="most"/>: as many as what it is sure of has <see cref="LanePages"/> pages for.
+    /// Short of memory a lane more would wait for the others, and make them write; and what a lane holds may be a table that no
+    /// page takes: four questions of four lanes each under 4 MiB in all had every page in such tables, and none got on.
     /// </summary>
-    internal int Lanes(int most) => (int)Math.Clamp(Limit / 2 / ((long)LanePages * PageBytes), 1, Math.Max(1, most));
+    internal int Lanes(int most) => (int)Math.Clamp(Sure / ((long)LanePages * PageBytes), 1, Math.Max(1, most));
 
     /// <summary>
     /// Whether <paramref name="lanes"/> lanes of the work under way may have one more beside them: nobody lacks memory, and what
