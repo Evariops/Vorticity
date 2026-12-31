@@ -162,6 +162,7 @@ internal static class Lanes
     /// <param name="worker">A worker's work, given its number and what it asks for one more worker, null when each has started.</param>
     /// <param name="more">Whether a piece is left that no worker took.</param>
     /// <param name="failed">What the first failure cancels, which the workers watch.</param>
+    /// <param name="memory">The work whose memory each worker takes a part of (<see cref="GrowingLanes"/>); null for workers that take little.</param>
     internal static async ValueTask RunAsync(LaneBudget? lanes, int workers, Func<int, GrowingLanes?, ValueTask> worker, Func<bool> more, CancellationTokenSource failed, Work? memory = null)
     {
         if (lanes is null)
