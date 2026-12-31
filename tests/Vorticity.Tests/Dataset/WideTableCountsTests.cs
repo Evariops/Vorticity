@@ -104,26 +104,58 @@ public sealed partial class WideTableCountsTests
         }
     }
 
+    /// <summary>
+    /// A consolidation whose budget is under what a block of its rows weighs holds few copies of them, and nothing idle, and writes
+    /// the rows it read: its writer kept each block's copies, one it put in order beside the one it copied, and the blocks of the
+    /// arenas it had emptied.
+    /// </summary>
+    [Fact]
+    public async Task AConsolidationShortOfRoomHoldsFewCopiesOfItsRows()
+    {
+        Wide[] rows = [.. Enumerable.Range(0, Rows).Select(Made)];
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        QueryMemoryBudget jobs = Budgets.Of(QueryMemoryBudget.LeastBytes);
+        await using VortexSession session = VortexSession.Create(options =>
+        {
+            options.JobMemoryBudget = jobs;
+            options.MaxDegreeOfParallelism = 4;
+        });
+        List<CompactionResult> consolidated = [];
+        await using VortexDataset dataset = await WriteAsync(store, rows, session, parts: 8, consolidated);
+        Assert.Equal(Ordered(rows), Ordered(await dataset.Scan<Wide>().ToRecordsAsync(Ct).ToListAsync(Ct)));
+
+        static IEnumerable<Wide> Ordered(IEnumerable<Wide> rows) =>
+            rows.OrderBy(static w => w.N0).ThenBy(static w => w.Day).ThenBy(static w => w.Key, StringComparer.Ordinal).ThenBy(static w => w.Route, StringComparer.Ordinal);
+
+
+        // 43 MB, and 70 before: a block of 8 192 of the rows weighs 5, its columns' states and its inputs the rest.
+        long most = consolidated.Max(static made => made.MemoryReserved);
+        Assert.True(most <= 56_000_000, $"A consolidation held {most:N0} bytes at once.");
+    }
+
     [VortexRecord]
     public readonly partial record struct Medians(string Route, double? Median);
 
-    /// <summary>A dataset of <paramref name="rows"/> by day, in the objects a merge writes, which keep their counts.</summary>
-    private static async Task<VortexDataset> WriteAsync(MemoryObjectStore store, Wide[] rows)
+    /// <summary>A dataset of <paramref name="rows"/> by day, appended in <paramref name="parts"/>, in the objects a merge writes, which keep their counts.</summary>
+    private static async Task<VortexDataset> WriteAsync(MemoryObjectStore store, Wide[] rows, VortexSession? session = null, int parts = 2, List<CompactionResult>? consolidated = null)
     {
         VortexDataset dataset = await VortexDataset.CreateAsync(store, Wide.Schema, new DatasetOptions
         {
             Layout = new DatasetLayout { Partition = LayoutValue.Column(nameof(Wide.Day)), SortKey = [LayoutValue.Column(nameof(Wide.Key))] },
+            Session = session ?? VortexSession.Default,
             ContentsObjectBytes = 0,
             SheetObjectBytes = 0,
         }, Ct);
-        for (int part = 0; part < 2; part++)
+        for (int part = 0; part < parts; part++)
         {
             await using ObjectDraft draft = dataset.StartObject();
-            await draft.Writer.WriteAsync<Wide>(rows.AsSpan(part * Rows / 2, Rows / 2), Ct);
+            await draft.Writer.WriteAsync<Wide>(rows.AsSpan(part * Rows / parts, Rows / parts), Ct);
             await dataset.AppendAsync(draft, Ct);
         }
 
-        Assert.NotEmpty(await dataset.ConsolidateAsync(Ct));
+        IReadOnlyList<CompactionResult> made = await dataset.ConsolidateAsync(Ct);
+        Assert.NotEmpty(made);
+        consolidated?.AddRange(made);
         return dataset;
     }
 }
