@@ -106,9 +106,9 @@ public partial class AuditVariantShredWriteBenchmarks
 
         keys[12] = ("span", VariantShredding.Object(("id", VariantShredding.Primitive(VariantClass.Integer)), ("name", VariantShredding.Primitive(VariantClass.String))));
         _plan = VariantShredding.Object(keys);
-        _whole = new ArrayBlobWriter.Workspace { Account = QueryMemoryBudget.Process.Account };
-        _grafting = new ArrayBlobWriter.Workspace { Account = QueryMemoryBudget.Process.Account };
-        _apart = new ArrayBlobWriter.Workspace { Account = QueryMemoryBudget.Process.Account };
+        _whole = new ArrayBlobWriter.Workspace { Account = MemoryAccount.Kept };
+        _grafting = new ArrayBlobWriter.Workspace { Account = MemoryAccount.Kept };
+        _apart = new ArrayBlobWriter.Workspace { Account = MemoryAccount.Kept };
         _encodings = new EncodingDictionary(ComponentKind.Array, EditionRegistry.Newest);
         _leafIds = new EncodingDictionary(ComponentKind.Array, EditionRegistry.Newest);
         Console.WriteLine($"// {_batch.RowCount} rows, {Blob()} bytes a blob, {Grafted()} grafted");

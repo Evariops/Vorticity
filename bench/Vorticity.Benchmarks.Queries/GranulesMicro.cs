@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using Vorticity.Buffers;
 using Vorticity.Indexes;
 using Vorticity.IO;
 using Vorticity.Scanning;
@@ -64,7 +65,7 @@ internal static class GranulesMicro
             for (int column = 0; column < columns; column++)
             {
                 sheets[column] = new ColumnSheetBuilder();
-                counters[column] = new ColumnCountsBuilder(sheets[column], counts, column, QueryMemoryBudget.Process.Account);
+                counters[column] = new ColumnCountsBuilder(sheets[column], counts, column, MemoryAccount.Kept);
                 builders[column] = new GranuleStatsBuilder(sheets[column], counts, column, schema.GetField(column));
                 locates[column] = new LocateBuilder(sheets[column]);
             }

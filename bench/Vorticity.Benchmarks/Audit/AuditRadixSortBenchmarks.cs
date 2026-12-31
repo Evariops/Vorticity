@@ -39,7 +39,7 @@ public class AuditRadixSortBenchmarks
         }
 
         _positions = Blocks.Allocate<int>(Count);
-        _orders = [ValuesOrder.Over<long>(_values, Count, false, null)];
+        _orders = [ValuesOrder.Over<long>(_values, Count, false, MemoryAccount.Kept)];
     }
 
     /// <summary>Every position, sorted: a position.</summary>
@@ -52,7 +52,7 @@ public class AuditRadixSortBenchmarks
             positions[i] = i;
         }
 
-        GroupSort.TrySortByKeys(_positions, Count, _orders, null, CancellationToken.None);
+        GroupSort.TrySortByKeys(_positions, Count, _orders, MemoryAccount.Kept, CancellationToken.None);
         return positions[0];
     }
 }
