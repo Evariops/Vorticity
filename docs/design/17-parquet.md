@@ -316,6 +316,13 @@ the core's order — cheapest first, stopping when nothing is left:
    the scan's reader of the column, with a reference to the bytes it was decoded from, and the
    reader steps over the chunk's dictionary page by its header.
 
+Statistics also prove the contrary. The predicates an AND joins are taken one by one, and one that the
+statistics of a row group prove true of its every row is not judged there: neither its column, unless it is
+projected, nor its page index, Bloom filter and dictionary are read for it (`FilterRuns`). Over a file written
+in the order of time, a period and something else cost what the something else does over the period's rows,
+the row groups the period cuts aside. The rows are read as runs of row groups with the same predicates left; a
+file read by requests keeps to one read when they would be more than four, since each run begins with a wait.
+
 A statistic prunes only where the standard makes it a bound:
 
 | the column | min and max are used |

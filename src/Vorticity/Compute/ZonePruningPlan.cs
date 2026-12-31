@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Aggregating;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Metadata;
 using Vorticity.Execution;
@@ -233,7 +234,7 @@ internal static class ZonePruningPlan
         Scanning.ScanCounters? metrics, CancellationToken cancellationToken)
     {
         List<VortexExpr> conjuncts = [];
-        Conjuncts(filter, conjuncts);
+        GroupPredicates.Conjuncts(filter, conjuncts);
         foreach (VortexExpr conjunct in conjuncts)
         {
             (VortexExpr? excluded, VortexExpr? found, FieldExpr? field) = conjunct switch
@@ -270,19 +271,6 @@ internal static class ZonePruningPlan
             int dot = field.Path.IndexOf('.', StringComparison.Ordinal);
             int at = file.DType.Kind == DTypeKind.Struct ? file.DType.IndexOfField(dot < 0 ? field.Path : field.Path[..dot]) : -1;
             return at >= 0 && at < tree.Root.ChildCount ? LayoutTree.BytesUnder(tree.Root.GetChild(at), file.SegmentSpecs) : 0;
-        }
-
-        static void Conjuncts(VortexExpr expr, List<VortexExpr> into)
-        {
-            if (expr is LogicalExpr { IsAnd: true } and)
-            {
-                Conjuncts(and.Left, into);
-                Conjuncts(and.Right, into);
-            }
-            else
-            {
-                into.Add(expr);
-            }
         }
     }
 
