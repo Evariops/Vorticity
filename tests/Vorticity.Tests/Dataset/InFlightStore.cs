@@ -9,7 +9,7 @@ namespace Vorticity.Tests.Dataset;
 
 /// <summary>A store whose reads of data objects each take a few milliseconds, and which counts how many are in flight at once.</summary>
 /// <param name="inner">The store that does the work; this one never disposes it.</param>
-internal sealed class InFlightStore(IObjectStore inner) : ForwardingStore(inner)
+internal sealed class InFlightStore(IObjectStore inner, int milliseconds = 5) : ForwardingStore(inner)
 {
     private int _inFlight;
     private int _most;
@@ -58,7 +58,7 @@ internal sealed class InFlightStore(IObjectStore inner) : ForwardingStore(inner)
 
         try
         {
-            await Task.Delay(5);
+            await Task.Delay(milliseconds);
             return await read();
         }
         finally
