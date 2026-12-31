@@ -677,6 +677,9 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
         /// </summary>
         private const int MostEmptied = 3;
 
+        /// <summary>The rows of a batch below which it is the runs read at once that are too many, and not the batch that is too long.</summary>
+        private const int FewRows = 64;
+
         private readonly ExternalSort _sort;
         private readonly bool _isWhole;
         private readonly CancellationToken _cancellationToken;
@@ -761,7 +764,16 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
 
                 if (!await _room.FitAsync(_cancellationToken).ConfigureAwait(false))
                 {
-                    _most = _room.Halve(Math.Min(_most, _sort._batchRows));
+                    int rows = Math.Min(_most, _sort._batchRows);
+                    if (rows <= FewRows && _cursors.Length > 2)
+                    {
+                        // What it holds of the runs leaves no place for a batch worth its while: fewer are to be read at once.
+                        _room.Smaller();
+                        _emptied = MostEmptied + 1;
+                        continue;
+                    }
+
+                    _most = _room.Halve(rows);
                     continue;
                 }
 
