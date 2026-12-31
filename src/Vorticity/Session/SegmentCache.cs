@@ -283,8 +283,10 @@ public sealed class SegmentCache : IHeldMemory
             return;
         }
 
-        // The cache's own copy: memory it keeps, given back in the order the caches let go of theirs.
-        BlockOwner? copy = view ? Copy(buffer, MemoryAccount.Kept) : null;
+        // The cache's own copy: memory it keeps, given back in the order the caches let go of theirs. A small segment is copied
+        // though its block holds nothing else, a piece of a slab of the work's, which would last as long as the segment.
+        bool pins = !mapped && length <= MostCopied && owner is BlockOwner { Slab.Lasts: false };
+        BlockOwner? copy = view || pins ? Lasting(buffer) : null;
         Keep(source, new Place(offset, length), owner, buffer, copy, mapped, isAscii: false);
     }
 
@@ -512,6 +514,20 @@ public sealed class SegmentCache : IHeldMemory
         }
 
         return given;
+    }
+
+    /// <summary>
+    /// The bytes up to which a segment is copied to be kept, a thirty-second of a slab: past it, what its block keeps of its slab
+    /// is worth the copy. Fifty-three segments of a kibibyte held seven slabs of 32 MiB.
+    /// </summary>
+    internal const int MostCopied = 1 << 20;
+
+    /// <summary>The bytes of <paramref name="segment"/> in a block of the cache's, of the slabs of what is kept (<see cref="BlockOwner.Lasting"/>).</summary>
+    private static BlockOwner Lasting(VortexBuffer segment)
+    {
+        BlockOwner copy = BlockOwner.Lasting(segment.Length, VortexLimits.MaxAlignment);
+        segment.Span.CopyTo(copy.WritableSpan);
+        return copy;
     }
 
     /// <summary>

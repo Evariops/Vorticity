@@ -863,8 +863,9 @@ internal sealed partial class TerminalScan
 
         try
         {
-            int root = await ReadAndExecuteAsync(context, decodes, split, _mask, cancellationToken, lane: lane).ConfigureAwait(false);
-            return CountTrue(context, root, states, split.Start);
+            FilterSteps? steps = _evaluator?.StepsOver(_tree);
+            int root = await ReadAndExecuteAsync(context, decodes, split, _mask, cancellationToken, lane: lane, steps: steps).ConfigureAwait(false);
+            return CountTrue(context, root, states, split, steps);
         }
         finally
         {
@@ -975,7 +976,7 @@ internal sealed partial class TerminalScan
     /// </summary>
     private async ValueTask<int> ReadAndExecuteAsync(
         ScanContext context, Decodes decodes, RowRange split, FieldMask mask, CancellationToken cancellationToken, bool answered = false,
-        Lane? lane = null)
+        Lane? lane = null, FilterSteps? steps = null)
     {
         long batch = lane is null ? decodes.Next++ : lane.NextBatch();
         SplitExecution.Window(context, decodes.Plan, split);
@@ -1024,7 +1025,7 @@ internal sealed partial class TerminalScan
         }
 
         ScanCounters.Served(_metrics, context.Segments);
-        int root = SplitExecution.Execute(context, _tree, in mask, split, _take);
+        int root = SplitExecution.Execute(context, _tree, steps is null ? mask : steps.FirstColumns, split, _take);
         if (_metrics is not null && !(answered && context.PredicateAnswered) && ScanCounters.Decoded(context.Canonical, root))
         {
             // The lanes of a count tally the blocks they decode in one tally.
@@ -1147,9 +1148,10 @@ internal sealed partial class TerminalScan
         }
     }
 
-    /// <summary>The rows of a decoded split the filter keeps; without a take, row <c>i</c> of the split is file row <paramref name="start"/> + <c>i</c>.</summary>
-    private long CountTrue(ScanContext context, int root, Block<byte> states, long start)
+    /// <summary>The rows of a decoded split the filter keeps, its heavy columns read where the light ones left a row alone; without a take, row <c>i</c> of the split is the <c>i</c>-th of <paramref name="split"/>.</summary>
+    private long CountTrue(ScanContext context, int root, Block<byte> states, RowRange split, FilterSteps? steps)
     {
+        long start = split.Start;
         int rows = context.Canonical.GetNode(root).Length;
         if (rows == 0)
         {
@@ -1162,7 +1164,13 @@ internal sealed partial class TerminalScan
         try
         {
             Span<byte> window = buffer.AsSpan(0, rows);
-            _evaluator!.Evaluate(context.Canonical, root, rows, window);
+            (steps?.First ?? _evaluator!).Evaluate(context.Canonical, root, rows, window);
+            if (steps is not null && window.ContainsAnyExcept(Trilean.False))
+            {
+                int rest = SplitExecution.Execute(context, _tree, steps.RestColumns, split, _take);
+                steps.Rest.And(context.Canonical, rest, rows, alone: false, window);
+            }
+
             if (_excluded is { } excluded)
             {
                 for (int run = excluded.FirstEndingAfter(start); run < excluded.Runs && excluded.StartOf(run) < start + rows; run++)

@@ -551,6 +551,9 @@ public sealed class BlockPoolTests
         const int megabyte = 1024 * 1024;
         BlockPool pool = BlockPool.KeepingAll(32 * megabyte);
         BlockPool counted = new BlockPool(maxPerBucket: 4);
+
+        // Out of the registry, which any other test of the process has give everything back when the heap is short of room.
+        HeldMemory.Unregister(pool);
         try
         {
             // Past the pool's classes, 32 MiB: an array of its own, as long as its region, kept in the outsized slot.
@@ -634,6 +637,9 @@ public sealed class BlockPoolTests
     public void A_pool_that_keeps_all_keeps_as_many_blocks_as_were_rented_at_once()
     {
         BlockPool pool = BlockPool.KeepingAll(8 * 1024 * 1024);
+
+        // Out of the registry, which any other test of the process has give everything back when the heap is short of room.
+        HeldMemory.Unregister(pool);
         const int block = 128 * 1024;
         try
         {
@@ -713,6 +719,9 @@ public sealed class BlockPoolTests
     public void A_pool_that_keeps_all_parks_no_more_than_was_rented_at_once()
     {
         BlockPool pool = BlockPool.KeepingAll(8 * 1024 * 1024);
+
+        // Out of the registry, which any other test of the process has give everything back when the heap is short of room.
+        HeldMemory.Unregister(pool);
         const int block = 128 * 1024;
         try
         {

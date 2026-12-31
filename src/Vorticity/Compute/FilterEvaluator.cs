@@ -6,6 +6,8 @@ using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Buffers;
 using Vorticity.Execution;
 using Vorticity.Expressions;
+using Vorticity.Layouts;
+using Vorticity.Scanning;
 using Vorticity.Types;
 
 namespace Vorticity.Compute;
@@ -398,10 +400,58 @@ internal sealed class FilterEvaluator
         int evaluated = destination.Length;
         int ruledOut = destination.Count(Trilean.False);
         Observe(first, ruledOut, evaluated);
+        AndFrom(1, conjuncts, order, arena, rootIndex, rows, destination, ruledOut);
+        Reorder();
+    }
+
+    /// <summary>
+    /// The conjunction of <paramref name="destination"/>, a state a row that another filter gave, with this filter's: judged for the
+    /// rows it leaves open alone when they are few. For a batch whose columns are <see cref="Evaluate(CanonicalArena, int, int, Span{byte})"/>'s,
+    /// or <see cref="EvaluateColumn"/>'s when <paramref name="alone"/>.
+    /// </summary>
+    internal void And(CanonicalArena arena, int rootIndex, int rows, bool alone, Span<byte> destination)
+    {
+        int root = alone ? ~rootIndex : rootIndex;
+        int ruledOut = destination.Count(Trilean.False);
+        if (_conjuncts is { } conjuncts)
+        {
+            AndFrom(0, conjuncts, Atomic.Read(ref _order), arena, root, rows, destination, ruledOut);
+            Reorder();
+            return;
+        }
+
+        AndFrom(0, _single ??= [_filter], order: 0, arena, root, rows, destination, ruledOut);
+    }
+
+    // The filter as the one conjunct it is, for a filter that is no conjunction.
+    private VortexExpr[]? _single;
+
+    // The filter's steps, looked for by the first lane that judges a split: the lanes race on it, and make the same twice at most.
+    // Here rather than in the scan, which weighs nothing more without a filter.
+    private FilterSteps? _steps;
+    private bool _stepsKnown;
+
+    /// <summary>The two steps the filter is judged in over the file of <paramref name="tree"/>, the scan's; null when it is judged at once.</summary>
+    internal FilterSteps? StepsOver(LayoutTree tree)
+    {
+        if (!Volatile.Read(ref _stepsKnown))
+        {
+            _steps = FilterSteps.For(_filter, tree);
+            Volatile.Write(ref _stepsKnown, true);
+        }
+
+        return _steps;
+    }
+
+    /// <summary>The conjuncts from <paramref name="from"/> on in <paramref name="order"/>, over the rows those before left open, <paramref name="ruledOut"/> being closed.</summary>
+    private void AndFrom(
+        int from, VortexExpr[] conjuncts, long order, CanonicalArena arena, int rootIndex, int rows, Span<byte> destination, int ruledOut)
+    {
+        int evaluated = destination.Length;
         Block<byte> right = default;
         try
         {
-            for (int place = 1; place < conjuncts.Length; place++)
+            for (int place = from; place < conjuncts.Length; place++)
             {
                 int next = (int)((order >> (4 * place)) & 15);
                 int few = evaluated / (Costly(conjuncts[next]) ? CostlyOpenDivisor : CheapOpenDivisor);
@@ -435,17 +485,15 @@ internal sealed class FilterEvaluator
         {
             Blocks.Return(right);
         }
-
-        Reorder();
     }
 
     /// <summary>Notes that conjunct <paramref name="conjunct"/>, judged over <paramref name="judged"/> open rows, ruled out <paramref name="ruledOut"/> of them.</summary>
     private void Observe(int conjunct, int ruledOut, int judged)
     {
-        if (judged > 0)
+        if (judged > 0 && _shares is not null)
         {
             int share = (int)(ruledOut * 1_000L / judged);
-            int held = _shares![conjunct];
+            int held = _shares[conjunct];
             _shares[conjunct] = held < 0 ? share : ((held * 7) + share) / 8;
         }
     }

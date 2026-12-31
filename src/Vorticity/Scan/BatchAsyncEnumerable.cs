@@ -2375,9 +2375,7 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
     {
         ScanContext context = lane.Context;
         CanonicalArena arena = context.Canonical;
-        int first = ExecuteFilterColumns(context, split, in columns, out bool alone);
-        int rows = arena.GetNode(first).Length;
-        Block<byte> states = Blocks.Rent<byte>(rows);
+        Block<byte> states = JudgeFilter(context, split, in columns, out _, out int rows);
 
         // Room for every row: the selection writes a slot per row before deciding. One at least: a selection of no row
         // is still one, which the default block is not.
@@ -2385,7 +2383,6 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
         try
         {
             Span<byte> window = states;
-            Judge(arena, first, rows, alone, window);
             int count = CanonicalFilter.Select(window, kept);
             return ExecuteKept(lane, split, kept, count, rows, window);
         }
@@ -2396,16 +2393,51 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
         }
     }
 
-    /// <summary>The filter's state of each of a split's rows, over its columns as <see cref="ExecuteFilterColumns"/> read them.</summary>
-    private void Judge(CanonicalArena arena, int first, int rows, bool alone, Span<byte> states)
+    /// <summary>
+    /// The filter's state of each of a split's rows, <paramref name="rows"/> of them, over <paramref name="columns"/>, its own: the
+    /// heavy ones read where the light ones left a row alone (<see cref="FilterSteps"/>).
+    /// </summary>
+    /// <param name="context">The lane's context.</param>
+    /// <param name="split">The split.</param>
+    /// <param name="columns">The filter's columns.</param>
+    /// <param name="first">The root of what was read first.</param>
+    /// <param name="rows">The split's rows.</param>
+    /// <returns>The states, the caller's to give back.</returns>
+    private Block<byte> JudgeFilter(ScanContext context, RowRange split, in FieldMask columns, out int first, out int rows)
     {
-        if (alone)
+        CanonicalArena arena = context.Canonical;
+        FilterSteps? steps = _evaluator?.StepsOver(_tree);
+        first = ExecuteFilterColumns(context, split, steps is null ? columns : steps.FirstColumns, out bool alone);
+        rows = arena.GetNode(first).Length;
+        Block<byte> states = Blocks.Rent<byte>(rows);
+        bool isJudged = false;
+        try
         {
-            _evaluator!.EvaluateColumn(arena, first, rows, states);
+            FilterEvaluator evaluator = steps?.First ?? _evaluator!;
+            if (alone)
+            {
+                evaluator.EvaluateColumn(arena, first, rows, states);
+            }
+            else
+            {
+                evaluator.Evaluate(arena, first, rows, states);
+            }
+
+            if (steps is not null && states.AsSpan().ContainsAnyExcept(Trilean.False))
+            {
+                int second = ExecuteFilterColumns(context, split, steps.RestColumns, out bool secondAlone);
+                steps.Rest.And(arena, second, rows, secondAlone, states);
+            }
+
+            isJudged = true;
+            return states;
         }
-        else
+        finally
         {
-            _evaluator!.Evaluate(arena, first, rows, states);
+            if (!isJudged)
+            {
+                Blocks.Return(states);
+            }
         }
     }
 
@@ -2987,12 +3019,9 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
     {
         ScanContext context = lane.Context;
         CanonicalArena arena = context.Canonical;
-        int first = ExecuteFilterColumns(context, split, in columns, out bool alone);
-        int rows = arena.GetNode(first).Length;
-        Block<byte> states = Blocks.Rent<byte>(rows);
+        Block<byte> states = JudgeFilter(context, split, in columns, out int first, out int rows);
         try
         {
-            Judge(arena, first, rows, alone, states);
             VortexBuffer selection = SelectionWords(arena, states, rows, out int selected);
             int root = ExecuteMarked(lane, split, selection, selected);
             if (ScanCounters.Decoded(arena, first))
