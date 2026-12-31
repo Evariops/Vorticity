@@ -506,6 +506,7 @@ internal sealed class PrefixMerge : ISpillable, IDisposable
             }
         }
 
+        Space.GoesFurther();
         Depth = _on[0].Depth;
         (Rows, EndingRows) = (0, 0);
         _sums.AsSpan().Clear();

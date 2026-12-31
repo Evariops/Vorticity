@@ -292,6 +292,7 @@ internal sealed class OrderedEntries<T, TOrder> : ISpillable, IDisposable
                 using Step step = await _space.StepAsync(cancellationToken);
                 if (TrySeat(in step, out landing))
                 {
+                    _space.GoesFurther();
                     return TryNext();
                 }
             }

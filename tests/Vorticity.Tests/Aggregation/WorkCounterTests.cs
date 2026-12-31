@@ -84,13 +84,13 @@ public sealed partial class WorkCounterTests
             string line = Line(name, fourResult, fourPlan);
 
             // The same answer, every row folded once, by four lanes at most; each lane's table takes at most
-            // the arrays the one lane's took; it copies at most what a lane of four that meets every row
-            // does, its tables sized for a quarter of them; the merge puts no more groups into a table than
-            // the lanes hold.
+            // the arrays the one lane's took, and four more for each part the lanes cut their groups into; it
+            // copies at most what a lane of four that meets every row does, its tables sized for a quarter of
+            // them; the merge puts no more groups into a table than the lanes hold.
             Assert.True(fourResult == result, line);
             Assert.True(counts.Rows == single.Rows, line);
             Assert.True(counts.Lanes is >= 1 and <= 4 || (counts.Lanes == 0 && single.Lanes == 0), line);
-            Assert.True(counts.Arrays <= (counts.Lanes * single.Arrays) + 64, line);
+            Assert.True(counts.Arrays <= (counts.Lanes * single.Arrays) + (4 * counts.Parts) + 64, line);
             Assert.True(counts.Copied <= counts.Lanes * Math.Max(lone.Copied, 1L << 20), line);
             Assert.True(counts.MergeEntries <= counts.LaneGroups, line);
         }
@@ -260,7 +260,7 @@ public sealed partial class WorkCounterTests
     }
 
     /// <summary>A run's counts summed over its lanes.</summary>
-    private readonly record struct Counts(long Rows, int Lanes, long LaneGroups, long Arrays, long ArrayBytes, long Copied, long MergeEntries)
+    private readonly record struct Counts(long Rows, int Lanes, long LaneGroups, long Arrays, long ArrayBytes, long Copied, long MergeEntries, long Parts)
     {
         internal static Counts Of(AggregationPlan plan)
         {
@@ -279,7 +279,7 @@ public sealed partial class WorkCounterTests
                 copied += lane.CopiedBytes;
             }
 
-            return new Counts(rows, run.Lanes.Length, groups, arrays, bytes, copied, run.MergeEntries);
+            return new Counts(rows, run.Lanes.Length, groups, arrays, bytes, copied, run.MergeEntries, run.MergeParts);
         }
     }
 

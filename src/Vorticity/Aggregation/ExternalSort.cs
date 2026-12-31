@@ -779,6 +779,7 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
 
                             if (TryBuild())
                             {
+                                _space.GoesFurther();
                                 _emptied = 0;
                                 return true;
                             }

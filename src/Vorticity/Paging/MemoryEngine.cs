@@ -477,13 +477,18 @@ internal sealed class MemoryEngine
         }
     }
 
-    /// <summary><paramref name="space"/>, which its caller holds for good, leaves its work.</summary>
-    internal void End(Workspace space)
+    /// <summary>
+    /// <paramref name="space"/>, which its caller holds for good, leaves its work, and gives back the <paramref name="bytes"/> it had:
+    /// at once, or whoever waits would see neither it nor its memory in between, and give up.
+    /// </summary>
+    internal void End(Workspace space, long bytes)
     {
         lock (Gate)
         {
             space.ForgetGiven();
             Leave(space.Work.Spaces, space);
+            Leave(space.Work, bytes);
+            Serve();
         }
     }
 
@@ -971,10 +976,10 @@ internal sealed class MemoryEngine
     }
 
     /// <summary>
-    /// What the lane of <paramref name="waiter"/>, and those it was started by, keep that the engine cannot have go: whether
-    /// they can let go of it themselves, and its bytes.
+    /// What the lane of <paramref name="waiter"/>, and unless it <paramref name="isAlone"/> those it was started by, keep that the
+    /// engine cannot have go: whether they can let go of it themselves, and its bytes.
     /// </summary>
-    private (bool Yields, long Held) Kept(Waiter waiter)
+    private (bool Yields, long Held) Kept(Waiter waiter, bool isAlone = false)
     {
         bool yields = waiter.Holder.Yields;
         long held = 0;
@@ -982,7 +987,7 @@ internal sealed class MemoryEngine
         {
             foreach (Room room in CollectionsMarshal.AsSpan(work.Rooms))
             {
-                if (room.Held > 0 && room.Lane is { } lane && waiter.IsOf(lane))
+                if (room.Held > 0 && room.Lane is { } lane && (isAlone ? waiter.Lane == lane : waiter.IsOf(lane)))
                 {
                     held += room.Held;
                     yields |= room.Yields;
@@ -991,7 +996,7 @@ internal sealed class MemoryEngine
 
             foreach (Workspace space in CollectionsMarshal.AsSpan(work.Spaces))
             {
-                if (space.IsPinned && space.Lane is { } lane && waiter.IsOf(lane))
+                if (space.IsPinned && space.Lane is { } lane && (isAlone ? waiter.Lane == lane : waiter.IsOf(lane)))
                 {
                     held += space.Present;
                 }
@@ -1064,7 +1069,7 @@ internal sealed class MemoryEngine
 
             if (PassesHalf(work, room.Wanted) is { } half)
             {
-                if (Kept(waiter).Held + room.Wanted > most)
+                if (Kept(waiter, isAlone: true).Held + room.Wanted > most)
                 {
                     // Beside what its own lane keeps from going, whatever the others give: it is the one that has to.
                     return Tell(waiter, new Answer(AnswerKind.TooMuch));

@@ -125,7 +125,8 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     internal bool GaveNothing => _gaveNothing;
 
     /// <summary>
-    /// Whether the state is what it reads of queues of pages, and laid out goes back there: its next step takes the same again.
+    /// Whether the state is what it reads of queues of pages, and laid out goes back there: its next step takes the same again. It
+    /// says itself when it got further (<see cref="GoesFurther"/>), a step that took a page and waits for another having not.
     /// </summary>
     internal bool TakesBack { get; init; }
 
@@ -454,7 +455,11 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         }
         else
         {
-            GoesFurther();
+            if (!TakesBack)
+            {
+                GoesFurther();
+            }
+
             unused -= unused % Work.PageBytes;
             if (IsOwed)
             {
@@ -503,7 +508,6 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         }
 
         // Held for good from here on: nobody takes it, and a second call stops above.
-        Engine.End(this);
         foreach (ref Place place in _places.AsSpan(1, _placed - 1))
         {
             Blocks.ReturnBytes(place.Bytes);
@@ -520,7 +524,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         long held = _present + _credit;
         Atomic.Write(ref _present, 0);
         _credit = 0;
-        Engine.Release(Work, held);
+        Engine.End(this, held);
     }
 
     /// <summary>
