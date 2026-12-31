@@ -257,7 +257,8 @@ public sealed class MemoryEngineTests : IDisposable
 
     /// <summary>
     /// A state that waited for room was laid out for another work's need: it needs nothing any more, and goes on, although a
-    /// work that came before it in the line meanwhile still waits there.
+    /// work that came before it in the line meanwhile still waits there. The room goes to the work that had it laid out, not to
+    /// the older one that asked meanwhile.
     /// </summary>
     [Fact]
     public async Task A_state_laid_out_while_it_waited_goes_on_at_once()
@@ -290,20 +291,21 @@ public sealed class MemoryEngineTests : IDisposable
         Task goesOn = StepOnceAsync(state.Space, Token);
         Assert.False(goesOn.IsCompleted);
 
-        using Workspace asks = older.Open(new TotalsByKey.Nothing());
+        Workspace asks = older.Open(new TotalsByKey.Nothing());
         Task alsoWaits = RentWholeAsync(asks, 6);
         await goesOn;
 
         Assert.Empty(state.Pages);
         Assert.NotNull(firstWaits);
-        Assert.Equal((false, false), (firstWaits.IsCompleted, alsoWaits.IsCompleted));
+        await alsoWaits;
+        Assert.False(firstWaits.IsCompleted);
 
         // Disposed in the middle of its step, the youngest gives everything back as the step ends.
         works.Dispose();
         works.EndStep();
+        asks.Dispose();
         await firstWaits;
         first.Dispose();
-        await alsoWaits;
         state.Space.Dispose();
     }
 

@@ -57,6 +57,9 @@ internal sealed class MemoryEngine
 
     // Who waits for an answer, in no order (First).
     private readonly List<Waiter> _line = [];
+
+    // Those that had a state laid out for what they lack, while they carry out an answer: they ask again.
+    private readonly List<Waiter> _clearing = [];
     private long _arrivals;
     private long _pass;
 
@@ -300,9 +303,10 @@ internal sealed class MemoryEngine
     internal async ValueTask<bool> TurnAsync(MemoryHolder holder, bool laysOut, CancellationToken cancellationToken)
     {
         Lacking(holder, laysOut)?.Relieve(holder.Wanted);
+        Waiter? before = null;
         while (true)
         {
-            Waiter waiter = Ask(holder, laysOut);
+            Waiter waiter = Ask(holder, laysOut, before);
             Answer answer;
             CancellationTokenRegistration cancellation = cancellationToken.UnsafeRegister(static (state, token) => ((Waiter)state!).Cancel(token), waiter);
             await using (cancellation.ConfigureAwait(false))
@@ -324,6 +328,7 @@ internal sealed class MemoryEngine
                         return true;
                     }
 
+                    before = waiter;
                     break;
 
                 case AnswerKind.LayOut:
@@ -331,11 +336,13 @@ internal sealed class MemoryEngine
                     {
                         await answer.Space!.LayOutAsync(answer.Promised, answer.Space == holder ? cancellationToken : CancellationToken.None).ConfigureAwait(false);
                     }
-                    finally
+                    catch
                     {
                         Done(waiter);
+                        throw;
                     }
 
+                    before = waiter;
                     break;
 
                 case AnswerKind.Drop:
@@ -343,11 +350,13 @@ internal sealed class MemoryEngine
                     {
                         answer.Room!.DropAhead();
                     }
-                    finally
+                    catch
                     {
                         Done(waiter);
+                        throw;
                     }
 
+                    before = waiter;
                     break;
 
                 default:
@@ -700,14 +709,30 @@ internal sealed class MemoryEngine
         }
     }
 
-    /// <summary>Joins the line, and serves it: the answer may be there when this returns.</summary>
-    private Waiter Ask(MemoryHolder holder, bool laysOut)
+    /// <summary>
+    /// Joins the line, and serves it: the answer may be there when this returns. Who did what it was told when it waited as
+    /// <paramref name="before"/> joins it in the same move, or others would have what it made room for in between.
+    /// </summary>
+    private Waiter Ask(MemoryHolder holder, bool laysOut, Waiter? before)
     {
         lock (Gate)
         {
-            // A state being laid out is held by who asks: disposed meanwhile, it ends with the layout.
-            ObjectDisposedException.ThrowIf(holder.Ended, holder);
-            Waiter waiter = new Waiter(this, holder, laysOut, gives: laysOut || holder is Workspace { IsOwed: true }, _arrivals++);
+            if (before is not null)
+            {
+                IsDone(before);
+            }
+
+            if (holder.Ended)
+            {
+                // A state being laid out is held by who asks: disposed meanwhile, it ends with the layout.
+                Serve();
+                throw new ObjectDisposedException(holder.GetType().FullName);
+            }
+
+            Waiter waiter = new Waiter(this, holder, laysOut, gives: laysOut || holder is Workspace { IsOwed: true }, _arrivals++)
+            {
+                HasCleared = before is { HasCleared: true },
+            };
             _waits++;
             _line.Add(waiter);
             if (_line.Count == 1)
@@ -753,10 +778,16 @@ internal sealed class MemoryEngine
     {
         lock (Gate)
         {
-            _moving -= waiter.LaysOut ? 0 : 1;
-            waiter.LacksUnder(null);
+            IsDone(waiter);
             Serve();
         }
+    }
+
+    private void IsDone(Waiter waiter)
+    {
+        _moving -= waiter.LaysOut ? 0 : 1;
+        waiter.LacksUnder(null);
+        _clearing.Remove(waiter);
     }
 
     /// <summary>
@@ -769,6 +800,11 @@ internal sealed class MemoryEngine
         LineIsShorter();
         bool isMoving = answer.Kind is AnswerKind.Write or AnswerKind.LayOut or AnswerKind.Drop;
         _moving += waiter.LaysOut || isMoving ? 1 : 0;
+        if (isMoving && waiter.HasCleared)
+        {
+            _clearing.Add(waiter);
+        }
+
         if (!isMoving)
         {
             waiter.LacksUnder(null);
@@ -803,8 +839,14 @@ internal sealed class MemoryEngine
                     Lands(pages[at], isWritten, isWritten ? written[at] : null);
                 }
 
-                granted = written.Count == pages.Count && waiter.Gives && TryGrantGiver(waiter);
-                Done(waiter);
+                bool isWhole = written.Count == pages.Count;
+                granted = isWhole && waiter.Gives && TryGrantGiver(waiter);
+                if (granted || !isWhole)
+                {
+                    IsDone(waiter);
+                }
+
+                Serve();
             }
         }
 
@@ -929,9 +971,9 @@ internal sealed class MemoryEngine
     /// Nobody could be served this pass. When a waiter found that nothing will ever give it room, all there is being kept by
     /// lanes that wait as well: who lays a state out has its page, whatever the ceiling; or any state that gives something
     /// goes, an older work's too, since that does not go on by itself; or one of them is told, and gives up what it keeps or
-    /// does with less: one that waits for a batch, which can be cut where a step cannot; of a lane that has something to give
-    /// up (<see cref="MemoryHolder.Yields"/>); the one that has the most, or the others would still lack it; then the youngest
-    /// work's. Whether there was one.
+    /// does with less, once no other waiter has a state that would give it all it lacks: one that waits for a batch, which can
+    /// be cut where a step cannot; of a lane that has something to give up (<see cref="MemoryHolder.Yields"/>); the one that has
+    /// the most, or the others would still lack it; then the youngest work's. Whether there was one.
     /// </summary>
     private bool TryRelease()
     {
@@ -971,6 +1013,16 @@ internal sealed class MemoryEngine
             return true;
         }
 
+        // Its own state may be what another waits for, which nothing else would have go: told first, a question would fail.
+        foreach (Waiter waiter in CollectionsMarshal.AsSpan(_line))
+        {
+            if (waiter != told && waiter.StuckPass == _pass && waiter.Under is { } under && Largest(waiter, under, spares: false, out long all) is { } other
+                && all >= under.Lack(Needed(waiter.Holder), laysOut: false) && TryLayOut(waiter, other))
+            {
+                return true;
+            }
+        }
+
         Reply(told, new Answer(AnswerKind.TooMuch));
         return true;
     }
@@ -1008,7 +1060,8 @@ internal sealed class MemoryEngine
 
     /// <summary>
     /// Who comes first, of those this pass has not seen: who needs nothing any more, its state laid out while it waited; who
-    /// gives memory back; then the works below what they are sure of, then the oldest, then the first to come.
+    /// gives memory back; who had another state go for what it lacks, or that one, below what its work is sure of by then, would
+    /// take it all back, and go again for good; then the works below what they are sure of, then the oldest, then the first to come.
     /// </summary>
     private Waiter? First()
     {
@@ -1023,7 +1076,12 @@ internal sealed class MemoryEngine
 
             MemoryHolder holder = waiter.Holder;
             long needed = Needed(holder);
-            int kind = needed == 0 && holder is Workspace ? 0 : waiter.Gives ? 1 : holder.Work.Taken + needed <= Guarantee(holder.Work) ? 2 : 3;
+            int kind = needed == 0 && holder is Workspace ? 0 : waiter.Gives ? 1 : waiter.HasCleared ? 2 : holder.Work.Taken + needed <= Guarantee(holder.Work) ? 3 : 4;
+            if (kind > 2 && IsCleared(holder.Work))
+            {
+                continue;
+            }
+
             (int Kind, long Age, long Arrival) own = (kind, holder.Work.Age, waiter.Arrival);
             if (first is null || own.CompareTo(rank) < 0)
             {
@@ -1033,6 +1091,20 @@ internal sealed class MemoryEngine
         }
 
         return first;
+    }
+
+    /// <summary>Whether a state goes, for someone else, under a ceiling <paramref name="work"/> is under: what it gives is not for this one.</summary>
+    private bool IsCleared(Work work)
+    {
+        foreach (Waiter waiter in CollectionsMarshal.AsSpan(_clearing))
+        {
+            if (waiter.Under is { } ceiling && work.Ceiling.IsUnder(ceiling))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Whether someone before <paramref name="waiter"/> waits, this pass, for room under one of its ceilings.</summary>
@@ -1618,6 +1690,11 @@ internal sealed class MemoryEngine
         _laidOut++;
         long promised = space.Promise;
         Promise(space.Work, promised);
+        if (space != waiter.Holder && !waiter.Gives)
+        {
+            waiter.HasCleared = true;
+        }
+
         Reply(waiter, new Answer(AnswerKind.LayOut, Space: space, Promised: promised));
         return true;
     }
@@ -1700,6 +1777,9 @@ internal sealed class MemoryEngine
 
         /// <summary>Whether it asks in order to give more back: first in the line.</summary>
         internal bool Gives { get; }
+
+        /// <summary>Whether it had another state laid out for what it asks: it has what that gave before those that did not.</summary>
+        internal bool HasCleared { get; set; }
 
         /// <summary>Its rank among those that came.</summary>
         internal long Arrival { get; }
