@@ -150,8 +150,14 @@ internal sealed partial class AggregationPartition
     /// </remarks>
     private void ForgetRare()
     {
-        AggregateSlot<long> slot = (AggregateSlot<long>)Slots[0];
+        // The table may have gone to disk while the lane waited for its turn: what it holds since is no more than it keeps.
         int groups = Known;
+        if (groups <= AggregationPlan.FrequentGroups)
+        {
+            return;
+        }
+
+        AggregateSlot<long> slot = (AggregateSlot<long>)Slots[0];
         ScratchBlock<long> counts = default;
         ScratchBlock<int> kept = default;
         try
@@ -190,9 +196,14 @@ internal sealed partial class AggregationPartition
         }
     }
 
-    /// <summary>The count at place <paramref name="rank"/> of <paramref name="counts"/>, the largest first; they are left in another order.</summary>
-    private static long RankedAt(Span<long> counts, int rank)
+    /// <summary>The count at place <paramref name="rank"/> of <paramref name="counts"/>, the largest first; 0 when there are no more than that. They are left in another order.</summary>
+    internal static long RankedAt(Span<long> counts, int rank)
     {
+        if (counts.Length <= rank)
+        {
+            return 0;
+        }
+
         // Most are of a few rows: counted by their value.
         Span<int> small = stackalloc int[256];
         small.Clear();
