@@ -35,6 +35,7 @@ A `VortexSession` holds what would otherwise be process-wide state, so a host de
 | option | default | what it governs |
 |---|---|---|
 | `SegmentCache` | the process's, `SegmentCache.Shared`, with no budget of its own: what the work leaves, given back above a floor when the work needs the room or no scan read it of late; none for a session with a `Keyring` | segments kept across scans, one budget for every file of the sessions that share it whose reads do I/O. A cache of 0 bytes keeps none |
+| `KeepDecompressedText` | false | whether the texts zstd compressed stay decompressed in the `SegmentCache` from the second question that reads them, a mapped file's too. A filter on a text asked again is about three times as fast, for several times the text's bytes in the file, of the memory the work leaves |
 | `MaxConcurrentReads` | 128 | reads in flight across every scan of every file of the session whose reads do I/O |
 | `MaxDegreeOfParallelism` | 0, the cores the process has: the machine's, or its container's. The sessions left at 0 share them | the cores the session's work computes on, all of it together: how many chunks a scan decodes and aggregates at once, how many threads a writer uses, and what they share when they run side by side |
 | `IndexCacheBytes` | 64 MiB | decoded index runs kept per open file, in blocks of the pool given back when the file is disposed |

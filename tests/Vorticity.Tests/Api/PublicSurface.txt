@@ -2934,6 +2934,7 @@ Vorticity:     property SynopsisCache SynopsisCache { get; set; }
 Vorticity:     property VortexExtensionRegistry Extensions { get; }
 Vorticity:     property VortexKeyring Keyring { get; set; }
 Vorticity:     property bool EncryptFiles { get; set; }
+Vorticity:     property bool KeepDecompressedText { get; set; }
 Vorticity:     property bool MapFiles { get; set; }
 Vorticity:     property bool RefusePlaintext { get; set; }
 Vorticity:     property int MappedFileCacheCount { get; set; }

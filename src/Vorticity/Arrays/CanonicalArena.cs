@@ -1846,6 +1846,15 @@ internal partial class CanonicalArena
             Span<byte> into, int origin);
     }
 
+    /// <summary>
+    /// Takes over one reference to <paramref name="owner"/>, whose bytes nodes of the arena view, until the arena is reset; false,
+    /// and nothing taken, when the arena takes no part in retention (<see cref="RetainingArena"/>).
+    /// </summary>
+    internal virtual bool TryHold(SegmentOwner owner) => false;
+
+    /// <summary>Whether <see cref="TryHold"/> takes what it is given.</summary>
+    internal virtual bool Holds => false;
+
     /// <summary>Drops what the arena kept of its first <paramref name="records"/> nodes beside the records, as it is reset.</summary>
     /// <param name="records">The nodes the arena held.</param>
     private protected virtual void Forget(int records)

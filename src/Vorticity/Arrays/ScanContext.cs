@@ -195,6 +195,12 @@ internal sealed class ScanContext : IDisposable
     /// <exception cref="InvalidOperationException">The context was built detached from a file.</exception>
     public VortexFile File => _file ?? ThrowDetached();
 
+    /// <summary>
+    /// The cache that keeps the texts decompressed of the file's segments (<see cref="VortexFile.Texts"/>), for an arena that can
+    /// hold what it is lent; null when there is none.
+    /// </summary>
+    internal SegmentCache? Texts => _file?.Texts is { } texts && Canonical.Holds ? texts : null;
+
     /// <summary>Read-time policy for this scan.</summary>
     public VortexReadOptions Options { get; private set; }
 

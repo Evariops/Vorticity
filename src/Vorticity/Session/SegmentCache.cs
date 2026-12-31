@@ -285,10 +285,19 @@ public sealed class SegmentCache : IHeldMemory
 
         // The cache's own copy: memory it keeps, given back in the order the caches let go of theirs.
         BlockOwner? copy = view ? Copy(buffer, MemoryAccount.Kept) : null;
+        Keep(source, new Place(offset, length), owner, buffer, copy, mapped, isAscii: false);
+    }
+
+    /// <summary>
+    /// Keeps at <paramref name="place"/> a reference to <paramref name="owner"/>, whose <paramref name="buffer"/> it is, or
+    /// <paramref name="copy"/> in its stead, which is the cache's from then on; nothing when one is kept there already.
+    /// </summary>
+    private void Keep(object source, Place place, SegmentOwner owner, VortexBuffer buffer, BlockOwner? copy, bool mapped, bool isAscii)
+    {
+        int length = place.Length;
         List<SegmentOwner>? evicted = null;
         lock (_gate)
         {
-            Place place = new Place(offset, length);
             if (!_tables.TryGetValue(source, out SourceTable? table) || !table.Entries.ContainsKey(place))
             {
                 while (_size + length > CapacityBytes && _oldest is { } last)
@@ -326,7 +335,7 @@ public sealed class SegmentCache : IHeldMemory
 
                 copy?.Release();
                 copy = null;
-                Entry entry = new Entry(source, place, table, handle) { Turn = _turn, Mapped = mapped };
+                Entry entry = new Entry(source, place, table, handle) { Turn = _turn, Mapped = mapped, IsAscii = isAscii };
                 table.Entries[place] = entry;
                 LinkNewest(entry);
                 if (_sources.TryGetValue(source, out Entry? head))
@@ -352,6 +361,61 @@ public sealed class SegmentCache : IHeldMemory
             }
         }
     }
+
+    /// <summary>The bits of the places remembered as decompressed once (<see cref="IsAgain"/>).</summary>
+    private const int SeenBits = 14;
+
+    // A mark of each place whose text was decompressed and not kept, by its hash; made at the first.
+    private int[]? _seen;
+    private long _textsServed;
+
+    /// <summary>The texts served that were decompressed before.</summary>
+    internal long TextsServed => Atomic.Read(ref _textsServed);
+
+    /// <summary>
+    /// The text decompressed at <paramref name="place"/> of <paramref name="source"/>, its owner retained for the caller, and whether
+    /// it is of ASCII alone.
+    /// </summary>
+    internal bool TryGetText(object source, in Place place, out SegmentOwner owner, out bool isAscii)
+    {
+        if (_tables.TryGetValue(source, out SourceTable? table) && table.Entries.TryGetValue(place, out Entry? entry) && entry.Handle.TryRetain())
+        {
+            Touch(entry);
+            Atomic.Increment(ref _textsServed);
+            owner = entry.Handle;
+            isAscii = entry.IsAscii;
+            return true;
+        }
+
+        owner = null!;
+        isAscii = false;
+        return false;
+    }
+
+    /// <summary>
+    /// Whether the text at <paramref name="place"/> of <paramref name="source"/>, which was not kept, was decompressed before as far as
+    /// the cache remembers: it is then worth keeping. A question asked once would push out what others ask again.
+    /// </summary>
+    internal bool IsAgain(object source, in Place place)
+    {
+        if (place.Length > CapacityBytes || Passing)
+        {
+            return false;
+        }
+
+        int[] seen = Volatile.Read(ref _seen) ?? (Interlocked.CompareExchange(ref _seen, new int[1 << SeenBits], null) ?? _seen);
+
+        // Another place may have the mark's: the text is then kept a question early, or late.
+        int hash = HashCode.Combine(source, place) | 1;
+        ref int mark = ref seen[(uint)hash >> (32 - SeenBits)];
+        bool isAgain = Volatile.Read(ref mark) == hash;
+        Volatile.Write(ref mark, hash);
+        return isAgain;
+    }
+
+    /// <summary>Keeps the text decompressed at <paramref name="place"/>, the whole of <paramref name="text"/>, by a reference of the cache's own.</summary>
+    internal void AddText(object source, in Place place, BlockOwner text, bool isAscii) =>
+        Keep(source, place, text, text.Buffer, copy: null, mapped: false, isAscii);
 
     /// <summary>Drops every segment of <paramref name="source"/>, whose file is closing.</summary>
     internal void Evict(object source)
@@ -540,8 +604,11 @@ public sealed class SegmentCache : IHeldMemory
         entry.NextOfSource = null;
     }
 
-    /// <summary>Where a segment is in its source.</summary>
-    private readonly record struct Place(long Offset, int Length);
+    /// <summary>
+    /// Where a segment is in its source; with a <paramref name="Node"/>, the text of <paramref name="Length"/> bytes that the
+    /// <paramref name="Frames"/> frames of a node of its array hold, from <paramref name="Frame"/> on, decompressed.
+    /// </summary>
+    internal readonly record struct Place(long Offset, int Length, int Node = -1, int Frame = 0, int Frames = 0);
 
     /// <summary>The scope of <see cref="Pass"/>, which gives the flow back what it kept before.</summary>
     internal readonly struct PassingScope(bool was) : IDisposable
@@ -586,6 +653,9 @@ public sealed class SegmentCache : IHeldMemory
         internal Entry? NextOfSource { get; set; }
 
         internal Entry? PreviousOfSource { get; set; }
+
+        /// <summary>Whether a text decompressed was seen to be of ASCII alone.</summary>
+        internal bool IsAscii { get; init; }
 
         /// <summary>Whether a hit used the entry since an eviction last passed it, which then passes it over once.</summary>
         internal bool Referenced { get; set; }

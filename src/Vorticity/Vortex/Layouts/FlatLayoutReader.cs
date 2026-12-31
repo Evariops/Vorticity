@@ -1501,6 +1501,8 @@ internal sealed class FlatLayoutReader : LayoutReader
             context.Decode.LoadBlob(segment);
         }
 
+        // The blob's own for as long as it is kept: a node is read of the arena that holds it, whichever was loaded since.
+        context.Nodes.SegmentAt = node.Bufferless ? -1 : (long)SpecOf(in node, 0).Offset;
         context.RememberBlob(node.Index, segment);
         return context.Nodes.Root;
     }
