@@ -1,3 +1,4 @@
+using System;
 using System.Threading;
 using Vorticity.Execution;
 
@@ -72,6 +73,23 @@ internal class MemoryCeiling
 
     /// <summary>What <paramref name="bytes"/> more lack to fit under it; none or less when they do.</summary>
     internal long Lack(long bytes, bool laysOut) => Taken + bytes + (laysOut ? 0 : Spare) - Limit;
+
+    /// <summary>Counts bytes taken, or given back when they are negative, under it and those above: under the engine's lock.</summary>
+    /// <param name="taken">What the works hold more.</param>
+    /// <param name="isFixed">Of those, what cannot go to disk.</param>
+    /// <param name="promised">What the states being laid out will give back more.</param>
+    /// <param name="leaving">What the pages being written will.</param>
+    internal void Count(long taken = 0, long isFixed = 0, long promised = 0, long leaving = 0)
+    {
+        for (MemoryCeiling? ceiling = this; ceiling is not null; ceiling = ceiling.Parent)
+        {
+            ceiling.Taken += taken;
+            ceiling.Peak = Math.Max(ceiling.Peak, ceiling.Taken);
+            ceiling.Fixed += isFixed;
+            ceiling.Promised += promised;
+            ceiling.Leaving += leaving;
+        }
+    }
 
     /// <summary>Whether this ceiling is <paramref name="other"/>, or under it.</summary>
     internal bool IsUnder(MemoryCeiling other)

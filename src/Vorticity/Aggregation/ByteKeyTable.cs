@@ -189,12 +189,6 @@ internal sealed class ByteKeyTable
     internal void FindAtHome(ReadOnlySpan<ulong> hashes, BytesBlock keys, int first, ReadOnlySpan<ulong> validity, Span<int> numbers)
     {
         numbers = numbers[..hashes.Length];
-        if (Count == 0)
-        {
-            numbers.Fill(-1);
-            return;
-        }
-
         Places(hashes, numbers);
         for (int i = 0; i < numbers.Length; i++)
         {
@@ -211,6 +205,13 @@ internal sealed class ByteKeyTable
     /// </summary>
     private void Places(ReadOnlySpan<ulong> hashes, Span<int> places)
     {
+        if (Count == 0 || _slots.Length == 0)
+        {
+            // No slot yet, though a number may be out: a null's (AddDetached).
+            places[..hashes.Length].Clear();
+            return;
+        }
+
         Span<Slot> slots = _slots.AsSpan();
         int mask = slots.Length - 1;
         int last = slots.Length - Vector256<ulong>.Count;
@@ -274,12 +275,6 @@ internal sealed class ByteKeyTable
     internal void FindAtHome(ReadOnlySpan<ulong> hashes, BytesBlock keys, ReadOnlySpan<int> rows, Span<int> numbers)
     {
         numbers = numbers[..hashes.Length];
-        if (Count == 0)
-        {
-            numbers.Fill(-1);
-            return;
-        }
-
         Places(hashes, numbers);
         for (int i = 0; i < numbers.Length; i++)
         {
@@ -343,7 +338,7 @@ internal sealed class ByteKeyTable
                 }
             }
 
-            if (_seed != 0 || Count == 0)
+            if (_seed != 0)
             {
                 found.Clear();
             }

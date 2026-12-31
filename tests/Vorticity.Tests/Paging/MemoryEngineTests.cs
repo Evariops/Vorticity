@@ -204,6 +204,26 @@ public sealed class MemoryEngineTests : IDisposable
     }
 
     /// <summary>
+    /// Past half of the memory, a younger work's state waits for an older one's lanes to end; not when none of them computes: the
+    /// older work may be waiting for the younger, whose question is a part of its own.
+    /// </summary>
+    [Fact]
+    public async Task A_younger_work_is_held_back_by_no_work_that_only_waits()
+    {
+        MemoryEngine engine = new MemoryEngine(65 * Page, Page);
+        using Work older = engine.Begin(new PageFileOptions(_directory));
+        using Work younger = engine.Begin(new PageFileOptions(_directory));
+        using Workspace holds = older.Open(new TotalsByKey.Nothing());
+        _ = await RentAsync(holds, 26);
+
+        using Workspace grows = younger.Open(new TotalsByKey.Nothing());
+        List<Block> pages = await RentAsync(grows, 30).WaitAsync(TimeSpan.FromSeconds(30), Token);
+
+        Assert.Equal(30, pages.Count);
+        Assert.Equal(0, engine.State.LaidOut);
+    }
+
+    /// <summary>
     /// A state that waited for room was laid out for another work's need: it needs nothing any more, and goes on, although a
     /// work that came before it in the line meanwhile still waits there.
     /// </summary>

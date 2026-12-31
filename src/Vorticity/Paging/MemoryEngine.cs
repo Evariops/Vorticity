@@ -557,63 +557,27 @@ internal sealed class MemoryEngine
         }
     }
 
-    private static void Take(Work work, long bytes)
+    private static void Take(Work work, long bytes, bool isFixed = false)
     {
         work.Taken += bytes;
-        for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
-        {
-            ceiling.Taken += bytes;
-            ceiling.Peak = Math.Max(ceiling.Peak, ceiling.Taken);
-        }
-
         work.Peak = Math.Max(work.Peak, work.Taken);
+        work.Ceiling.Count(taken: bytes, isFixed: isFixed ? bytes : 0);
     }
 
     /// <summary>A room takes <paramref name="bytes"/>, which count as what cannot go to disk too.</summary>
     private static void Take(Room room, long bytes)
     {
-        Take(room.Work, bytes);
         room.Held += bytes;
-        for (MemoryCeiling? ceiling = room.Work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
-        {
-            ceiling.Fixed += bytes;
-        }
+        Take(room.Work, bytes, isFixed: true);
     }
 
-    private static void LetGo(Room room, long bytes)
-    {
-        Leave(room.Work, bytes);
-        room.Held -= bytes;
-        for (MemoryCeiling? ceiling = room.Work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
-        {
-            ceiling.Fixed -= bytes;
-        }
-    }
+    private static void LetGo(Room room, long bytes) => Take(room, -bytes);
 
-    private static void Leave(Work work, long bytes)
-    {
-        work.Taken -= bytes;
-        for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
-        {
-            ceiling.Taken -= bytes;
-        }
-    }
+    private static void Leave(Work work, long bytes) => Take(work, -bytes);
 
-    private static void Promise(Work work, long bytes)
-    {
-        for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
-        {
-            ceiling.Promised += bytes;
-        }
-    }
+    private static void Promise(Work work, long bytes) => work.Ceiling.Count(promised: bytes);
 
-    private static void Depart(Work work, long bytes)
-    {
-        for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
-        {
-            ceiling.Leaving += bytes;
-        }
-    }
+    private static void Depart(Work work, long bytes) => work.Ceiling.Count(leaving: bytes);
 
     /// <summary>Whether anyone lacks room under a ceiling <paramref name="work"/> is under.</summary>
     private static bool IsBusy(Work work)
@@ -1169,7 +1133,8 @@ internal sealed class MemoryEngine
     /// a memory past what each work is sure of is for the oldest first. The oldest may take all of it, the next half of it,
     /// the one after a quarter, each of what is left of the whole memory. The younger ones' lanes go to the older meanwhile,
     /// which end the sooner; all of them growing at once would each go to disk before the end. Not a state of a few pages, whose
-    /// lane has as much in batches that it gives back once they are folded; nor when none of the others goes on.
+    /// lane has as much in batches that it gives back once they are folded; nor when no lane of the others computes: an older
+    /// work may wait for the end of this one, whose question is a part of its own.
     /// </summary>
     private bool IsHeldBack(Workspace space, long bytes)
     {
@@ -1197,7 +1162,7 @@ internal sealed class MemoryEngine
                 older += !other.IsAtCaller && other.Ceiling.IsUnder(ceiling) ? 1 : 0;
             }
 
-            if (older > 0 && ceiling.Taken + bytes > (ceiling.Limit / 2) + ((ceiling.Limit / 2) >> Math.Min(older, 62)) && AnyGivesBack(ceiling, space))
+            if (older > 0 && ceiling.Taken + bytes > (ceiling.Limit / 2) + ((ceiling.Limit / 2) >> Math.Min(older, 62)) && AnyGivesBack(ceiling, space, oneDay: false))
             {
                 return true;
             }
@@ -1234,9 +1199,9 @@ internal sealed class MemoryEngine
 
     /// <summary>
     /// Whether anything held under <paramref name="ceiling"/> beside <paramref name="asker"/> comes back without this one's
-    /// help: what any lane holds that goes on, once what else it waits for is there.
+    /// help: what any lane holds that goes on, <paramref name="oneDay"/> or now (<see cref="GoesOn(MemoryHolder, MemoryHolder, bool)"/>).
     /// </summary>
-    private bool AnyGivesBack(MemoryCeiling ceiling, MemoryHolder asker)
+    private bool AnyGivesBack(MemoryCeiling ceiling, MemoryHolder asker, bool oneDay = true)
     {
         foreach (Work work in CollectionsMarshal.AsSpan(_works))
         {
@@ -1247,7 +1212,7 @@ internal sealed class MemoryEngine
 
             foreach (Room room in CollectionsMarshal.AsSpan(work.Rooms))
             {
-                if (room != asker && room.Held > 0 && !room.IsKept && GoesOn(room, asker, oneDay: true))
+                if (room != asker && room.Held > 0 && !room.IsKept && GoesOn(room, asker, oneDay))
                 {
                     return true;
                 }
@@ -1255,7 +1220,7 @@ internal sealed class MemoryEngine
 
             foreach (Workspace space in CollectionsMarshal.AsSpan(work.Spaces))
             {
-                if (space != asker && space.Present > 0 && GoesOn(space, asker, oneDay: true))
+                if (space != asker && space.Present > 0 && GoesOn(space, asker, oneDay))
                 {
                     return true;
                 }

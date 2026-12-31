@@ -43,6 +43,23 @@ public sealed class ByteKeyArenaTests
         }
     }
 
+    /// <summary>A table whose one number is a null's has no slot: the first keys looked up there many at a time are new.</summary>
+    [Fact]
+    public void TheFirstKeysFoundManyAtATimeMayComeAfterANull()
+    {
+        ByteKeyTable from = new ByteKeyTable();
+        Assert.Equal(0, from.GetOrAdd("one"u8, out _));
+        Assert.Equal(1, from.GetOrAdd("two"u8, out _));
+        ByteKeyTable table = new ByteKeyTable();
+        Assert.Equal(0, table.AddDetached());
+
+        int[] numbers = new int[2];
+        table.GetOrAddMany(from, [1, 0], numbers);
+
+        Assert.Equal([1, 2], numbers);
+        Assert.True(table.KeyOf(2).SequenceEqual("one"u8));
+    }
+
     /// <summary>
     /// The keys of a table found in another many at a time get the numbers one at a time gives them: into an empty table,
     /// into one that holds half of them, and into one that took a seed; keys that share a whole hash, three by three, each
