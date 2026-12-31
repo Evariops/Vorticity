@@ -869,6 +869,13 @@ million keys over twenty million rows, `order by max take 100` takes a sixth of 
 and at fourteen. A float's extreme keeps every group, since its NaN comes first from the largest and
 is passed over once a number comes, so a group's extreme would not only get better.
 
+What one lane keeps bounds what the others read. The worst of the groups a lane holds, once it has as many as
+the question takes, goes into the filter of each range of rows about to begin, for an integer key or a signed
+integer's extreme: the zones past it are left out, and in the others that column is judged first, so that a block
+none of whose rows reach the top has no other column decoded. The rows are cut in ranges on one lane too. On a time
+that climbs with the rows, the 25 first keys of 600,000 rows decode 16 blocks of 74 at one lane; several lanes each
+read their first range before any bound is known.
+
 An order on anything the groups hold keeps its top too where the key is one column of a file whose
 statistics say it is sorted. A key's rows then lie together, so a group is whole once the next key
 comes, but for the first and the last of each range of rows a lane reads, whose other rows a

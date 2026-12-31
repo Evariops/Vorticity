@@ -11,7 +11,9 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Expressions;
 using Vorticity.Paging;
+using Vorticity.Types;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -383,6 +385,9 @@ internal abstract class GroupKeys
     /// </summary>
     internal virtual bool Narrow(
         CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, int frontier, bool descending, Span<ulong> narrowed) => false;
+
+    /// <summary>The key of <paramref name="group"/> as a filter compares it: of one column of integers; null for any other, and for the null's group.</summary>
+    internal virtual FilterLiteral? LiteralOf(int group) => null;
 
     /// <summary>
     /// Whether the groups are numbered by the key's value, in a table the statistics bound: such a key
@@ -981,6 +986,10 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     /// group per run or per code, and the floats, whose NaN and zeros an order places apart from
     /// their values, are left whole.
     /// </summary>
+    internal override FilterLiteral? LiteralOf(int group) =>
+        !Integers || group == _null || _shape.Kind != StorageKind.Primitive ? null
+        : _shape.PType.IsUnsignedInteger() ? FilterLiteral.From(unchecked((ulong)Integer(_keys[group]))) : FilterLiteral.From(Integer(_keys[group]));
+
     internal override bool Narrow(
         CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, int frontier, bool descending, Span<ulong> narrowed)
     {

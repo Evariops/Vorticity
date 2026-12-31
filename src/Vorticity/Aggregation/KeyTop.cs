@@ -6,6 +6,7 @@ using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Execution;
+using Vorticity.Expressions;
 using Vorticity.Types;
 
 namespace Vorticity.Aggregating;
@@ -57,6 +58,10 @@ internal sealed class KeyTop
     // The tightest edge a lane's trim has set (TopEdge), or the ranking of its closed groups, long.MaxValue before any: a key
     // no row passes, nor group.
     private long _sharedEdge = long.MaxValue;
+
+    // The value past which no row changes the top, the tightest any lane's trim has set, for the reads about to start.
+    private readonly Lock _gate = new Lock();
+    private FilterLiteral? _bound;
 
     // Whether the order is a column's largest value, from the largest, or its smallest, from the smallest.
     private readonly bool _extreme;
@@ -315,6 +320,12 @@ internal sealed class KeyTop
                 {
                     Tighten(edge);
                 }
+
+                if (keptCount == _keep)
+                {
+                    BoundBy(_narrows ? keys.LiteralOf(worst) : partition.TopEdge is long value ? FilterLiteral.From(Descending ? ~value : value) : null);
+                }
+
                 Span<int> kept = best.AsSpan(0, keptCount);
                 kept.Sort();
                 partition.Keep(kept);
@@ -440,6 +451,53 @@ internal sealed class KeyTop
         finally
         {
             order?.Release();
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="filter"/> with the rows left out that change nothing of the top: their key, or the value it ranks by, lies past
+    /// the worst of the <c>k</c> best some lane holds. A read about to start takes it: its zones, then its rows, are judged on that
+    /// column before the others are read. The filter itself while no lane holds <c>k</c> groups.
+    /// </summary>
+    internal VortexExpr? Bounded(VortexExpr? filter)
+    {
+        FilterLiteral? bound;
+        lock (_gate)
+        {
+            bound = _bound;
+        }
+
+        if (bound is not { } edge)
+        {
+            return filter;
+        }
+
+        VortexExpr reaches = new ComparisonExpr(BoundColumn!, Descending ? ComparisonOp.GreaterOrEqual : ComparisonOp.LessOrEqual, edge);
+        return filter is null ? reaches : Expr.And(filter, reaches);
+    }
+
+    /// <summary>The column the top bounds the rows by: its key, or the integer it ranks by; null when it is no column of the source.</summary>
+    private FieldExpr? BoundColumn =>
+        _narrows ? _query.Plan.Keys[0].Field as ColumnFieldExpr
+        : _extreme && _query.Plan.Aggregates[0].Input is { PType: PType.I8 or PType.I16 or PType.I32 or PType.I64 } input ? input.Field as ColumnFieldExpr
+        : null;
+
+    /// <summary>Whether a read cut in ranges gains by those before it (<see cref="Bounded"/>).</summary>
+    internal bool Bounds => BoundColumn is not null;
+
+    private void BoundBy(FilterLiteral? edge)
+    {
+        if (edge is not { } bound || !Bounds)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            bool isTighter = _bound is not { } held
+                || (bound.Kind == FilterLiteralKind.Unsigned ? bound.UnsignedValue.CompareTo(held.UnsignedValue) : bound.SignedValue.CompareTo(held.SignedValue)) is var order
+                && (Descending ? order > 0 : order < 0);
+            _bound = isTighter ? bound : _bound;
         }
     }
 
