@@ -91,6 +91,7 @@ internal sealed partial class AggregationPartition
     private bool TryHoldIn(HeldTables held, in Step step)
     {
         _writer ??= new PacketWriter(this);
+        _writer.Flush(in step);
         try
         {
             if (held.Packets.Runs is null)
@@ -439,7 +440,7 @@ internal sealed partial class AggregationPartition
             table.Keys = Keys!.ForRun(runs, packet, table._arrays);
         }
 
-        table._depth = of.ByValue || of.Part >= 0 ? 0 : of.Depth + of.Bits;
+        table._depth = DepthUnder(of);
         table._counts = counts;
         if (counts)
         {
@@ -450,6 +451,38 @@ internal sealed partial class AggregationPartition
         }
 
         return table;
+    }
+
+    private static int DepthUnder(Packets of) => of.ByValue || of.Part >= 0 ? 0 : of.Depth + of.Bits;
+
+    /// <summary>
+    /// Empties the table, which its reader read whole, for another packet of <paramref name="of"/>: its blocks serve it, and no
+    /// object is made. False when it went to pages meanwhile, or when what it was is not what the packet asks for: runs of values
+    /// each number their own, and a slot that counted its distinct values holds none any more.
+    /// </summary>
+    internal bool TryTurnTo(Packets of)
+    {
+        if (_space is not { } space || _disposed || of.Runs is not null || Keys is not { NumberedByValue: false } || !space.TryHold())
+        {
+            return false;
+        }
+
+        try
+        {
+            if (_isLaidOut || _counts || Top is not null)
+            {
+                return false;
+            }
+
+            (_isRead, _rest) = (false, default);
+            Keep([], carry: false);
+            _depth = DepthUnder(of);
+            return true;
+        }
+        finally
+        {
+            space.EndHold();
+        }
     }
 
     /// <summary>An empty table that cuts share <paramref name="share"/> of the values of <paramref name="of"/> again.</summary>

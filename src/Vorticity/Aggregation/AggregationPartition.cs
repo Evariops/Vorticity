@@ -508,6 +508,7 @@ internal sealed partial class AggregationPartition : ISpillable, IDisposable
             if (Known == 0)
             {
                 // No group has a state: the keys met are met again.
+                _writer?.Flush(in step);
                 ReturnTables();
                 Renew();
                 return true;

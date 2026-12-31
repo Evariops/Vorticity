@@ -201,6 +201,21 @@ internal sealed class PassPackets(Work work)
         }
     }
 
+    /// <summary>The packets, settled now if they were not, for tables that go there each time they outgrow a cache: as many as make each fit in one.</summary>
+    internal Packets TakeMany(AggregationPartition table)
+    {
+        lock (_gate)
+        {
+            return _settled ??= table.CountsByValue ? ByValue(table.Keys is null) : new Packets(work, ManyBits, part: table.Keys!.WidestPart(ValuesPerPacket << ManyBits));
+        }
+    }
+
+    // 128 packets: each of a table's chunks is a few KiB then, and a packet of ten million groups eighty thousand of them.
+    private const int ManyBits = 7;
+
+    /// <summary>The values of a column for each packet, at least, among the first groups of a table, for the packets to be cut by it.</summary>
+    private const int ValuesPerPacket = 64;
+
     /// <summary>Settles <paramref name="packets"/>, when none were.</summary>
     internal Packets Settle(Packets packets)
     {
@@ -266,12 +281,16 @@ internal sealed class PacketWriter(AggregationPartition table)
     // A chunk aims at one in this many of a page, which is what the end of a page may waste.
     private const int ChunksPerPage = 16;
 
-    private readonly ChunkPager _pager = new ChunkPager(fills: true);
+    private readonly ChunkPager _whole = new ChunkPager(fills: true);
     private readonly int[] _chosen = new int[MostGroups];
     private Packets? _into;
 
     // The queue a chunk no page holds goes to, for as long as it does.
     private Spool? _large;
+
+    // A block of each packet the table keeps open from one layout to the next (Keeps), and the packets they are of.
+    private ChunkPager?[]? _open;
+    private Packets? _openOf;
 
     // Where the layout is: the packet, the group to look at next; the groups by packet, and where each packet's end: those of a
     // window, up to where they go, or all of them (TryPlace).
@@ -279,6 +298,7 @@ internal sealed class PacketWriter(AggregationPartition table)
     private int _next;
     private Block _placed;
     private ScratchBlock<int> _window;
+    private ScratchBlock<ushort> _packets;
     private int _windowEnd;
     private int[]? _ends;
 
@@ -299,6 +319,34 @@ internal sealed class PacketWriter(AggregationPartition table)
     private bool _fresh;
     private long[]? _cursors;
 
+    /// <summary>
+    /// Whether the next layouts leave what they wrote last of each packet in a block of the table's, to go on filling it: for a
+    /// table that goes to its packets time and again, which would leave them blocks of a few KiB each.
+    /// </summary>
+    internal bool Keeps { get; set; }
+
+    /// <summary>What a packet's block is of a page: those of 128 packets are eight pages, what a lane is worth.</summary>
+    private const int BlocksPerPage = 16;
+
+    /// <summary>Where the packet is written.</summary>
+    private ChunkPager Pager => _open is null ? _whole : _open[_packet] ??= new ChunkPager(fills: true, table.Work!.PageBytes / BlocksPerPage);
+
+    /// <summary>The blocks kept open go to their packets, and none is any more.</summary>
+    internal void Flush(in Step step)
+    {
+        for (int packet = 0; packet < (_open?.Length ?? 0); packet++)
+        {
+            if (_open![packet] is { } pager)
+            {
+                pager.Flush(in step, _openOf!.PagesOf(packet));
+                pager.LetGo(in step);
+            }
+        }
+
+        _open = null;
+        _openOf = null;
+    }
+
     /// <summary>Whether a layout stopped halfway.</summary>
     internal bool IsUnderWay => _into is not null;
 
@@ -315,11 +363,10 @@ internal sealed class PacketWriter(AggregationPartition table)
 
         while (true)
         {
-            if (_pager.HasAside)
+            if (_packet < _into!.Count && Pager is { HasAside: true } waits)
             {
-                bool isLarge = ChunkPager.IsLarge(_pager.Buffer.Length, step.Space.Work.PageBytes);
-                Spool queue = isLarge ? _large ??= _into!.NewLarge(_packet) : _into!.PagesOf(_packet);
-                if (!_pager.TryCopyAside(in step, queue))
+                Spool queue = waits.IsLarge(in step) ? _large ??= _into.NewLarge(_packet) : _into.PagesOf(_packet);
+                if (!waits.TryCopyAside(in step, queue))
                 {
                     return false;
                 }
@@ -327,7 +374,7 @@ internal sealed class PacketWriter(AggregationPartition table)
                 _large = null;
             }
 
-            while (_packet < _into!.Count && _taken is { } taken && taken[_packet])
+            while (_packet < _into.Count && _taken is { } taken && taken[_packet])
             {
                 _packet++;
             }
@@ -344,16 +391,22 @@ internal sealed class PacketWriter(AggregationPartition table)
                 return true;
             }
 
-            if (!_pager.TryBegin(in step))
+            if (_open is not null && _ends is not null && HasNone())
+            {
+                _packet++;
+                continue;
+            }
+
+            if (!Pager.TryBegin(in step))
             {
                 return false;
             }
 
             if (!NextChunk(in step))
             {
-                if (_pager.HasPage)
+                if (_open is null && _whole.HasPage)
                 {
-                    _pager.Flush(in step, _into.PagesOf(_packet));
+                    _whole.Flush(in step, _into.PagesOf(_packet));
                 }
 
                 _packet++;
@@ -364,8 +417,22 @@ internal sealed class PacketWriter(AggregationPartition table)
         }
     }
 
+    /// <summary>Whether the window has no group of the packet, which then needs no block.</summary>
+    private bool HasNone() => _group < 0 && _next == 0 && _written == _held && _ends![_packet] == (_packet == 0 ? 0 : _ends[_packet - 1]);
+
     private void Begin(in Step step, Packets into)
     {
+        if (_openOf is not null && _openOf != into)
+        {
+            Flush(in step);
+        }
+
+        if (Keeps && _open is null)
+        {
+            _open = new ChunkPager?[into.Count];
+            _openOf = into;
+        }
+
         _into = into;
         _packet = 0;
         _next = 0;
@@ -398,7 +465,8 @@ internal sealed class PacketWriter(AggregationPartition table)
         int from = _windowEnd;
         _windowEnd = Math.Min(CountOf(_met, table.Known), from + _pageGroups);
         Scratch.Grow(ref _window, _windowEnd - from);
-        _ends = Place(_into!, from, _windowEnd, _window.AsSpan(0, _windowEnd - from));
+        Scratch.Grow(ref _packets, _windowEnd - from);
+        _ends = Place(_into!, from, _window.AsSpan(0, _windowEnd - from), _packets.AsSpan(0, _windowEnd - from));
         _packet = 0;
         _next = 0;
     }
@@ -422,9 +490,15 @@ internal sealed class PacketWriter(AggregationPartition table)
 
     private void End(in Step step)
     {
-        _pager.LetGo(in step);
+        _whole.LetGo(in step);
+        if (!Keeps)
+        {
+            Flush(in step);
+        }
+
         step.Return(ref _placed);
         Scratch.Return(ref _window);
+        Scratch.Return(ref _packets);
         Blocks.Return(_met);
         _met = default;
         _ends = null;
@@ -444,32 +518,36 @@ internal sealed class PacketWriter(AggregationPartition table)
             return true;
         }
 
-        if (!step.TryRent(count * sizeof(int), out _placed))
+        // The packet of each group beside the list, for as long as it is made.
+        if (!step.TryRent(count * sizeof(int), out _placed) || !step.TryRent(count * sizeof(ushort), out Block packets))
         {
+            step.Return(ref _placed);
             return false;
         }
 
-        _ends = Place(into, 0, count, MemoryMarshal.Cast<byte, int>(step.Span(_placed)));
+        _ends = Place(into, 0, MemoryMarshal.Cast<byte, int>(step.Span(_placed)), MemoryMarshal.Cast<byte, ushort>(step.Span(packets)));
+        step.Return(ref packets);
         return true;
     }
 
     /// <summary>
-    /// Puts the groups from the one at <paramref name="first"/> to the one at <paramref name="until"/> in
-    /// <paramref name="placed"/>, packet after packet: where each packet's end.
+    /// Puts as many groups as <paramref name="placed"/> holds, from the one at <paramref name="first"/> on, there, packet after
+    /// packet: where each packet's end. <paramref name="packets"/> is told the packet of each.
     /// </summary>
-    private int[] Place(Packets into, int first, int until, Span<int> placed)
+    private int[] Place(Packets into, int first, Span<int> placed, Span<ushort> packets)
     {
         ReadOnlySpan<int> met = _met.IsDefault ? default : _met.AsSpan();
         int[] ends = new int[into.Count];
         Span<int> numbers = stackalloc int[GroupKeys.HashedAtOnce];
-        Span<int> packets = stackalloc int[GroupKeys.HashedAtOnce];
-        for (int from = first; from < until; from += GroupKeys.HashedAtOnce)
+        Span<int> some = stackalloc int[GroupKeys.HashedAtOnce];
+        for (int from = 0; from < placed.Length; from += GroupKeys.HashedAtOnce)
         {
-            ReadOnlySpan<int> groups = GroupsFrom(from, until, met, numbers);
-            table.Keys!.PacketsOf(groups, into, packets);
-            foreach (int packet in packets[..groups.Length])
+            ReadOnlySpan<int> groups = GroupsFrom(first + from, first + placed.Length, met, numbers);
+            table.Keys!.PacketsOf(groups, into, some);
+            for (int i = 0; i < groups.Length; i++)
             {
-                ends[packet]++;
+                packets[from + i] = (ushort)some[i];
+                ends[some[i]]++;
             }
         }
 
@@ -480,14 +558,9 @@ internal sealed class PacketWriter(AggregationPartition table)
             (ends[packet], start) = (start, start + ends[packet]);
         }
 
-        for (int from = first; from < until; from += GroupKeys.HashedAtOnce)
+        for (int i = 0; i < placed.Length; i++)
         {
-            ReadOnlySpan<int> groups = GroupsFrom(from, until, met, numbers);
-            table.Keys!.PacketsOf(groups, into, packets);
-            for (int i = 0; i < groups.Length; i++)
-            {
-                placed[ends[packets[i]]++] = groups[i];
-            }
+            placed[ends[packets[i]]++] = met.IsEmpty ? first + i : met[first + i];
         }
 
         return ends;
@@ -547,7 +620,8 @@ internal sealed class PacketWriter(AggregationPartition table)
         }
 
         ReadOnlySpan<int> groups = _chosen.AsSpan(_written, Math.Min(_aim, _held - _written));
-        int light = table.FirstHeavy(groups, step.Space.Work.PageBytes / ChunksPerPage);
+        int target = step.Space.Work.PageBytes / (_open is null ? ChunksPerPage : 2 * BlocksPerPage);
+        int light = table.FirstHeavy(groups, target);
         if (light == 0)
         {
             // A group of many distinct values goes alone, a chunk of them after the other.
@@ -559,9 +633,9 @@ internal sealed class PacketWriter(AggregationPartition table)
 
         groups = groups[..light];
         _written += light;
-        table.WriteChunk(groups, _pager.Buffer);
+        table.WriteChunk(groups, Pager.Buffer);
         int length = EndChunk(in step, groups.Length);
-        _aim = (int)Math.Clamp((long)groups.Length * (step.Space.Work.PageBytes / ChunksPerPage) / Math.Max(1, length), 1, MostGroups);
+        _aim = (int)Math.Clamp((long)groups.Length * target / Math.Max(1, length), 1, MostGroups);
         return true;
     }
 
@@ -601,7 +675,7 @@ internal sealed class PacketWriter(AggregationPartition table)
     private void WriteSome(in Step step, HashShare share)
     {
         bool states = _fresh && (_into!.ByValue ? _packet == 0 && table.Held is not { StatesTaken: true } : true);
-        if (!table.WriteSome(_group, _pager.Buffer, share, states, step.Space.Work.PageBytes / 2, _cursors!))
+        if (!table.WriteSome(_group, Pager.Buffer, share, states, step.Space.Work.PageBytes / 2, _cursors!))
         {
             _group = -1;
         }
@@ -638,7 +712,7 @@ internal sealed class PacketWriter(AggregationPartition table)
     /// <summary>The chunk is written: in the page, or aside when that has no room for it. Its length.</summary>
     private int EndChunk(in Step step, int groups)
     {
-        int length = _pager.End(in step, _into!.PagesOf(_packet), groups);
+        int length = Pager.End(in step, _into!.PagesOf(_packet), groups);
         _into.Laid(groups, length);
         return length;
     }

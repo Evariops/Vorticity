@@ -282,24 +282,32 @@ internal sealed class PacketParts : ResultParts
         return 0;
     }
 
-    /// <summary>The next table, merged; null when no packet is left to take.</summary>
-    private async ValueTask<AggregationPartition?> NextTableAsync(CancellationToken cancellationToken)
+    /// <summary>The next table, merged, <paramref name="spare"/> when it serves again; null when no packet is left to take.</summary>
+    private async ValueTask<AggregationPartition?> NextTableAsync(AggregationPartition? spare, CancellationToken cancellationToken)
     {
         while (true)
         {
-            Packets of;
+            Packets? of;
             int packet;
             lock (_gate)
             {
-                if (!_left.TryPop(out (Packets Of, int Packet) next))
-                {
-                    return null;
-                }
-
-                (of, packet) = next;
+                (of, packet) = _left.TryPop(out (Packets Of, int Packet) next) ? next : default;
             }
 
-            if (await MergeAsync(of, packet, cancellationToken).ConfigureAwait(false) is { } table)
+            AggregationPartition? again = spare;
+            spare = null;
+            if (of is null || again?.TryTurnTo(of) != true)
+            {
+                again?.Dispose();
+                again = null;
+            }
+
+            if (of is null)
+            {
+                return null;
+            }
+
+            if (await MergeAsync(of, packet, again ?? _kind.ForPacket(of, packet: packet), cancellationToken).ConfigureAwait(false) is { } table)
             {
                 return table;
             }
@@ -323,12 +331,11 @@ internal sealed class PacketParts : ResultParts
     }
 
     /// <summary>
-    /// Merges a packet into a table; null when it is empty, or when the engine had the table laid out meanwhile: what it was
+    /// Merges a packet into <paramref name="table"/>, empty, which is let go of but for the one returned; null when it is empty, or when the engine had the table laid out meanwhile: what it was
     /// cut in is then left to merge.
     /// </summary>
-    private async ValueTask<AggregationPartition?> MergeAsync(Packets of, int packet, CancellationToken cancellationToken)
+    private async ValueTask<AggregationPartition?> MergeAsync(Packets of, int packet, AggregationPartition table, CancellationToken cancellationToken)
     {
-        AggregationPartition table = _kind.ForPacket(of, packet: packet);
         AggregationPartition? merged = null;
         try
         {
@@ -510,6 +517,7 @@ internal sealed class PacketParts : ResultParts
         /// <summary>The next batch; null when no packet is left.</summary>
         internal async ValueTask<PartSlate?> NextAsync(CancellationToken cancellationToken, bool isAhead = false)
         {
+            AggregationPartition? spare = null;
             while (true)
             {
                 if (_rows is { } rows)
@@ -520,10 +528,16 @@ internal sealed class PacketParts : ResultParts
                     }
 
                     _rows = null;
-                    await rows.DisposeAsync().ConfigureAwait(false);
+                    spare = rows.TakeRead();
+                    if (spare is null)
+                    {
+                        await rows.DisposeAsync().ConfigureAwait(false);
+                    }
                 }
 
-                if (await parts.NextTableAsync(cancellationToken).ConfigureAwait(false) is not { } table)
+                AggregationPartition? again = spare;
+                spare = null;
+                if (await parts.NextTableAsync(again, cancellationToken).ConfigureAwait(false) is not { } table)
                 {
                     return null;
                 }

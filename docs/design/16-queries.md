@@ -1127,6 +1127,13 @@ What a packet is follows from the key and from what the groups hold:
 | any others | those whose key hashes there: the top bits of a hash seeded once per process, independently of the tables' own seeds |
 | few, with many distinct values to count | a share of the values of every group, by the values' hash |
 
+A key of hundreds of thousands of values or more goes to its packets as the rows come, on several lanes. Once a
+table is about to outgrow a core's cache, past 32 768 groups, and its rows say the key has many more, it is
+laid out in 128 packets and starts again empty: a row then costs what it does in a small table, where one
+table of all the lane's groups misses the caches at every row, and once more as the packets read it. The lane
+keeps a block of each packet open from one time to the next, eight pages in all. A group met again later has
+one entry more, so this stops while more than half of the budget is taken, or when anyone waits for memory.
+
 A pass that never lacked memory cuts as many packets as make about 32 768 groups or 8 MiB each, 512 at most,
 and one whose lanes went to disk on the way goes on with the ones it began. A packet that outgrows its memory
 is cut in sixteen again, by the next bits of the hash.

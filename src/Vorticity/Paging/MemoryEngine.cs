@@ -540,6 +540,20 @@ internal sealed class MemoryEngine
         return least;
     }
 
+    /// <summary>Whether half of each ceiling over <paramref name="work"/> is free, and nobody lacks room under any. Under the lock.</summary>
+    internal static bool HasPlenty(Work work)
+    {
+        for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
+        {
+            if (ceiling.IsBusy || ceiling.Taken > ceiling.Limit / 2)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static void Activate(Work work, int change)
     {
         for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)

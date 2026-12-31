@@ -86,7 +86,8 @@ public sealed partial class ShortTextKeysTests
         }
 
         // The same run read by a table of bytes, as a lane of bytes reads a lane of words' run.
-        BytesKeys bytes = new BytesKeys(Shape(), sorted: false);
+        ShortTextKeys bytes = Keys(["a value longer than twelve bytes"]);
+        Assert.False(bytes.Words);
         SpillReader asBytes = new SpillReader(run.Chunk);
         bytes.ReadKeys(ref asBytes, read);
         Func<int, string> asText = bytes.Reader<string>(0);
@@ -247,7 +248,7 @@ public sealed partial class ShortTextKeysTests
     {
         BytesKeys keys = new BytesKeys(Shape(), sorted: false);
         SpillBuffer run = Run(values);
-        SpillReader reader = new SpillReader(run.Chunk);
+        SpillReader reader = new SpillReader(run.Chunk[1..]);
         keys.ReadKeys(ref reader, new int[values.Length]);
         return keys;
     }
@@ -259,10 +260,11 @@ public sealed partial class ShortTextKeysTests
         keys.ReadKeys(ref reader, new int[values.Length]);
     }
 
-    /// <summary>A run of <paramref name="values"/>, as a table of bytes writes one: the null's place, then each key's hash and bytes.</summary>
+    /// <summary>A run of <paramref name="values"/>, as a lane whose table is one of bytes writes one: so, the null's place, then each key's hash and bytes.</summary>
     private static SpillBuffer Run(string?[] values)
     {
         SpillBuffer run = new SpillBuffer();
+        run.Write(false);
         run.Write(Array.IndexOf(values, null));
         foreach (string? value in values)
         {

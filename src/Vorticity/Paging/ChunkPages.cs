@@ -13,7 +13,8 @@ namespace Vorticity.Paging;
 /// after that head, and a page of each of the others (<see cref="ChunkReader"/>).
 /// </remarks>
 /// <param name="fills">Whether a page takes chunks until it is full, or until it is asked for (<see cref="Flush"/>).</param>
-internal sealed class ChunkPager(bool fills = false)
+/// <param name="blockBytes">The bytes of the blocks that serve for pages, for one of many pagers open at once; 0 for whole pages.</param>
+internal sealed class ChunkPager(bool fills = false, int blockBytes = 0)
 {
     /// <summary>The bytes before a chunk: its length, and how many entries it holds.</summary>
     internal const int Head = 2 * sizeof(int);
@@ -38,8 +39,12 @@ internal sealed class ChunkPager(bool fills = false)
     /// <summary>Whether the page holds chunks that are in no queue yet (<see cref="Flush"/>).</summary>
     internal bool HasPage => _used > 0;
 
-    /// <summary>Whether a chunk of <paramref name="length"/> bytes goes over several pages of <paramref name="pageBytes"/>.</summary>
-    internal static bool IsLarge(int length, int pageBytes) => (long)length + Head > pageBytes;
+    /// <summary>Whether the chunk that lies aside goes over several pages.</summary>
+    internal bool IsLarge(in Step step) => HasAside && (long)Buffer.Length + Head > PageBytes(in step);
+
+    private int PageBytes(in Step step) => blockBytes > 0 ? blockBytes : step.Space.Work.PageBytes;
+
+    private bool TryRentPage(in Step step) => !_page.IsEmpty || (blockBytes > 0 ? step.TryRentPart(blockBytes, out _page) : step.TryRentPage(out _page));
 
     /// <summary>
     /// Begins a chunk in <see cref="Buffer"/>, once the one before is in <paramref name="into"/> whole; false when a page is
@@ -50,7 +55,7 @@ internal sealed class ChunkPager(bool fills = false)
     /// <summary>Begins a chunk in <see cref="Buffer"/>, none lying aside; false when a page is refused.</summary>
     internal bool TryBegin(in Step step)
     {
-        if (_page.IsEmpty && !step.TryRentPage(out _page))
+        if (!TryRentPage(in step))
         {
             return false;
         }
@@ -146,10 +151,10 @@ internal sealed class ChunkPager(bool fills = false)
         }
 
         ReadOnlySpan<byte> chunk = Buffer.Chunk;
-        bool stays = fills && !IsLarge(chunk.Length, step.Space.Work.PageBytes);
+        bool stays = fills && !IsLarge(in step);
         do
         {
-            if (_page.IsEmpty && !step.TryRentPage(out _page))
+            if (!TryRentPage(in step))
             {
                 return false;
             }

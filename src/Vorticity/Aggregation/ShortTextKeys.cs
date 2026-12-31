@@ -102,8 +102,7 @@ internal readonly struct TextWord : IEquatable<TextWord>, IComparable<TextWord>
 /// (<see cref="FixedKeys{TValue}"/>, whose slots hold the words while the groups are few, and their hash
 /// past that). The first value longer than that turns the lane's table into one of bytes for good, every
 /// group of the words added again in its order, so that each keeps its number (<see cref="BytesKeys"/>). A
-/// merge, its parts, a spill's sections and its runs read the keys as bytes, hashed as a table of bytes
-/// hashes them, so that a key falls in the same part in every lane whatever its table: lanes of words and
+/// short key falls in the same packet in every lane, whichever its table holds it as: lanes of words and
 /// lanes of bytes merge.
 /// </summary>
 /// <remarks>
@@ -613,6 +612,7 @@ internal sealed class ShortTextKeys : GroupKeys
 
     internal override void TryReserve(int groups) => _words?.TryReserve(groups);
 
+    /// <summary>The hash of a key's bytes, whichever the lane holds it as: a table of bytes keeps it, and reads no key again for it.</summary>
     internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
         if (_bytes is { } bytes)
@@ -629,58 +629,67 @@ internal sealed class ShortTextKeys : GroupKeys
         }
     }
 
-    /// <summary>As a table of bytes writes them: the null group's place, then each key's hash and bytes, whatever the lane held them as.</summary>
+    /// <summary>Whether the keys are words, then the null group's place, -1 for none, and the words; or the keys as a table of bytes writes them.</summary>
     internal override void WriteKeys(ReadOnlySpan<int> groups, SpillBuffer buffer)
     {
-        if (_bytes is { } bytes)
+        buffer.Write(_words is not null);
+        if (_words is { } words)
         {
-            bytes.WriteKeys(groups, buffer);
+            words.WriteKeys(groups, buffer);
             return;
         }
 
-        int nullGroup = NullNumber;
-        buffer.Write(nullGroup < 0 ? -1 : groups.IndexOf(nullGroup));
-        Span<byte> scratch = stackalloc byte[16];
-        foreach (int group in groups)
-        {
-            if (group != nullGroup)
-            {
-                ReadOnlySpan<byte> key = KeyOf(group, scratch);
-                buffer.Write(MergeHash.Of(key, MergeHash.Seed));
-                buffer.WriteBytes(key);
-            }
-        }
+        _bytes!.WriteKeys(groups, buffer);
     }
 
     internal override void ReadKeys(ref SpillReader reader, Span<int> groups)
     {
+        bool isWords = reader.Read<bool>();
+        if (isWords && _words is { } words)
+        {
+            words.ReadKeys(ref reader, groups);
+            Count = words.Count;
+            return;
+        }
+
         int nullAt = reader.Read<int>();
+        Span<byte> buffer = stackalloc byte[16];
         for (int i = 0; i < groups.Length; i++)
         {
-            if (i == nullAt)
+            if (isWords)
+            {
+                // Into a table of bytes.
+                TextWord word = reader.Read<TextWord>();
+                groups[i] = i == nullAt ? _bytes!.NullGroup() : _bytes!.Lookup(BytesOf(word, buffer));
+            }
+            else if (i == nullAt)
             {
                 groups[i] = _words?.NullGroup() ?? _bytes!.NullGroup();
-                Count = _words?.Count ?? _bytes!.Count;
-                continue;
             }
-
-            reader.Read<ulong>();
-            ReadOnlySpan<byte> key = reader.Bytes();
-            if (_words is { } words && TryWord(key, out TextWord word))
+            else
             {
-                groups[i] = words.Lookup(word);
-                Count = words.Count;
-                continue;
+                groups[i] = GroupOf(reader.Read<ulong>(), reader.Bytes());
             }
-
-            if (_words is not null)
-            {
-                Demote();
-            }
-
-            groups[i] = _bytes!.Lookup(key);
-            Count = _bytes.Count;
         }
+
+        Count = _words?.Count ?? _bytes!.Count;
+    }
+
+    /// <summary>The group of <paramref name="key"/>, of hash <paramref name="hash"/>: the first that no word holds turns the table into one of bytes.</summary>
+    private int GroupOf(ulong hash, ReadOnlySpan<byte> key)
+    {
+        if (_words is { } words)
+        {
+            if (TryWord(key, out TextWord word))
+            {
+                return words.Lookup(word);
+            }
+
+            Count = words.Count;
+            Demote();
+        }
+
+        return _bytes!.Lookup(key, hash);
     }
 
     internal override bool Orders(int component) => true;

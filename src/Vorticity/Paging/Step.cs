@@ -52,6 +52,9 @@ internal readonly ref struct Step : IDisposable
     /// </summary>
     internal bool TryRentPage(out Block page) => _space.TryRent(_space.Work.PageBytes, clears: false, out page);
 
+    /// <summary>A block of <paramref name="bytes"/>, a page at most, its bytes left as they are. False as <see cref="TryRent"/>.</summary>
+    internal bool TryRentPart(int bytes, out Block block) => _space.TryRent(bytes, clears: false, out block);
+
     /// <summary>
     /// A block of <paramref name="bytes"/> bytes, not cleared, if there is room now: something faster is done with it, which
     /// goes without all the same. Refused, nobody waits for it. Never of the page kept for who lays a state out

@@ -59,6 +59,9 @@ internal sealed class TableRows : IAsyncDisposable
     /// </summary>
     internal AggregationPartition? TakeEmptied() => _read && _aside is null && _table.TryRestart() ? _table : null;
 
+    /// <summary>The table, once every row of it was given and none came back from pages, its caller's from now on; null otherwise.</summary>
+    internal AggregationPartition? TakeRead() => _read && _aside is null ? _table : null;
+
     /// <summary>
     /// Whether the operators chose among the groups in memory, and ordered them; those that come back from pages were chosen
     /// already. False when that takes more than the memory has beside the table: none was given, and the table is to be cut

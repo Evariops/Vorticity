@@ -32,7 +32,7 @@ namespace Vorticity.Tests.Aggregation;
 [Trait("Category", "RunsAlone")]
 public sealed partial class GroupAllocationTests
 {
-    /// <summary>The rows of the file: enough for four lanes to judge their first rows (<see cref="AggregationPartition.LaneRows"/>).</summary>
+    /// <summary>The rows of the file: enough for four lanes to judge their first rows (<see cref="AggregationPartition.JudgedRows"/>).</summary>
     private const int Rows = 1_000_000;
 
     /// <summary>Queries before any measurement: the JIT, its tiers and the pools' first rents.</summary>
@@ -69,15 +69,15 @@ public sealed partial class GroupAllocationTests
 
         // A long integer a row, hashed.
         ("hashed integers", 1, 101_376, WideAsync),
-        ("hashed integers", 4, 1_245_184, WideAsync),
+        ("hashed integers", 4, 557_056, WideAsync),
 
         // Integers in no order over a span of 2·10⁶, the one the statistics bound them to.
         ("spread integers", 1, 107_008, DenseAsync),
-        ("spread integers", 4, 1_245_184, DenseAsync),
+        ("spread integers", 4, 385_024, DenseAsync),
 
         // Six keys, three texts and three integers, nearly a group a row: tuples of their values.
         ("six keys", 1, 108_032, SixAsync),
-        ("six keys", 4, 1_638_400, SixAsync),
+        ("six keys", 4, 884_736, SixAsync),
 
         // The hashed integers' groups, with an extreme of each type a group's state turns into from its
         // storage: an instant, a decimal, a uuid and a date. Each answer is built without a box, from
@@ -87,7 +87,7 @@ public sealed partial class GroupAllocationTests
         // gives back to the pool with the rest of its scratch, where every query took them
         // new, 1 MiB a reader: 2.2 MB to 109 KB at one lane, 18 MB to 1.35 MB at four.
         ("typed extremes", 1, 109_568, ExtremesAsync),
-        ("typed extremes", 4, 1_638_400, ExtremesAsync),
+        ("typed extremes", 4, 929_792, ExtremesAsync),
 
         // The hashed integers' groups, with the price of the row of each group's largest value and the
         // day of its first row: the rows chosen are read after the pass, in one take of the file. The
@@ -104,7 +104,7 @@ public sealed partial class GroupAllocationTests
         ("ordered integers", 1, 101_376, OrderedAsync),
 
         // The hashed integers' distinct values, a million.
-        ("distinct integers", 4, 1_572_864, DistinctAsync),
+        ("distinct integers", 4, 720_896, DistinctAsync),
     ];
 
     [Fact]

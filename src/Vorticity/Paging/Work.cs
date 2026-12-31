@@ -125,6 +125,18 @@ internal sealed class Work : IDisposable
         }
     }
 
+    /// <summary>Whether half of each ceiling over it is free, and nobody lacks room under any: what is faster with more memory may take some.</summary>
+    internal bool HasPlenty
+    {
+        get
+        {
+            lock (Engine.Gate)
+            {
+                return MemoryEngine.HasPlenty(this);
+            }
+        }
+    }
+
     /// <summary><paramref name="bytes"/>, rounded up to whole pages.</summary>
     internal long InPages(long bytes) => (bytes + PageBytes - 1) & -(long)PageBytes;
 

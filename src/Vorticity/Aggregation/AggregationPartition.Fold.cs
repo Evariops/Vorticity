@@ -84,13 +84,14 @@ internal sealed partial class AggregationPartition
 
         int refused = 0;
         long reached = 0;
-        while (true)
+        for (bool isDone = false; !isDone;)
         {
             using Step step = await _space.StepAsync(cancellationToken);
-            if (IsLost || TryProcess(batch))
+            isDone = IsLost || TryProcess(batch);
+            if (isDone)
             {
                 FoldMore();
-                return;
+                continue;
             }
 
             long now = Reached(batch);
@@ -111,7 +112,42 @@ internal sealed partial class AggregationPartition
                 refused = 0;
             }
         }
+
+        if (GoesInPackets())
+        {
+            _rowsInPackets = _rowsFolded;
+            _writer ??= new PacketWriter(this);
+            _writer.Keeps = true;
+            await EmptyAsync(cancellationToken).ConfigureAwait(false);
+            _writer.Keeps = false;
+        }
     }
+
+    // The rows folded when the table last went to packets of its own accord (GoesInPackets).
+    private long _rowsInPackets;
+
+    /// <summary>The groups past which a table no longer stays in a private cache, about.</summary>
+    private const int CachedGroups = 1 << 15;
+
+    /// <summary>
+    /// The values of the key, as the rows since the table was last empty tell them, from which a table of all of them costs a lane
+    /// more than its rows' entries do: under it, the table stays in a cache the cores share, and holds each group once.
+    /// </summary>
+    private const double ManyValues = 200_000;
+
+    /// <summary>
+    /// Whether the table goes to its packets now, short of nothing: it is about to outgrow a core's cache, and its key has many more
+    /// values than it met. A row then costs what it does in a small table, and its group the write of an entry side by side with
+    /// those of its packet, where a table of all the lane's groups misses the caches at every row, and once more as each packet
+    /// reads it: 1.5 million texts met in 20 million rows took sixteen lanes 180 ms so, and 252 in one table a lane.
+    /// </summary>
+    /// <remarks>
+    /// A group met again later has an entry more, where one table a lane keeps each group once: only while half of the memory is
+    /// free, past which it goes to the oldest questions first.
+    /// </remarks>
+    private bool GoesInPackets() =>
+        Known >= CachedGroups && Lanes > 1 && Shared is { } shared && Top is null && !CountsPairs && Keys is { NumberedByValue: false }
+        && EstimatedValues(_rowsFolded - _rowsInPackets, Known) >= ManyValues && CanLayOut && Work!.HasPlenty && shared.TakeMany(this) is { ByValue: false };
 
     /// <summary>The times the same rows are refused room before fewer are folded at once.</summary>
     private const int MostRefused = 3;

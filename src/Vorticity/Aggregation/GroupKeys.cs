@@ -3257,7 +3257,7 @@ internal sealed class BytesKeys : GroupKeys
     internal ReadOnlySpan<byte> KeyOf(int group) => _table.KeyOf(group);
 
     /// <summary>As <see cref="Lookup(ReadOnlySpan{byte})"/>, the value's hash under <see cref="MergeHash.Seed"/> known.</summary>
-    private int Lookup(ReadOnlySpan<byte> value, ulong hash)
+    internal int Lookup(ReadOnlySpan<byte> value, ulong hash)
     {
         int group = _table.GetOrAdd(value, hash, out bool added);
         if (added)
