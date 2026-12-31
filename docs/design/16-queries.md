@@ -1110,12 +1110,26 @@ The lanes' groups are joined at the end, in one of two ways.
   sure of), the largest table takes the groups of the others, in series, and is the result. So do the
   lanes of a top, which hold the best groups each, and the tables whose states have no form on disk, a
   caller's own aggregator.
-* **Packets of pages.** Otherwise every lane lays its groups out in pages, cut in packets by the top
-  bits of a hash of the keys, seeded once per process independently of the tables' own seeds, so that a
-  key is in one packet whichever lane met it. A pass that never lacked memory cuts as many packets as
-  make about 65 536 groups each, 64 at most, and one whose lanes went to disk on the way goes on with
-  the sixteen it began. The packets are then merged side by side, each into a table of its own, and one
-  that outgrows its memory is cut in sixteen again, by the next bits of the hash.
+* **Packets.** Otherwise the groups are cut in packets, a key in one packet whichever lane met it, and the
+  packets are merged side by side, each into a table of its own.
+
+The lanes' tables stay where they are when their pass ends, and each packet takes its groups out of them, so
+that nothing is copied before it is merged. A table can still be laid out in pages meanwhile, when someone
+lacks room: the packets left then find their groups there, and one that was halfway through the tables begins
+again. A lane that ran out of memory during the pass has laid groups out in the same packets already.
+
+What a packet is follows from the key and from what the groups hold:
+
+| the groups | a packet |
+|---|---|
+| of an integer key, close together over a span every lane numbers by value | a run of 65 536 values, whose table numbers them the same way, with neither hash nor probe |
+| of several columns, one of which has at least 256 values a packet | the groups whose value of that column hashes there: each value is looked up in one packet only |
+| any others | those whose key hashes there: the top bits of a hash seeded once per process, independently of the tables' own seeds |
+| few, with many distinct values to count | a share of the values of every group, by the values' hash |
+
+A pass that never lacked memory cuts as many packets as make about 32 768 groups or 8 MiB each, 512 at most,
+and one whose lanes went to disk on the way goes on with the ones it began. A packet that outgrows its memory
+is cut in sixteen again, by the next bits of the hash.
 
 The pages of the packets stay in memory while there is room: the merge is the same whether they went to
 disk or not. A lane merges one packet at a time, builds its rows a batch at a time, and has one batch
@@ -1125,8 +1139,11 @@ is delivered packet by packet, its window cut across them, the first batch leavi
 is merged. An order over every packet goes through [the sort in runs](#the-sort-in-runs).
 
 The distinct values of a few groups may weigh more than any cut of the groups could divide, those of an
-aggregation without a key above all. They are cut by the hash of the values instead: each packet holds a
-share of the values of every group, counted then forgotten, and a group's count is the sum of its shares.
+aggregation without a key above all. Each packet then counts its share of the values of every group and
+forgets them, and a group's count is the sum of its shares. A lane whose rows nearly all bring a new
+(group, value) pair, past 65 536 of them, stops looking them up: it lays them by part of the value's hash,
+in 128 parts, and each is made distinct once, as its share is counted, in a table a private cache holds.
+Pairs that turn out to come back often go to a table again.
 
 An integer key whose statistics bound a span its rows will mostly meet is numbered by its value less the
 least, on each lane once its first rows say so, when no filter leaves rows out, every state lies in the
@@ -1218,6 +1235,12 @@ Whoever asked carries the answer out, on its own flow: there is no thread, no ti
 engine, which wakes when a request comes and when a step, a write or a work ends. The oldest work is
 served first: it is the closest to its end, and gives everything back there.
 
+The half of the budget that no work is sure of goes to the oldest first too. The oldest may take all of it,
+the next one half of it, the one after a quarter. A younger work that would go past its part waits while a
+lane of another computes, and its cores go to the older ones. Sixteen group bys that all grew at once would
+each go to disk just before the end; in turn, none does. A work that has read its last row waits for
+nobody: it only has its groups to join, and gives everything back soon.
+
 It always gets on. A step waits for nothing, so it ends. A write waits for the disk alone. Laying a state
 out needs a page to begin with, and one is kept free for that. Everything else is at rest, and whoever
 needs the room can lay it out. Each work is sure of an equal part of half the budget. What cannot go, the
@@ -1252,7 +1275,8 @@ What is read ahead keeps to a quarter of the budget, and a lane that finds no ro
 it in its turn. A mapping reads in place, its reads being views of it.
 
 A lane that waits, for memory or for its reader, gives its core back meanwhile
-([threads](../guide/threads.md)).
+([threads](../guide/threads.md)). A pass, a merge or a sort that began on fewer lanes than it may use takes
+one more as another query gives it back, while it has work left to share and room in memory for one more.
 
 #### The budgets
 

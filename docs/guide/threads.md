@@ -187,8 +187,9 @@ session.MaxDegreeOfParallelism = 8;   // 0 is the cores the process has
 
 The questions, the writers and the jobs that run follow it. More cores go at once to what waits for one.
 Fewer, and what computes on those past the number stops between two batches and waits its turn. A
-question divides its work by the number there is as it starts: one that runs alone takes the cores added
-at its next execution. `VortexSession.Default` refuses a number, since the whole process shares it.
+question divides its work by the number there is as it starts. On a busy session it begins on the cores
+that are free, and a group by takes one more each time another question gives one back. One that runs alone
+takes the cores you add past that number at its next execution. `VortexSession.Default` refuses a number, since the whole process shares it.
 
 A single scan can ask for its own degree:
 
