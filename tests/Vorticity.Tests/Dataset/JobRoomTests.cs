@@ -225,6 +225,44 @@ public sealed partial class JobRoomTests
     }
 
     /// <summary>
+    /// The same three objects merged as a size class is, what they become staying in level 0: ended short of room with the first
+    /// rows of each and none of them whole, the merge would leave four objects where there were three, for the next to merge
+    /// back. It commits nothing, and the dataset is as it was.
+    /// </summary>
+    [Fact]
+    public async Task AMergeWithinLevelZeroCommitsNothingThatLeavesAsManyObjects()
+    {
+        const long Small = 32L << 20;
+        (VortexSession session, VortexSession large, MemoryObjectStore store, VortexDataset dataset, List<Line> all) = await HeavyPastItsFirstRowsAsync(Small, sharedKey: false);
+        await using (session)
+        await using (large)
+        await using (store)
+        await using (dataset)
+        {
+            await using VortexDataset wide = await VortexDataset.OpenAsync(store, Grouped(large), Ct);
+            CompactionJob whole = Assert.Single((await CompactionPolicy.PlanConsolidationsAsync(wide, Ct)).Jobs);
+            CompactionJob tier = new CompactionJob(0, 0, whole.Style, CompactionTrigger.Tier, whole.Inputs, whole.TargetBytes, whole.FirstRow);
+
+            JobRun run = await DatasetCompactor.RunAsync(dataset, tier, Ct);
+
+            Assert.True(run.Compacted is null, $"the merge committed {run.Compacted?.Rows} rows of {all.Count}: {run.Compacted?.ObjectsIn} -> {run.Compacted?.ObjectsOut} objects");
+            Assert.NotNull(run.Stopped);
+            await dataset.RefreshAsync(Ct);
+            List<ObjectEntry> left = await EntriesAsync(dataset, 0);
+            Assert.Equal(3, left.Count);
+            Assert.All(left, static entry => Assert.False(entry.HasDeletions));
+
+            // Run until it commits, past its budget at last, it merges the three.
+            CompactionResult? merged = await dataset.RunWithinBudgetAsync(tier, _ => new ValueTask<CompactionJob?>(tier), Ct);
+            Assert.NotNull(merged);
+            Assert.Equal((3L, (long)all.Count), (merged.ObjectsIn, merged.Rows));
+            await dataset.RefreshAsync(Ct);
+            Assert.True((await EntriesAsync(dataset, 0)).Count < 3);
+            Assert.Equal(all.OrderBy(static row => row.Sequence), (await dataset.Scan<Line>().ToRecordsAsync(Ct).ToListAsync(Ct)).OrderBy(static row => row.Sequence));
+        }
+    }
+
+    /// <summary>
     /// The same three objects under a key several rows share, the third's heavy rows starting inside the rows of one
     /// service: the next row of the input whose batch found no room holds the key the last run ended on. Sealed there, the
     /// object would end in the middle of a key. The merge's end is judged not to be on a whole key, the job commits

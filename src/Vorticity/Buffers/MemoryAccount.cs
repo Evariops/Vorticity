@@ -62,6 +62,24 @@ internal abstract class MemoryAccount
     /// <exception cref="VortexMemoryException">The account refuses the block's bytes.</exception>
     internal BlockOwner Rent(int length, int alignment) => Pool.Rent(this, length, alignment);
 
+    /// <summary>
+    /// The same account for what can be done without: every block is asked for by <see cref="TrySpare"/>, and refused where
+    /// this one would go past its memory.
+    /// </summary>
+    internal MemoryAccount Spare() => new Sparing(this);
+
+    /// <summary>What <see cref="Spare"/> gives.</summary>
+    private sealed class Sparing(MemoryAccount of) : MemoryAccount
+    {
+        internal override bool TryTake(long bytes) => of.TrySpare(bytes);
+
+        internal override void Give(long bytes) => of.Give(bytes);
+
+        internal override VortexMemoryException Refused(long bytes) => of.Refused(bytes);
+
+        internal override VortexMemoryException HeapRefused(long bytes) => of.HeapRefused(bytes);
+    }
+
     /// <summary>An account that counts nothing: the memory the process keeps, and the rents not yet given theirs.</summary>
     private sealed class Uncounted(string name) : MemoryAccount
     {

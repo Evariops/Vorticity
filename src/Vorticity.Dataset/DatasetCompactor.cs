@@ -559,7 +559,7 @@ internal static partial class DatasetCompactor
                         // objects hold, each ended where its key did. What it took of an object of a level past 0 in
                         // part, or nothing it may commit, leaves the job nothing to commit: its objects go, and the
                         // handle's next plan counts its inputs at what their files said as they were read.
-                        long[]? took = handed.Clean && Commits(ran, handed.Rows) ? handed.Rows : null;
+                        long[]? took = handed.Clean && Commits(ran, handed.Rows, outputs.Written.Count + 1) ? handed.Rows : null;
                         if (took is not null)
                         {
                             await outputs.FinishAsync(cancellationToken).ConfigureAwait(false);
@@ -567,7 +567,7 @@ internal static partial class DatasetCompactor
                         else
                         {
                             await outputs.AbandonAsync().ConfigureAwait(false);
-                            took = Commits(ran, handed.AtRoll) ? handed.AtRoll : null;
+                            took = Commits(ran, handed.AtRoll, outputs.Written.Count) ? handed.AtRoll : null;
                         }
 
                         if (took is null)
@@ -2142,13 +2142,32 @@ internal static partial class DatasetCompactor
     /// Whether a job ended short of room may commit what it took of its inputs, <paramref name="took"/> rows of each: it
     /// took rows, some of level 0 when it reads some; each object of a level past 0 whole or not at all, a level's objects
     /// being disjoint by key; and it took part of no input that carries the counts of rows a delete marked, which the marks
-    /// of a part taken would leave behind (<see cref="PieceCommit"/>).
+    /// of a part taken would leave behind (<see cref="PieceCommit"/>). One whose objects stay in level 0 leaves fewer of them
+    /// there: it took more of its inputs whole than the <paramref name="outputs"/> it wrote.
     /// </summary>
-    private static bool Commits(CompactionJob job, long[]? took)
+    /// <remarks>
+    /// A merge of a size class that took the first rows of an input alone had cut it in two, which the next merged back, and the
+    /// next cut again: a consolidation of a table of 600 columns under 64 MiB never ended.
+    /// </remarks>
+    private static bool Commits(CompactionJob job, long[]? took, int outputs)
     {
         if (took is null)
         {
             return false;
+        }
+
+        if (job.ToLevel == 0)
+        {
+            int gone = 0;
+            for (int i = 0; i < job.Inputs.Count; i++)
+            {
+                gone += took[i] == job.Inputs[i].Entry.Rows ? 1 : 0;
+            }
+
+            if (gone <= outputs)
+            {
+                return false;
+            }
         }
 
         long ofLevelZero = 0;

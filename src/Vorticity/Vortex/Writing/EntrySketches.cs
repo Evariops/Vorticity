@@ -30,8 +30,11 @@ namespace Vorticity.Writing;
 /// two, which the next object's counts take again, and go back when the counts are done.
 /// </para>
 /// </remarks>
-internal sealed class EntrySketches(int bits) : IDisposable
+internal sealed class EntrySketches(int bits, MemoryAccount account) : IDisposable
 {
+    // Whom the blocks are counted for: until the sketches are sealed, an account that may refuse, which leaves them as they were.
+    private MemoryAccount _account = account;
+
     /// <summary>The bucket of a row that holds no value: it is counted nowhere.</summary>
     internal const int NoValue = int.MinValue;
 
@@ -138,8 +141,8 @@ internal sealed class EntrySketches(int bits) : IDisposable
     {
         if (held > _zeros.Length)
         {
-            Blocks.Resize(ref _zeros, Blocks.Grown(held, _zeros.Length));
-            Blocks.Resize(ref _windows, 2 * _zeros.Length);
+            Blocks.Resize(_account, ref _zeros, Blocks.Grown(held, _zeros.Length));
+            Blocks.Resize(_account, ref _windows, 2 * _zeros.Length);
         }
 
         // The rows counted at the width the counts have, until one passes it: the rest at the next.
@@ -246,11 +249,20 @@ internal sealed class EntrySketches(int bits) : IDisposable
         }
     }
 
+    /// <summary>A block of zeros of the account's.</summary>
+    private Block<T> Cleared<T>(int length)
+        where T : unmanaged
+    {
+        Block<T> block = Blocks.Rent<T>(_account, length);
+        block.AsSpan().Clear();
+        return block;
+    }
+
     /// <summary>Makes every count twice as wide.</summary>
     private void Widen()
     {
         Block<byte> narrow = _dense;
-        _dense = Blocks.RentCleared<byte>(checked(2 * narrow.Length));
+        _dense = Cleared<byte>(checked(2 * narrow.Length));
         if (_width == 1)
         {
             Widen(narrow.AsSpan(0, _denseUsed), Counts<ushort>());
@@ -261,7 +273,7 @@ internal sealed class EntrySketches(int bits) : IDisposable
         }
 
         _width *= 2;
-        Blocks.Return(narrow);
+        Blocks.Return(_account, narrow);
     }
 
     private static void Widen(ReadOnlySpan<byte> from, Span<ushort> into)
@@ -349,7 +361,7 @@ internal sealed class EntrySketches(int bits) : IDisposable
         int length = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(past - first, FirstBuckets));
         if ((long)(_denseUsed + length) * _width > _dense.Length)
         {
-            Blocks.Resize(ref _dense, Blocks.Grown(checked((_denseUsed + length) * _width), _dense.Length));
+            Blocks.Resize(_account, ref _dense, Blocks.Grown(checked((_denseUsed + length) * _width), _dense.Length));
         }
 
         Window grown = new Window(_denseUsed, Math.Max(0, first - ((length - (past - first)) / 2)), length);
@@ -376,9 +388,9 @@ internal sealed class EntrySketches(int bits) : IDisposable
         {
             Block<long> keys = _keys;
             Block<long> counts = _counts;
-            _keys = Blocks.Rent<long>(keys.Length);
+            _keys = Blocks.Rent<long>(_account, keys.Length);
             _keys.Fill(Free);
-            _counts = Blocks.Rent<long>(counts.Length);
+            _counts = Blocks.Rent<long>(_account, counts.Length);
             _held = 0;
             for (int slot = 0; slot < keys.Length; slot++)
             {
@@ -388,8 +400,8 @@ internal sealed class EntrySketches(int bits) : IDisposable
                 }
             }
 
-            Blocks.Return(keys);
-            Blocks.Return(counts);
+            Blocks.Return(_account, keys);
+            Blocks.Return(_account, counts);
         }
 
         // The window of the first entry to move onto one is taken as it is, and the others' counts added to it. An entry moves
@@ -418,7 +430,7 @@ internal sealed class EntrySketches(int bits) : IDisposable
         }
 
         Block<long> zeros = _zeros;
-        _zeros = Blocks.RentCleared<long>(zeros.Length);
+        _zeros = Cleared<long>(zeros.Length);
         for (int entry = 0; entry < zeros.Length && entry < to.Length; entry++)
         {
             if (zeros[entry] > 0)
@@ -428,15 +440,17 @@ internal sealed class EntrySketches(int bits) : IDisposable
             }
         }
 
-        Blocks.Return(zeros);
+        Blocks.Return(_account, zeros);
     }
 
     /// <summary>
     /// Readies the sketches for <see cref="Encoded"/>: they take no value after. The windows are read as they lie, unless a
     /// bucket lies out of one's reach: every bucket is then put in the table, and in order, entry by entry.
     /// </summary>
-    internal void Seal(int entries)
+    internal void Seal(int entries, MemoryAccount account)
     {
+        // The same bytes counted, and what is left to take is little.
+        _account = account;
         if (_held == 0)
         {
             return;
@@ -468,7 +482,7 @@ internal sealed class EntrySketches(int bits) : IDisposable
         }
 
         keys[..held].Sort(counts[..held]);
-        Blocks.Ensure(ref _starts, Blocks.Grown(entries + 1, 0));
+        Blocks.Ensure(_account, ref _starts, Blocks.Grown(entries + 1, 0));
         Span<int> starts = _starts;
         for (int entry = 0, at = 0; entry <= entries; entry++)
         {
@@ -538,7 +552,7 @@ internal sealed class EntrySketches(int bits) : IDisposable
         int most = (4 + (2 * buckets)) * QuantileSketch.MaxVarint;
         if (_encoded.Length < most)
         {
-            Blocks.Ensure(ref _encoded, Blocks.Grown(most, _encoded.Length));
+            Blocks.Ensure(_account, ref _encoded, Blocks.Grown(most, _encoded.Length));
         }
 
         Span<byte> into = _encoded;
@@ -619,9 +633,9 @@ internal sealed class EntrySketches(int bits) : IDisposable
     {
         Block<long> keys = _keys;
         Block<long> counts = _counts;
-        _keys = Blocks.Rent<long>(slots);
+        _keys = Blocks.Rent<long>(_account, slots);
         _keys.Fill(Free);
-        _counts = Blocks.Rent<long>(slots);
+        _counts = Blocks.Rent<long>(_account, slots);
         _hashBits = BitOperations.Log2((uint)slots);
         _held = 0;
         for (int slot = 0; slot < keys.Length; slot++)
@@ -632,20 +646,20 @@ internal sealed class EntrySketches(int bits) : IDisposable
             }
         }
 
-        Blocks.Return(keys);
-        Blocks.Return(counts);
+        Blocks.Return(_account, keys);
+        Blocks.Return(_account, counts);
     }
 
     /// <summary>Every block back to the pool, once: the sketches are not used again.</summary>
     public void Dispose()
     {
-        Blocks.Return(_windows);
-        Blocks.Return(_dense);
-        Blocks.Return(_keys);
-        Blocks.Return(_counts);
-        Blocks.Return(_zeros);
-        Blocks.Return(_starts);
-        Blocks.Return(_encoded);
+        Blocks.Return(_account, _windows);
+        Blocks.Return(_account, _dense);
+        Blocks.Return(_account, _keys);
+        Blocks.Return(_account, _counts);
+        Blocks.Return(_account, _zeros);
+        Blocks.Return(_account, _starts);
+        Blocks.Return(_account, _encoded);
         _windows = default;
         _dense = default;
         _denseUsed = 0;

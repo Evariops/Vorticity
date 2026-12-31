@@ -14,7 +14,7 @@ using Vorticity.Types;
 
 namespace Vorticity.Writing;
 
-/// <summary>A number column the counts of every other column carry the states of; its values in a batch are the batch's (<see cref="MeasureRows"/>).</summary>
+/// <summary>A number column the counts of the other columns carry the states of, when it is among the first (<see cref="CountsPlan.MostCarried"/>); its values in a batch are the batch's (<see cref="MeasureRows"/>).</summary>
 internal sealed class CountedMeasure(int field, MeasureKind kind, int width)
 {
     /// <summary>The top-level column.</summary>
@@ -185,8 +185,24 @@ internal sealed class CountsPlan
         Measures = measures;
     }
 
-    /// <summary>The number columns the counts carry the states of: every top-level integer and float.</summary>
+    /// <summary>The number columns whose values are read once a batch: every top-level integer and float.</summary>
     internal CountedMeasure[] Measures { get; }
+
+    /// <summary>
+    /// The number columns the counts of a column carry the states of at most, the first of the schema: each row folds them all in
+    /// the entry of each column counted. Carried whole, those of a table of 400 numbers and 200 texts of a thousand values took
+    /// 9.8 GiB and four fifths of the time of a job of 80,000 rows. A question of another reads the rows.
+    /// </summary>
+    internal const int MostCarried = 64;
+
+    /// <summary>The columns up to which each one's counts have their limits whole; those of a wider table share as much (<see cref="ShareOf"/>).</summary>
+    internal const int WholeColumns = 128;
+
+    /// <summary>The columns of the file.</summary>
+    internal int Columns { get; private init; } = 1;
+
+    /// <summary>What a column may take of <paramref name="limit"/>, a limit of one of a table of <see cref="WholeColumns"/> columns at most.</summary>
+    internal long ShareOf(long limit) => Columns <= WholeColumns ? limit : limit * WholeColumns / Columns;
 
     /// <summary>
     /// The text columns whose distinct values the counts of the columns whose values hold <see cref="ColumnCountsBuilder.AttachRows"/>
@@ -267,7 +283,7 @@ internal sealed class CountsPlan
             }
         }
 
-        return new CountsPlan([.. measures]);
+        return new CountsPlan([.. measures]) { Columns = schema.FieldCount };
     }
 
     /// <summary>The measure column <paramref name="field"/> is, or -1.</summary>
@@ -292,7 +308,7 @@ internal sealed class CountsPlan
             {
                 measure.Live = false;
             }
-            else if (!held.NoValue && Volatile.Read(ref _sketching) > 0)
+            else if (m < MostCarried && !held.NoValue && Volatile.Read(ref _sketching) > 0)
             {
                 Bucket(measure.Kind, held, rows);
             }
@@ -551,6 +567,9 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
 
     // Whom the distinct columns' registers are counted for: the writer the counts are built for.
     private readonly MemoryAccount _account;
+
+    // The same for what the counts do without when there is no room: their sketches and their registers.
+    private readonly MemoryAccount _spare;
     private readonly CountsPlan _plan;
     private readonly int _limit;
     private readonly int _self;
@@ -602,6 +621,7 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
     internal ColumnCountsBuilder(ColumnSheetBuilder sheet, CountsPlan plan, int field, MemoryAccount account, int entryLimit = EntryLimit)
     {
         _account = account;
+        _spare = account.Spare();
         _sheet = sheet;
         _plan = plan;
         _field = field;
@@ -611,14 +631,14 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
         _number = _self >= 0;
         _settled = !_number;
         _limit = entryLimit;
-        (_measures, _kinds, _at, _stride) = Layout([.. Enumerable.Range(0, plan.Measures.Length).Where(m => m != _self)]);
-        _entryLimit = Math.Min(_limit, Math.Max(1_024, WordLimit / _stride));
+        (_measures, _kinds, _at, _stride) = Layout([.. Enumerable.Range(0, Math.Min(plan.Measures.Length, CountsPlan.MostCarried)).Where(m => m != _self)]);
+        _entryLimit = EntriesOf(_stride);
         if (_measures.Length > 0)
         {
             _sketches = new EntrySketches[_measures.Length];
             for (int k = 0; k < _measures.Length; k++)
             {
-                _sketches[k] = new EntrySketches(SketchBits);
+                _sketches[k] = new EntrySketches(SketchBits, _spare);
             }
 
             plan.Sketching(starts: true);
@@ -626,6 +646,33 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
 
         sheet.NumberRows();
     }
+
+    /// <summary>
+    /// Whether there is room to spare for the records of <paramref name="entries"/> entries, which grow before the rows are counted.
+    /// The counts of a wide table are hundreds of blocks its writer cannot stop at: past the memory, each waits for what the others
+    /// hold, and nothing of the object gives any back before its end. A column that has none keeps no counts, and a question of it
+    /// reads the rows.
+    /// </summary>
+    private bool HasRoomFor(int entries)
+    {
+        if (entries <= _entryValue.Length)
+        {
+            return true;
+        }
+
+        long bytes = (long)Blocks.Grown(entries, _entryValue.Length) * _stride * sizeof(long);
+        if (!_account.TrySpare(bytes))
+        {
+            return false;
+        }
+
+        // Taken again by the blocks themselves.
+        _account.Give(bytes);
+        return true;
+    }
+
+    /// <summary>The entries of <paramref name="stride"/> words the column keeps at most.</summary>
+    private int EntriesOf(int stride) => Math.Min(_limit, (int)Math.Max(1_024, _plan.ShareOf(WordLimit) / stride));
 
     /// <summary>The layout of a record of the measures <paramref name="measures"/>: their kinds, where their words lie, and the record's words.</summary>
     private (int[] Measures, MeasureKind[] Kinds, int[] At, int Stride) Layout(int[] measures)
@@ -683,7 +730,7 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
         }
 
         (_measures, _kinds, _at, _stride) = Layout(live);
-        _entryLimit = Math.Min(_limit, Math.Max(1_024, WordLimit / _stride));
+        _entryLimit = EntriesOf(_stride);
         _words = Blocks.Rent<long>(_account, _entryValue.Length * _stride);
         for (int e = 0; e < _entries; e++)
         {
@@ -744,6 +791,11 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
 
         // The measures these rows fold: those the plan still carries, the column itself aside.
         Relayout();
+        if (_plan.Columns > CountsPlan.WholeColumns && !HasRoomFor(Math.Min(_sheet.Numbered + 2, _entryLimit + 2)))
+        {
+            Drop();
+            return;
+        }
 
         // The rows' entries, and their rows; then each measure folded over the rows, a loop of its kind, so that a row's
         // words are reached from its entry with no slice of them.
@@ -811,7 +863,7 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
 
         if (_sketches is not null)
         {
-            if ((long)_sheet.Distinct * _sketches.Length * SketchSize > SketchBudget || _sheet.Distinct > SketchLimit)
+            if ((long)_sheet.Distinct * _sketches.Length * SketchSize > _plan.ShareOf(SketchBudget) || _sheet.Distinct > SketchLimit)
             {
                 ReleaseSketches();
             }
@@ -874,7 +926,7 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
             return;
         }
 
-        if (_sheet.Distinct > AttachLimit || !_sheet.Counting)
+        if (_sheet.Distinct > AttachLimit || !_sheet.Counting || PassesShare(distinct.Length))
         {
             ReleaseRegisters();
             return;
@@ -900,7 +952,18 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
                 continue;
             }
 
-            Span<byte> registers = Registers(ref distinct[w], _entries, _account);
+            Span<byte> registers;
+            try
+            {
+                registers = Registers(ref distinct[w], _entries, _spare);
+            }
+            catch (VortexMemoryException)
+            {
+                // As its sketches (Sketch).
+                ReleaseRegisters();
+                return;
+            }
+
             for (int row = 0; row < rows; row++)
             {
                 ulong hash = hashes[row];
@@ -914,6 +977,13 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
             }
         }
     }
+
+    /// <summary>
+    /// Whether the registers of <paramref name="wide"/> wide columns pass what a column of a wide table may take: each column of few
+    /// values holds as many for each column of many.
+    /// </summary>
+    private bool PassesShare(int wide) =>
+        _plan.Columns > CountsPlan.WholeColumns && (long)_entries * ColumnSheet.Registers * wide > _plan.ShareOf(SketchBudget);
 
     /// <summary>
     /// The registers of <paramref name="entries"/> entries in <paramref name="block"/>, a block of the shared pool grown
@@ -1008,16 +1078,27 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
         }
     }
 
-    /// <summary>Adds the rows' values of each measure to the sketch of their entry, from the batch's row <paramref name="start"/>.</summary>
+    /// <summary>
+    /// Adds the rows' values of each measure to the sketch of their entry, from the batch's row <paramref name="start"/>. Short of
+    /// room for one, the column keeps none: they grow with what the rows hold, and nothing of the object gives any back before its
+    /// end. A question of quantiles then reads the rows.
+    /// </summary>
     private void Sketch(ReadOnlySpan<int> indexes, int start)
     {
-        for (int k = 0; k < _measures.Length; k++)
+        try
         {
-            MeasureRows held = BatchRows.Measure(_measures[k]);
-            if (!held.NoValue)
+            for (int k = 0; k < _measures.Length; k++)
             {
-                _sketches![k].Add(_entries, indexes, held.Buckets.AsSpan(start, indexes.Length));
+                MeasureRows held = BatchRows.Measure(_measures[k]);
+                if (!held.NoValue)
+                {
+                    _sketches![k].Add(_entries, indexes, held.Buckets.AsSpan(start, indexes.Length));
+                }
             }
+        }
+        catch (VortexMemoryException)
+        {
+            ReleaseSketches();
         }
     }
 
@@ -1243,6 +1324,40 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
     }
 
     /// <summary>
+    /// What the counts and their sketches weigh in the object, reckoned from the entries alone, before either is ordered: the words
+    /// of the records, and about a kibibyte a sketch and the registers of each wide column, where the end of the object keeps them
+    /// (<see cref="Finish"/>). 0 for what is not kept.
+    /// </summary>
+    internal (long Counts, long Sketches) Weigh()
+    {
+        if (_dropped || !_sheet.Counting)
+        {
+            return (0, 0);
+        }
+
+        long rows = _sheet.Rows - _sheet.Nulls;
+        long sketches = _sketches is not null && rows >= (long)SketchRows * _sheet.Distinct ? (long)_measures.Length * SketchSize : 0;
+        long registers = 0;
+        for (int w = 0; _distinct is not null && rows >= (long)AttachRows * _sheet.Distinct && w < _distinct.Length; w++)
+        {
+            registers += _plan.Wide[w].Live && _plan.Wide[w].Field != _field ? ColumnSheet.Registers : 0;
+        }
+
+        return ((long)_entries * _stride * sizeof(long), _entries * (sketches + registers));
+    }
+
+    /// <summary>The object keeps the counts without their sketches; without <paramref name="counts"/>, neither.</summary>
+    internal void Leave(bool counts)
+    {
+        ReleaseRegisters();
+        ReleaseSketches();
+        if (!counts)
+        {
+            Drop();
+        }
+    }
+
+    /// <summary>
     /// The counts' bytes and their sketches', once every row is in and every number settled, the sketches null when the
     /// column keeps none, the fields of the measures their records carry, and whether a budget left values out; null for a
     /// column that keeps no counts.
@@ -1331,7 +1446,7 @@ internal sealed class ColumnCountsBuilder : IndexBuilder
         byte[]?[]? sketchBytes = _sketches is null || valid < (long)SketchRows * distinct ? null : new byte[]?[_entries * carried.Count];
         for (int c = 0; sketchBytes is not null && c < carried.Count; c++)
         {
-            _sketches![carried[c]].Seal(_entries);
+            _sketches![carried[c]].Seal(_entries, _account);
         }
 
         // The wide columns whose distinct values every entry keeps.

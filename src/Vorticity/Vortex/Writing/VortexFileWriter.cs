@@ -5248,6 +5248,11 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                 }
             }
 
+            if (keepsSheets)
+            {
+                closed.FitCounts(dataEnd - interleaved);
+            }
+
             for (int field = 0; keepsSheets && field < _fieldCount; field++)
             {
                 // A column's counts, then their sketches, which a question of quantiles reads with them in one request.
