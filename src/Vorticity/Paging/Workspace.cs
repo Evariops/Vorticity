@@ -69,6 +69,10 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     // A layout that a failure of the disk stopped halfway, which goes on before anything else; one the state itself failed.
     private bool _halfway;
 
+    // Whether its lane lays it out: it asks for nothing first, neither what its last step lacked nor its pages on disk, which go
+    // back as they are. Refused that room, it would never give any.
+    private bool _isEmptying;
+
     private bool _gaveNothing;
     private int _layouts;
     private bool _gavePage;
@@ -102,8 +106,8 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// <summary>The bytes it took from the engine and did not cut into blocks.</summary>
     internal long Credit => _credit;
 
-    /// <summary>The bytes of the pages it received that lie on disk.</summary>
-    internal long Away => (long)(_away?.Count ?? 0) * Work.PageBytes;
+    /// <summary>The bytes of the pages it received that lie on disk, which its next step needs; none for a layout.</summary>
+    internal long Away => Volatile.Read(ref _isEmptying) ? 0 : (long)(_away?.Count ?? 0) * Work.PageBytes;
 
     /// <summary>Whether nobody holds it.</summary>
     internal bool IsAtRest => Volatile.Read(ref _state) == AtRest;
@@ -184,15 +188,21 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// </summary>
     internal async ValueTask EmptyAsync(CancellationToken cancellationToken)
     {
+        Wanted = _scratchBytes > 0 && _scratch is null ? Wanted : 0;
+        Volatile.Write(ref _isEmptying, true);
+        bool isLaid;
         using (Step step = await StepAsync(cancellationToken))
         {
-            _halfway = true;
-            _ready = false;
+            // One that lacked something was laid out on the way to this step; one that was ready is on the way to the next.
+            isLaid = !_isEmptying;
+            _halfway |= !isLaid;
+            _ready &= isLaid;
+            Volatile.Write(ref _isEmptying, false);
         }
 
-        // The next step begins once the layout is done.
-        using (Step step = await StepAsync(cancellationToken))
+        if (!isLaid)
         {
+            using Step step = await StepAsync(cancellationToken);
         }
     }
 
@@ -554,9 +564,11 @@ internal sealed class Workspace : MemoryHolder, IDisposable
                 }
 
                 _failure?.Throw();
-                if (_halfway)
+                bool isEmptying = _isEmptying;
+                if (_halfway || isEmptying)
                 {
                     await GoOnAsync(cancellationToken).ConfigureAwait(false);
+                    Volatile.Write(ref _isEmptying, false);
                     _failure?.Throw();
                 }
                 else
@@ -566,7 +578,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
                 }
 
                 _scratchUsed = 0;
-                isSettled = _ready;
+                isSettled = _ready || isEmptying;
             }
             finally
             {

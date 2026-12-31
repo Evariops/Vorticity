@@ -309,6 +309,44 @@ public sealed class MemoryEngineTests : IDisposable
         state.Space.Dispose();
     }
 
+    /// <summary>
+    /// What a merge reads of its runs, laid out twice already, waits for its next page, and a younger lane that holds its batch waits
+    /// for the pages to add it in: nothing else moves. The merge's goes, whose question is older, and nobody is told that it asks
+    /// for too much: the lane adds its batch, gives it back, and the merge reads its pages again.
+    /// </summary>
+    [Fact]
+    public async Task What_a_merge_reads_goes_for_a_lane_that_adds_its_batch()
+    {
+        MemoryEngine engine = new MemoryEngine(16 * Page, Page);
+        using Work older = engine.Begin(new PageFileOptions(_directory));
+        using Work younger = engine.Begin(new PageFileOptions(_directory));
+        KeptPages merge = new KeptPages(older, to: null, isReader: true);
+        for (int laid = 0; laid < 2; laid++)
+        {
+            merge.Pages.AddRange(await RentAsync(merge.Space, 1));
+            await merge.Space.EmptyAsync(Token);
+        }
+
+        merge.Pages.AddRange(await RentAsync(merge.Space, 6));
+        Assert.True(merge.Space.GaveNothing);
+        Room batch = younger.OpenRoom();
+        Assert.True(batch.TryStock(8 * Page));
+        using (Step step = await merge.Space.StepAsync(Token))
+        {
+            Assert.False(step.TryRent(3 * Page, out _));
+        }
+
+        using Workspace table = younger.Open(new TotalsByKey.Nothing());
+        Task reads = StepOnceAsync(merge.Space, Token);
+        Task adds = RentWholeAsync(table, 2);
+        await adds;
+
+        Assert.Empty(merge.Pages);
+        batch.Dispose();
+        await reads;
+        merge.Space.Dispose();
+    }
+
     [Fact]
     public async Task A_step_that_asks_for_more_than_there_is_says_so()
     {
@@ -502,10 +540,10 @@ public sealed class MemoryEngineTests : IDisposable
     {
         private readonly Spool? _to;
 
-        internal KeptPages(Work work, Spool? to)
+        internal KeptPages(Work work, Spool? to, bool isReader = false)
         {
             _to = to;
-            Space = work.Open(this);
+            Space = isReader ? work.OpenReader(this) : work.Open(this);
         }
 
         internal Workspace Space { get; }

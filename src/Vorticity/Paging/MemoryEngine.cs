@@ -972,13 +972,14 @@ internal sealed class MemoryEngine
     /// lanes that wait as well: who lays a state out has its page, whatever the ceiling; or any state that gives something
     /// goes, an older work's too, since that does not go on by itself; or one of them is told, and gives up what it keeps or
     /// does with less, once no other waiter has a state that would give it all it lacks: one that waits for a batch, which can
-    /// be cut where a step cannot; of a lane that has something to give up (<see cref="MemoryHolder.Yields"/>); the one that has
-    /// the most, or the others would still lack it; then the youngest work's. Whether there was one.
+    /// be cut, then a merge, which can read fewer runs at once, where any other step cannot do with less; of a lane that has
+    /// something to give up (<see cref="MemoryHolder.Yields"/>); the one that has the most, or the others would still lack it;
+    /// then the youngest work's. Whether there was one.
     /// </summary>
     private bool TryRelease()
     {
         Waiter? told = null;
-        (bool IsBatch, bool Yields, long Held, long Age, long Arrival) rank = default;
+        (int DoesWithLess, bool Yields, long Held, long Age, long Arrival) rank = default;
         foreach (Waiter waiter in CollectionsMarshal.AsSpan(_line))
         {
             if (waiter.StuckPass != _pass)
@@ -994,8 +995,13 @@ internal sealed class MemoryEngine
             }
 
             (bool yields, long held) = Kept(waiter);
-            (bool IsBatch, bool Yields, long Held, long Age, long Arrival) own =
-                (waiter.Holder is Room, yields, held, waiter.Holder.Work.Age, waiter.Arrival);
+            int doesWithLess = waiter.Holder switch
+            {
+                Room => 2,
+                Workspace { TakesBack: true } => 1,
+                _ => 0,
+            };
+            (int DoesWithLess, bool Yields, long Held, long Age, long Arrival) own = (doesWithLess, yields, held, waiter.Holder.Work.Age, waiter.Arrival);
             if (told is null || own.CompareTo(rank) > 0)
             {
                 told = waiter;
@@ -1014,8 +1020,9 @@ internal sealed class MemoryEngine
         }
 
         // Its own state may be what another waits for, which nothing else would have go: told first, a question would fail.
-        foreach (Waiter waiter in CollectionsMarshal.AsSpan(_line))
+        for (int at = 0; at < _line.Count; at++)
         {
+            Waiter waiter = _line[at];
             if (waiter != told && waiter.StuckPass == _pass && waiter.Under is { } under && Largest(waiter, under, spares: false, out long all) is { } other
                 && all >= under.Lack(Needed(waiter.Holder), laysOut: false) && TryLayOut(waiter, other))
             {
@@ -1597,10 +1604,11 @@ internal sealed class MemoryEngine
     /// <summary>
     /// Whether laying <paramref name="space"/> out for <paramref name="waiter"/> would get neither anywhere: it gave nothing the last
     /// time; or it is what a merge reads of its runs, which went twice before the merge had it all at once. Two merges would each
-    /// have the other's go for good. An older work may have it: it ends first, whatever the younger does.
+    /// have the other's go for good. An older work may have it: it ends first, whatever the younger does; and so may any state
+    /// that rows are added to, which gets further, and then gives their batch back.
     /// </summary>
     private static bool IsInVain(Waiter waiter, Workspace space) =>
-        space.GaveNothing && (space == waiter.Holder || (space.TakesBack && waiter.Holder.Work.Age >= space.Work.Age));
+        space.GaveNothing && (space == waiter.Holder || (space.TakesBack && waiter.Holder is not Workspace { TakesBack: false } && waiter.Holder.Work.Age >= space.Work.Age));
 
     /// <summary>Whether a lane of <paramref name="work"/> waits for memory.</summary>
     private bool Waits(Work work)
@@ -1679,11 +1687,18 @@ internal sealed class MemoryEngine
         }
     }
 
-    /// <summary>Tells <paramref name="waiter"/> to lay <paramref name="space"/> out in pages; false when a step took hold of it meanwhile.</summary>
+    /// <summary>Tells <paramref name="waiter"/> to lay <paramref name="space"/> out in pages; false when a step took hold of it, or pinned it, meanwhile.</summary>
     private bool TryLayOut(Waiter waiter, Workspace space)
     {
         if (!space.TryHold())
         {
+            return false;
+        }
+
+        if (space.IsPinned)
+        {
+            // By its lane, in a step between the choice of it and now.
+            space.EndHold();
             return false;
         }
 
