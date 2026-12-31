@@ -56,6 +56,7 @@ two columns of a file, and it buys names, batches by default, and no cap on the 
 | on | operators | returns |
 |---|---|---|
 | `Scan<TRecord>` | `Where`, `Rows`, `OrderBy`, `OrderByDescending`, `With` | `Scan<TRecord>` |
+| `Scan<TRecord>` | `TakeBy(n, r => key)` | `Scan<TRecord>` over the rows kept ([`TakeBy`](#76-takeby)) |
 | `Scan<TRecord>` | `Select(r => e)`, or `Select(r => (e1, e2, …))` | `Projection<T>`, or `Projection` for several values ([select on a scan](#73-select-on-a-scan)) |
 | `Scan<TRecord>` | `GroupBy(r => …)` | `GroupedScan<TRecord, TKey>` ([keys](#4-keys)) |
 | `GroupedScan` | `Where(g => …)`, `OrderBy`, `OrderByDescending`, `Skip`, `Take` | `GroupedScan`, and once ordered `OrderedGroupedScan`, which adds `ThenBy` and `ThenByDescending` |
@@ -970,6 +971,25 @@ await writer.WriteAsync(hourlyByEndpoint.As<EndpointHour>());
 On a log sorted by time the groups stream ([a group by that streams](#23-a-group-by-that-streams)), so
 the rollup of a year holds the endpoints of one hour, not of the year, and its averages are the same
 bits however the log was split ([sums](#51-sums-exact-and-the-same-bits-whatever-the-cut)).
+
+### 7.6 `TakeBy`
+
+`scan.TakeBy(n, r => r.Key)` keeps the first `n` rows of each value of a key, in the scan's order, or in the
+order of the file without one. A key of several columns is a tuple, and a null is a value like another. The
+rows kept come in the scan's order too, ties to the earlier row, so the answer is the same at any degree. The
+result is a `Scan<TRecord>`: a filter, a group by or a `Take` that follows applies to the rows kept.
+
+The key, the order and the place of each row are read alone, each lane its own part of the rows
+(`Scan/FirstRows.cs`). A lane sorts what it gathered as often as it doubles and keeps the first `n` rows of each
+value, so a key of few values holds a few rows whatever the file does. When its first 65 536 rows leave more than
+an eighth of them, the key has many values, and the lane gives its rows from then on to 128 parts, cut by the hash
+of the key, which all the lanes add to: each is sorted in a core's cache, cut down in the same way, and the lanes
+end the parts side by side. The other columns are then read at the places kept, those a question asks for alone.
+
+The rows are sorted by a hash of their key, 96 bits under a seed drawn once a process, rather than by the key: they
+have to lie together, in no order of the keys. A key that holds a decimal or a list is sorted by its own values. A
+source that reads no row by its place, a query's result, is read once, its rows carried whole through the sort.
+Everything held is a sort's ([memory](#95-memory)): it goes to the disk under a budget that has no room for it.
 
 ## 8. One row: the aggregates of the whole scan
 
