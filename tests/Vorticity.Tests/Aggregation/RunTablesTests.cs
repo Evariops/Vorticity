@@ -142,6 +142,27 @@ public sealed partial class RunTablesTests
         }
     }
 
+    /// <summary>Lanes that take their batches a part at a time, for want of room, as they begin to fold together: no row is left out.</summary>
+    [Fact]
+    public async Task LanesShortOfRoomFoldEveryRowTogether()
+    {
+        (string path, Row[] rows) = await s_file.Value;
+        await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = 8);
+        await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+        var totals = file.Scan<Row>().GroupBy(r => r.Key).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value), g.Min(r => r.Price), g.Average(r => r.Price)));
+        ((AggregationQuery)totals.Query).Plan.Watch = static lanes => Array.ForEach(lanes, static lane => lane.TakeAtOnce(1));
+        long count = 0;
+        long sum = 0;
+        await foreach (Total total in totals.As<Total>().ToRecordsAsync(Ct))
+        {
+            count += total.Count;
+            sum += total.Sum;
+        }
+
+        Assert.Equal((Rows, rows.Sum(r => (long)r.Value)), (count, sum));
+        Assert.SkipUnless(((AggregationQuery)totals.Query).Plan.LastRun!.IsTogether, "Too few lanes ran at once for them to fold together.");
+    }
+
     private static async Task<(string Path, Row[] Rows)> WriteAsync()
     {
         string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"vorticity-runs-{Guid.NewGuid():N}.vortex");

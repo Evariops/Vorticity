@@ -44,6 +44,7 @@ Vorticity.Tests.ObjectStorage.UploadTests.APutBoundedInLengthStreamsWhereAnUnkno
 #
 # A method that tells what the lanes did together, where a machine busy elsewhere may run too few of them at once.
 Vorticity.Tests.Aggregation.RunTablesTests.LanesThatFoldTogetherGiveEveryGroupOnce
+Vorticity.Tests.Aggregation.RunTablesTests.LanesShortOfRoomFoldEveryRowTogether
 Vorticity.Tests.Aggregation.RunTablesTests.SketchesFoldedTogetherAreThoseOfOneLane
 #
 # A case that holds in a 64-bit process only: the runner of the 32-bit one passes it over (HostProcess says why).

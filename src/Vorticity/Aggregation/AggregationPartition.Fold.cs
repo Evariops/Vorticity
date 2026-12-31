@@ -239,7 +239,11 @@ internal sealed partial class AggregationPartition
             return false;
         }
 
-        if (batch.SelectedRows == 0 || !Ready(batch))
+        // Every row of it, even as the lane's own table takes a part at a time for want of room.
+        (int part, _partRows) = (_partRows, int.MaxValue);
+        bool isLeft = batch.SelectedRows > 0 && Ready(batch);
+        _partRows = part;
+        if (!isLeft)
         {
             // No row is left of it.
             Unready();
@@ -317,6 +321,9 @@ internal sealed partial class AggregationPartition
     private int _partFrom;
     private int _partRows = int.MaxValue;
     private int _growsBy = int.MaxValue;
+
+    /// <summary>Has the table take <paramref name="rows"/> rows of the next batch at once, as after it was refused room for more: for the tests.</summary>
+    internal void TakeAtOnce(int rows) => _partRows = rows;
 
     /// <summary>The rows of the part of <paramref name="batch"/> being folded.</summary>
     private int PartOf(RecordBatch batch) => Math.Min(_partRows, batch.RowCount - _partFrom);
