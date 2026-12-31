@@ -191,6 +191,74 @@ internal sealed class ExternalSort : ISpillable, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Keeps of the rows that lie in memory the first <paramref name="keep"/> of each value of the first <paramref name="keys"/>
+    /// columns of the chain, sorted. Nothing when they went to pages.
+    /// </summary>
+    internal async ValueTask TrimByAsync(int keep, int keys, CancellationToken cancellationToken)
+    {
+        for (bool isDone = false; !isDone;)
+        {
+            using Step step = await _space.StepAsync(cancellationToken);
+            isDone = _store is not { Rows: > 0 } store || TryTrimBy(store, keep, keys);
+        }
+    }
+
+    private bool TryTrimBy(StructStore store, int keep, int keys)
+    {
+        CanonicalArena arena = new CanonicalArena(64, _space.Account);
+        StructStore kept = NewStore(_dtype, _space.Account);
+        ColumnOrder[] chain = [];
+        try
+        {
+            int rows = store.Rows;
+            int root = store.Build(arena, rows);
+            Rank(arena, root, rows).Dispose();
+            chain = Chain(arena, root, rows);
+            Span<int> positions = _positions.AsSpan(0, rows);
+            int count = 0;
+            int met = 0;
+            int last = -1;
+            _ranked = false;
+            foreach (int row in positions)
+            {
+                met = last >= 0 && IsSame(last, row) ? met + 1 : 1;
+                last = row;
+                positions[count] = row;
+                count += met <= keep ? 1 : 0;
+            }
+
+            StoreRows.Append(kept, arena, CanonicalFilter.Apply(arena, root, positions[..count]), validated: true);
+            _ = kept.Build(arena, kept.Rows);
+            kept.Commit();
+            (_store, kept) = (kept, store);
+            return true;
+        }
+        catch (VortexMemoryException) when (_space.IsRefused)
+        {
+            return false;
+        }
+        finally
+        {
+            Array.ForEach(chain, static order => order.Release());
+            arena.Reset();
+            kept.Release();
+        }
+
+        bool IsSame(int a, int b)
+        {
+            for (int k = 0; k < keys; k++)
+            {
+                if (chain[k].Compare(a, b) != 0)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
+
     /// <summary>The rows in order, a batch of the delivered columns at a time, once the last is gathered. The sort is disposed of after it.</summary>
     internal IAsyncEnumerator<RecordBatch> SortedAsync(CancellationToken cancellationToken)
     {

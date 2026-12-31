@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -92,7 +93,22 @@ internal abstract class ProjectedColumn
 /// <summary>The scan's column, as it lies in the batch: its encoding kept, nothing copied.</summary>
 internal sealed class ReadColumn(string name, VortexType type, FieldExpr field) : ProjectedColumn(name, type)
 {
+    /// <summary>The scan's column.</summary>
+    internal FieldExpr Field => @field;
+
     internal override int Node(CanonicalArena arena, int root, int rows, VortexSession session) => FilterEvaluator.Resolve(arena, root, field, rows);
+}
+
+/// <summary>A column of the scan delivered as it is, whatever its .NET type.</summary>
+internal sealed class WholeElement(ColumnSym source) : IProjectionElement
+{
+    public ColumnSym Source => source;
+
+    public ProjectedColumn Column(string name) => new ReadColumn(name, source.Type, source.Field);
+
+    public ProjectedColumn Column(VortexField member, int position, Type record) => Column(member.Name);
+
+    public IResultNode Key(int component) => throw new NotSupportedException("A column of no .NET type is no key.");
 }
 
 /// <summary>The scan's column read as <typeparamref name="T"/> and written into a column of another storage: a timestamp of another unit.</summary>
@@ -143,6 +159,12 @@ internal sealed class ProjectionQuery : ResultQuery
     {
     }
 
+    /// <summary>A projection whose columns have the names given.</summary>
+    internal ProjectionQuery(AggregationHost host, IProjectionElement[] elements, IReadOnlyList<string> names)
+        : this(host, elements, [.. elements.Select((element, at) => element.Column(names[at]))], 0, long.MaxValue)
+    {
+    }
+
     private ProjectionQuery(AggregationHost host, IProjectionElement[] elements, ProjectedColumn[] columns, long skip, long take)
     {
         Host = host;
@@ -161,6 +183,9 @@ internal sealed class ProjectionQuery : ResultQuery
     internal long Skip { get; }
 
     internal long Take { get; }
+
+    /// <summary>How many rows of each value of a key it delivers; null for all of them.</summary>
+    internal RowsBy? By { get; init; }
 
     internal override VortexSchema Schema
     {
@@ -192,7 +217,7 @@ internal sealed class ProjectionQuery : ResultQuery
     /// over to <paramref name="handover"/>'s consumer when every column of them lies in the source's own batch.
     /// </summary>
     internal override IAsyncEnumerator<RecordBatch> BatchesAsync(Work? work, BatchHandover? handover, CancellationToken cancellationToken) =>
-        new ProjectedBatches(this, cancellationToken, work, Array.TrueForAll(Columns, column => column is ReadColumn) ? handover : null);
+        new ProjectedBatches(this, cancellationToken, work, By is null && Array.TrueForAll(Columns, column => column is ReadColumn) ? handover : null);
 
     internal override ValueTask<ScanPlan> ExplainAsync(bool analyze, CancellationToken cancellationToken) =>
         Host.Source.PlanAsync(SourceSpec(keepEncodings: true, out _), analyze, cancellationToken);
@@ -211,13 +236,13 @@ internal sealed class ProjectionQuery : ResultQuery
             columns[i] = Elements[i].Column(record[i], i, type);
         }
 
-        return new ProjectionQuery(Host, Elements, columns, Skip, Take);
+        return new ProjectionQuery(Host, Elements, columns, Skip, Take) { By = By };
     }
 
     internal override ResultQuery Limit(long skip, long take)
     {
         (long from, long count) = Within(Skip, Take, skip, take);
-        return new ProjectionQuery(Host, Elements, Columns, from, count);
+        return new ProjectionQuery(Host, Elements, Columns, from, count) { By = By };
     }
 
     /// <summary>The distinct values of the projection, each the first time it is met.</summary>
@@ -258,7 +283,7 @@ internal sealed class ProjectionQuery : ResultQuery
             VariantKeys = variantKeys,
         };
         narrowed = false;
-        if ((Skip > 0 || Take != long.MaxValue) && Host.Source is FileScanSource file
+        if ((Skip > 0 || Take != long.MaxValue) && By is null && Host.Source is FileScanSource file
             && spec.Filter is null && !spec.MatchesNothing && spec.OrderPath is null && spec.Take is null)
         {
             RowRange whole = new RowRange(0, file.File.RowCount);
@@ -332,11 +357,13 @@ internal sealed class ProjectedBatches : IAsyncEnumerator<RecordBatch>
             ScanSource source = _query.Host.Source;
 
             // A window of an order the source reads cheaper late: the places of its rows first, then those rows (spec G, 2).
-            _projected = _spec.OrderPath is { } order && _end != long.MaxValue
+            _projected = _query.By is null && _spec.OrderPath is { } order && _end != long.MaxValue
                 && await source.Rows.ReadsTopLateAsync(new ColumnFieldExpr(order), _spec.Descending, _end, _spec.Options.UseIndexes, _cancellationToken).ConfigureAwait(false);
-            _inner = _projected
+            _inner = _query.By is { } by ? FirstRows.BatchesAsync(source, _spec, _query, by, _cancellationToken).GetAsyncEnumerator(_cancellationToken)
+                : _projected
                 ? TopRows.BatchesAsync(source, _spec, _query.Columns, _end, _query.Counters, _cancellationToken).GetAsyncEnumerator(_cancellationToken)
                 : source.Rows.BatchesAsync(_spec, _query.Counters).GetAsyncEnumerator(_cancellationToken);
+            _projected = _projected || _query.By is not null;
         }
 
         // Once the window is served the scan is asked for nothing more: a Take stops the reads.

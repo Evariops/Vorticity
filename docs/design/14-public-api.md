@@ -115,7 +115,8 @@ structs, and a nullable registered extension is refused with VX1005.
 ### 5.1 `Scan<TRecord>`
 
 `file.Scan<TRecord>()` reads the columns the record names and nothing else. `Where` adds a predicate,
-`Rows` a range or a set of row indices, `OrderBy` or `OrderByDescending` a key order, and
+`Rows` a range or a set of row indices, `OrderBy` or `OrderByDescending` a key order, `TakeBy` the
+first rows of each value of a key, and
 `With(ScanOptions)` the scan's batch cap, prefetch, degree, compaction and switches
 (`Scan/Scan.Typed.cs`, `Scan/ScanOptions.cs`). `Select` and `GroupBy` turn it into a query of values
 or of groups (see [queries](#55-queries-select-group-aggregate)). A scan is consumed with

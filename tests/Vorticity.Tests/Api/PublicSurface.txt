@@ -2029,6 +2029,8 @@ Vorticity:     method Scan<TRecord> OrderBy<TKey>(Func<Probe<TRecord>, Sym<TKey>
 Vorticity:     method Scan<TRecord> OrderByDescending<TKey>(Func<Probe<TRecord>, Sym<TKey>>)
 Vorticity:     method Scan<TRecord> Rows(ReadOnlySpan<long>)
 Vorticity:     method Scan<TRecord> Rows(RowRange)
+Vorticity:     method Scan<TRecord> TakeBy(int, Func<Probe<TRecord>, ITuple>)
+Vorticity:     method Scan<TRecord> TakeBy<TKey>(int, Func<Probe<TRecord>, Sym<TKey>>)
 Vorticity:     method Scan<TRecord> Where(Func<Probe<TRecord>, Predicate>)
 Vorticity:     method Scan<TRecord> With(ScanOptions)
 Vorticity:     method Scan<TRecord> WithCancellation(CancellationToken)
