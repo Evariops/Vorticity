@@ -1247,7 +1247,7 @@ internal sealed class MemoryEngine
                 return Tell(waiter, new Answer(AnswerKind.TooMuch));
             }
 
-            if (space.Wanted > 0 && !waiter.Gives && IsHeldBack(space, space.Wanted))
+            if (space.Wanted > 0 && !waiter.Gives && !waiter.HasCleared && IsHeldBack(space, space.Wanted))
             {
                 // Room there is, for others, who lack none: it is looked at again as the older works give theirs back.
                 waiter.LacksUnder(null);
