@@ -1258,7 +1258,8 @@ internal sealed class MemoryEngine
                 return TryLayOut(waiter, space) ? Verdict.Answered : Verdict.Passed;
             }
 
-            if (space.Away + space.Wanted > most || (whole > most && !waiter.Gives))
+            // One that asks for nothing goes on with what it holds, though a ceiling that moves is under that by now.
+            if (space.Away + space.Wanted > most || (whole > most && !waiter.Gives && space.Away + space.Wanted > 0))
             {
                 return Tell(waiter, new Answer(AnswerKind.TooMuch));
             }
