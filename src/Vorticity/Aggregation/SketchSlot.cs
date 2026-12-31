@@ -34,6 +34,9 @@ internal interface IGroupSketch<TSelf>
     /// </summary>
     void Drain(TSelf other);
 
+    /// <summary>Merges <paramref name="other"/> into this sketch, and leaves it as it is: refused room halfway, this one holds part of it, and is let go of.</summary>
+    void Merge(TSelf other);
+
     /// <summary>Merges a sketch in the form a table of sketches keeps it into this one.</summary>
     void MergeEncoded(ReadOnlySpan<byte> bytes);
 
@@ -460,7 +463,14 @@ internal abstract class SketchSlot<TSketch, TFirst, TResult> : AggregateSlot<TRe
         long before = mine.Bytes;
         try
         {
-            mine.Drain(sketch);
+            if (LeavesOther)
+            {
+                mine.Merge(sketch);
+            }
+            else
+            {
+                mine.Drain(sketch);
+            }
         }
         finally
         {

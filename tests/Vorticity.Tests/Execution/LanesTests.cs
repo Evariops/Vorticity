@@ -189,7 +189,7 @@ public sealed class LanesTests
         IOException thrown = await Assert.ThrowsAsync<IOException>(async () => await Lanes.RunAsync(
             lanes,
             4,
-            async worker =>
+            async (worker, _) =>
             {
                 if (worker == faulty)
                 {
@@ -199,6 +199,7 @@ public sealed class LanesTests
 
                 await Task.Delay(Timeout.Infinite, failed.Token);
             },
+            static () => false,
             failed));
         Assert.Equal($"worker {faulty}", thrown.Message);
     }
@@ -210,7 +211,62 @@ public sealed class LanesTests
         using CancellationTokenSource failed = new CancellationTokenSource();
         await failed.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            async () => await Lanes.RunAsync(lanes, 3, worker => new ValueTask(Task.Delay(Timeout.Infinite, failed.Token)), failed));
+            async () => await Lanes.RunAsync(lanes, 3, (_, _) => new ValueTask(Task.Delay(Timeout.Infinite, failed.Token)), static () => false, failed));
+    }
+
+    /// <summary>Items that begin with no lane free but the caller's are shared with those given back meanwhile, each item run once.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ItemsAreSharedWithTheLanesGivenBackMeanwhile(bool asynchronous)
+    {
+        LaneBudget budget = new LaneBudget(4);
+        Assert.True(budget.TryEnter(out long own));
+        long[] held = Lanes.Take(budget, 4);
+        Assert.Equal(3, held.Length);
+        int[] runs = new int[10_000];
+        System.Collections.Concurrent.ConcurrentDictionary<int, int> threads = [];
+        await (asynchronous
+            ? Lanes.ForAsync(
+                budget,
+                runs.Length,
+                4,
+                async (item, _) =>
+                {
+                    Run(item);
+                    await Task.Yield();
+                },
+                Ct)
+            : Lanes.ForAsync(budget, runs.Length, 4, Run, Ct)).AsTask().WaitAsync(TimeSpan.FromSeconds(60), Ct);
+        budget.Exit(own);
+        Assert.All(runs, count => Assert.Equal(1, count));
+        Assert.True(threads.Count > 1, "every item ran on the caller's thread");
+        Assert.InRange(budget.PeakHeld, 2, 4);
+        await LaneCrewTests.AssertEveryLaneBackAsync(budget);
+
+        void Run(int item)
+        {
+            Interlocked.Increment(ref runs[item]);
+            _ = threads.TryAdd(Environment.CurrentManagedThreadId, item);
+            if (item == 10)
+            {
+                foreach (long entered in held)
+                {
+                    budget.Exit(entered);
+                }
+
+                budget.ResetPeak();
+            }
+
+            // Work enough for the helpers to come before it is done.
+            double sum = item;
+            for (int i = 0; i < 20_000; i++)
+            {
+                sum = Math.Sqrt(sum + i);
+            }
+
+            Assert.True(sum > 0);
+        }
     }
 
     /// <summary>A helper that finds no lane free as it starts leaves its share: the workers share the work, and all of it is done.</summary>

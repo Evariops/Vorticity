@@ -711,6 +711,9 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
     // The account the pairs and the counts grow under, the query's memory's.
     private TableArrays _account = TableArrays.Uncounted;
 
+    // The pairs of the share being counted, of a slot that counts shares of groups' values (CountShares); null for any other.
+    private PairSet<TValue>? _share;
+
     internal FixedDistinctSlot(StorageKind kind) => _kind = kind;
 
     internal override void Govern(TableArrays account)
@@ -724,6 +727,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
     internal override void Release()
     {
         _pairs.Release();
+        _share?.Release();
         _set?.Release();
         _bits?.Release();
         _bits = null;
@@ -774,7 +778,78 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
 
         _pairs.EnsureGroups(groups);
         _groups = Math.Max(_groups, groups);
+        if (_pairs.TurnsToLay())
+        {
+            Lay();
+        }
     }
+
+    internal override bool IsLaid => _pairs.Laid is not null;
+
+    internal override void MayLay(Func<bool>? takes)
+    {
+        if (_set is null && _sets is null)
+        {
+            _pairs.MayLay(takes);
+        }
+    }
+
+    /// <summary>The pairs laid by part: each group is counted with the other lanes' from then on.</summary>
+    private void Lay()
+    {
+        _pairs.Lay(default);
+        _counts.AsSpan(0, _groups).Clear();
+    }
+
+    internal override void CutByPart()
+    {
+        // One group's values lie in the order of their hash as they are.
+        if (_set is null && !_counted && !IsLaid)
+        {
+            Lay();
+        }
+    }
+
+    internal override void CountShares(bool isOne) => _share = isOne ? null : new PairSet<TValue>(_account);
+
+    internal override void MergeShare(AggregateSlot other, ReadOnlySpan<int> map, HashShare share)
+    {
+        FixedDistinctSlot<TValue> source = (FixedDistinctSlot<TValue>)other;
+        if (_share is not { } pairs)
+        {
+            Span<TValue> some = stackalloc TValue[Gathering];
+            for (long at = 0; at >= 0;)
+            {
+                int count = source.CopyShare(0, share, ref at, some);
+                AddAll(some[..count]);
+            }
+
+            return;
+        }
+
+        (int from, int to) = LaidPairs<TValue>.PartsOf(share);
+        for (int part = from; part < to; part++)
+        {
+            // As many pairs as the largest lane laid, which may all be distinct.
+            LaidPairs<TValue> laid = source._pairs.Laid!;
+            pairs.Reserve(laid.CountOf(part));
+            LaidPairs<TValue>.Walk walk = laid.Of(part);
+            while (walk.Next(out ReadOnlySpan<PairEntry<TValue>> run))
+            {
+                pairs.Add(run, map);
+            }
+        }
+    }
+
+    internal override void DropShare()
+    {
+        _share?.Clear();
+        _set?.Clear();
+        _bits?.Clear();
+        _judged = 0;
+    }
+
+    internal override void BeginShare(HashShare share) => _pairs.Order(share);
 
     /// <summary>The set of <paramref name="group"/>'s values, made, or taken from those let go, the first time.</summary>
     private DistinctValues<TValue> SetOf(int group) => _sets![group] ?? NewSet(group);
@@ -1147,6 +1222,27 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
             return;
         }
 
+        if (_counted)
+        {
+            // Of the groups alone: their values are counted a share at a time, by others.
+            return;
+        }
+
+        if (_share is { } share)
+        {
+            Span<TValue> some = stackalloc TValue[Gathering];
+            for (int i = 0; i < from.Length; i++)
+            {
+                for (long at = 0; at >= 0;)
+                {
+                    int count = source.CopyShare(from[i], HashShare.All, ref at, some);
+                    share.Add(into[i], some[..count]);
+                }
+            }
+
+            return;
+        }
+
         if (_set is not null)
         {
             if (!from.IsEmpty)
@@ -1354,6 +1450,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
             return;
         }
 
+        _share?.CountInto(_counts);
         for (int group = 0; group < _groups; group++)
         {
             _counts[group] += Live(group);
@@ -1371,6 +1468,8 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
         }
 
         _counted = true;
+        _share?.Release();
+        _share = null;
         _pairs.Release();
         _set?.Release();
         _bits?.Release();
@@ -1499,9 +1598,9 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
         {
             _ = SetOf(group).Add(value);
         }
-        else if (_pairs.Add(group, value))
+        else
         {
-            _counts[group]++;
+            _pairs.AddMany(group, new ReadOnlySpan<TValue>(in value), _counts);
         }
     }
 }

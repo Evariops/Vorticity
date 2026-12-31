@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Vorticity.Aggregating;
 
@@ -70,6 +71,28 @@ internal sealed class HeldTables(AggregationPartition[] tables, Packets packets)
         }
 
         return true;
+    }
+
+    /// <summary>Whether the states of the groups but their distinct values were taken from the tables, and are laid out with them no more.</summary>
+    internal bool StatesTaken { get; private set; }
+
+    /// <summary>The states of the groups are taken, as <see cref="TryTake"/> says of a packet.</summary>
+    internal bool TryTakeStates(int layouts)
+    {
+        lock (_gate)
+        {
+            StatesTaken = _layouts == layouts;
+            return StatesTaken;
+        }
+    }
+
+    /// <summary>Has every table go to pages: a packet needs more memory than there is beside them.</summary>
+    internal async ValueTask LayOutAsync(CancellationToken cancellationToken)
+    {
+        foreach (AggregationPartition table in tables)
+        {
+            await table.EmptyAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Lets go of the tables.</summary>

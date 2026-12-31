@@ -132,7 +132,7 @@ internal static class GrowthReads
         int lanes = Math.Clamp(degree, 1, ranges.Count);
         if (work is not null)
         {
-            lanes = work.Lanes(lanes, AggregationEngine.LanePages);
+            lanes = work.Lanes(lanes);
             pass = AggregationEngine.Batched(pass, work, lanes);
         }
 

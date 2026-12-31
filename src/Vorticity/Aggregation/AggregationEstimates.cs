@@ -396,12 +396,13 @@ internal sealed class EstimateRun
         await Execution.Lanes.RunAsync(
             source.Session.Lanes,
             Math.Max(1, workers),
-            async _ =>
+            async (_, more) =>
             {
                 int at;
                 while (!_gaveUp && (at = Interlocked.Increment(ref next[0])) < drawn.Count)
                 {
                     token.ThrowIfCancellationRequested();
+                    more?.Grow();
                     (int stratum, RowRange range, int ranges) = drawn[at];
                     AggregationQuery part = _question.Ranged(new RangeHost(_question.Host, range, _counters));
                     IAsyncEnumerator<RecordBatch> groups = part.GroupsAsync(token);
@@ -417,6 +418,7 @@ internal sealed class EstimateRun
                     Execution.Atomic.Add(ref _read, range.Length);
                 }
             },
+            () => Volatile.Read(ref next[0]) + 1 < drawn.Count,
             failed).ConfigureAwait(false);
     }
 

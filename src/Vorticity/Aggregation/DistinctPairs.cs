@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Vorticity.Buffers;
 using Vorticity.Paging;
 using Vorticity.Writing;
@@ -58,6 +59,147 @@ internal sealed class DistinctPairs<TValue>
     // The account its blocks grow under, the query's memory's.
     private TableArrays _account = TableArrays.Uncounted;
 
+    // The pairs laid by part instead, once most rows bring a new one and whoever holds the pairs may (MayLay).
+    private LaidPairs<TValue>? _laid;
+    private Func<bool>? _takes;
+
+    // The rows added, those there were when it was last judged whether to lay, with the pairs held then, and the pairs at which
+    // it is judged again; or at which pairs laid are looked at for repeats.
+    private long _rows;
+    private long _rowsJudged;
+    private long _pairsJudged;
+    private long _judgeAt = LaidFrom;
+
+    /// <summary>The pairs a table holds, past a private cache, from which they may be laid by part.</summary>
+    private const int LaidFrom = 1 << 16;
+
+    /// <summary>The pairs laid from which they are looked at for repeats.</summary>
+    private const int RepeatsFrom = 1 << 20;
+
+    /// <summary>The pairs a group has at least, on the mean, for them to be laid: a share of the values is counted over every group.</summary>
+    private const int PairsPerGroup = 16;
+
+    /// <summary>The pairs laid by part; null for a table, or bits.</summary>
+    internal LaidPairs<TValue>? Laid => _laid;
+
+    /// <summary>The pairs may be laid by part, when <paramref name="takes"/> says so as they are about to.</summary>
+    internal void MayLay(Func<bool>? takes) => _takes = takes;
+
+    /// <summary>
+    /// The pairs of a table, or of bits, laid by part of their values' hash; or of <paramref name="parts"/>, by value, a text's
+    /// number. The counts of groups are no more: the caller forgets them.
+    /// </summary>
+    /// <exception cref="NoRoomException">There is no room for them beside the table: nothing changed.</exception>
+    internal void Lay(ReadOnlySpan<byte> parts)
+    {
+        LaidPairs<TValue> laid = new LaidPairs<TValue>(_account);
+        try
+        {
+            Span<int> groups = stackalloc int[Gathered];
+            Span<TValue> values = stackalloc TValue[Gathered];
+            Walk walk = All();
+            for (bool more = true; more;)
+            {
+                int count = 0;
+                while (count < Gathered && (more = walk.Next(out groups[count], out values[count])))
+                {
+                    count++;
+                }
+
+                Lay(laid, groups[..count], values[..count], parts);
+            }
+        }
+        catch (NoRoomException)
+        {
+            laid.Release();
+            throw;
+        }
+
+        LetGoTable();
+        _bits?.Release();
+        _bits = null;
+        _laid = laid;
+        _judgeAt = Math.Max(RepeatsFrom, 2 * laid.Count);
+    }
+
+    /// <summary>The pairs gathered to be laid together.</summary>
+    private const int Gathered = 256;
+
+    private static void Lay(LaidPairs<TValue> laid, ReadOnlySpan<int> groups, ReadOnlySpan<TValue> values, ReadOnlySpan<byte> parts)
+    {
+        if (parts.IsEmpty)
+        {
+            laid.Add(groups, values);
+            return;
+        }
+
+        laid.Add(groups, MemoryMarshal.Cast<TValue, int>(values), parts);
+    }
+
+    /// <summary>
+    /// Whether the pairs to come are laid by part, those held too: most of the last rows brought a new one to a table past a
+    /// private cache, of few groups. The counts of the groups are then to be forgotten.
+    /// </summary>
+    internal bool TurnsToLay()
+    {
+        if (_takes is null || _laid is not null || Count < _judgeAt)
+        {
+            return false;
+        }
+
+        long rows = _rows - _rowsJudged;
+        bool isNew = (Count - _pairsJudged) * 2 >= rows;
+        (_rowsJudged, _pairsJudged, _judgeAt) = (_rows, Count, 2 * Count);
+        return isNew && Count / Math.Max(1, _groups) >= PairsPerGroup && _account.TryAhead(LaidPairs<TValue>.BytesOf(Count)) && _takes();
+    }
+
+    /// <summary>
+    /// Whether pairs laid come back too often to stay so: they are a table again, each counted at its group in
+    /// <paramref name="counts"/>. Refused the room for the table, they stay laid.
+    /// </summary>
+    private bool TurnsToTable(Span<long> counts)
+    {
+        if (_laid is not { } laid || laid.Count < _judgeAt)
+        {
+            return false;
+        }
+
+        _judgeAt = 2 * laid.Count;
+        if (!laid.Repeats())
+        {
+            return false;
+        }
+
+        _laid = null;
+        try
+        {
+            for (int part = 0; part < LaidPairs<TValue>.Parts; part++)
+            {
+                LaidPairs<TValue>.Walk walk = laid.Of(part);
+                while (walk.Next(out ReadOnlySpan<PairEntry<TValue>> run))
+                {
+                    foreach (ref readonly PairEntry<TValue> pair in run)
+                    {
+                        counts[pair.Group] += Add(pair.Group, pair.Value) ? 1 : 0;
+                    }
+                }
+            }
+        }
+        catch (NoRoomException)
+        {
+            LetGoTable();
+            _bits?.Release();
+            _bits = null;
+            counts.Clear();
+            _laid = laid;
+            return false;
+        }
+
+        laid.Release();
+        _takes = null;
+        return true;
+    }
+
     /// <summary>The pairs a new table takes before it doubles.</summary>
     private const int FirstPairs = 16;
 
@@ -73,14 +215,18 @@ internal sealed class DistinctPairs<TValue>
         LetGoTable();
         _bits?.Release();
         _bits = null;
+        _laid?.Release();
+        _laid = null;
+        Scratch.Return(ref _ordered);
+        Scratch.Return(ref _starts);
     }
 
-    /// <summary>The pairs held.</summary>
-    internal long Count => _bits?.Count ?? _count;
+    /// <summary>The pairs held; laid, one met twice counted twice.</summary>
+    internal long Count => _laid?.Count ?? _bits?.Count ?? _count;
 
     /// <summary>The bytes of the pairs, the slots and the groups' chains, at their capacity; or the bits'.</summary>
     internal long Footprint =>
-        (_bits?.Footprint ?? 0) + ((long)_pairs.Length * Unsafe.SizeOf<Pair>()) + ((long)(_slots.Length + _first.Length) * sizeof(int)) + _tags.Length;
+        (_laid?.Footprint ?? 0) + (_bits?.Footprint ?? 0) + ((long)_pairs.Length * Unsafe.SizeOf<Pair>()) + ((long)(_slots.Length + _first.Length) * sizeof(int)) + _tags.Length;
 
     /// <summary>Tells the pairs there are <paramref name="groups"/> groups at least from now on.</summary>
     internal void EnsureGroups(int groups)
@@ -128,9 +274,20 @@ internal sealed class DistinctPairs<TValue>
     /// <summary>
     /// Adds the pairs (<c>groups[i]</c>, <c>values[i]</c>), each new one counted at its group in <paramref name="counts"/>.
     /// </summary>
-    internal void AddMany(ReadOnlySpan<int> groups, ReadOnlySpan<TValue> values, Span<long> counts)
+    /// <param name="groups">The groups.</param>
+    /// <param name="values">Their values.</param>
+    /// <param name="counts">The pairs of each group; of pairs laid, none.</param>
+    /// <param name="parts">The part of each value by its number, a text's; empty for the values' own hash.</param>
+    internal void AddMany(ReadOnlySpan<int> groups, ReadOnlySpan<TValue> values, Span<long> counts, ReadOnlySpan<byte> parts = default)
     {
         values = values[..groups.Length];
+        if (_laid is { } laid && !TurnsToTable(counts))
+        {
+            Lay(laid, groups, values, parts);
+            return;
+        }
+
+        _rows += groups.Length;
         if (Takes(values))
         {
             _bits!.Add(groups, values, counts);
@@ -157,6 +314,13 @@ internal sealed class DistinctPairs<TValue>
     /// <summary>Adds <paramref name="values"/> to <paramref name="group"/>, those that were new counted there in <paramref name="counts"/>.</summary>
     internal void AddMany(int group, ReadOnlySpan<TValue> values, Span<long> counts)
     {
+        if (_laid is { } laid && !TurnsToTable(counts))
+        {
+            laid.Add(group, values);
+            return;
+        }
+
+        _rows += values.Length;
         if (Takes(values))
         {
             counts[group] += _bits!.Add(group, values);
@@ -473,6 +637,16 @@ internal sealed class DistinctPairs<TValue>
     /// <returns>The values copied.</returns>
     internal int CopyShare(int group, HashShare share, ref long at, Span<TValue> into)
     {
+        if (_laid is not null)
+        {
+            // Those of the share were put in the order of the groups as it began (Order).
+            int from = _starts[group] + (int)at;
+            int held = Math.Min(into.Length, _starts[group + 1] - from);
+            _ordered.AsSpan(from, held).CopyTo(into);
+            at = from + held == _starts[group + 1] ? -1 : at + held;
+            return held;
+        }
+
         if (_bits is { } bits)
         {
             return bits.CopyShare(group, share, ref at, into);
@@ -495,6 +669,13 @@ internal sealed class DistinctPairs<TValue>
         at = number == 0 ? -1 : number;
         return copied;
     }
+
+    /// <summary>Puts the pairs laid that <paramref name="share"/> holds in the order of their groups, for each to be copied (<see cref="CopyShare"/>).</summary>
+    internal void Order(HashShare share) => _laid?.Order(share, _groups, ref _ordered, ref _starts);
+
+    // The values of a share of the pairs laid, group after group, and where each group's start.
+    private ScratchBlock<TValue> _ordered;
+    private ScratchBlock<int> _starts;
 
     /// <summary>Every pair, in the order they lie.</summary>
     internal Walk All() => new Walk(this, -1);
@@ -613,6 +794,21 @@ internal sealed class DistinctPairs<TValue>
     /// </remarks>
     internal void Keep(ReadOnlySpan<int> groups)
     {
+        if (_laid is { } laid)
+        {
+            // A group let go of has none: those of a span numbered whole that no row met.
+            Scratch.Grow(ref _starts, Math.Max(1, _groups));
+            Span<int> numbers = _starts.AsSpan(0, _groups);
+            for (int i = 0; i < groups.Length; i++)
+            {
+                numbers[groups[i]] = i;
+            }
+
+            laid.Renumber(numbers);
+            _groups = groups.Length;
+            return;
+        }
+
         _groups = groups.Length;
         if (_bits is { } bits)
         {

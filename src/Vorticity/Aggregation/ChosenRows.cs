@@ -360,7 +360,7 @@ internal static class ChosenFetch
         if (outcome.Room is { } room)
         {
             int degree = source.Session.DegreeOf(spec.Options.DegreeOfParallelism);
-            int lanes = room.Work.Lanes(degree, AggregationEngine.LanePages);
+            int lanes = room.Work.Lanes(degree);
             pass = AggregationEngine.Batched(spec, room.Work, lanes);
             pass = lanes < degree ? pass with { Options = pass.Options with { DegreeOfParallelism = lanes } } : pass;
         }

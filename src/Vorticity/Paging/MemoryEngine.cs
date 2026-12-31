@@ -218,7 +218,7 @@ internal sealed class MemoryEngine
         // Whether anyone waits is asked under the lock alone: outside it, who asks and is answered at once seems to.
         lock (Gate)
         {
-            if (!HasRoom(work, bytes, laysOut) || (!laysOut && (IsBusy(work) || space.Present + space.Credit + bytes > work.Limit / 2)))
+            if (!HasRoom(work, bytes, laysOut) || (!laysOut && (IsBusy(work) || space.Present + space.Credit + bytes > work.Limit / 2 || IsHeldBack(space, bytes))))
             {
                 return false;
             }
@@ -1126,6 +1126,13 @@ internal sealed class MemoryEngine
             {
                 return Tell(waiter, new Answer(AnswerKind.TooMuch));
             }
+
+            if (space.Wanted > 0 && !waiter.Gives && IsHeldBack(space, space.Wanted))
+            {
+                // Room there is, for others, who lack none: it is looked at again as the older works give theirs back.
+                waiter.LacksUnder(null);
+                return Verdict.Passed;
+            }
         }
 
         long need = waiter.LaysOut ? holder.Wanted : Needed(holder);
@@ -1155,6 +1162,48 @@ internal sealed class MemoryEngine
         }
 
         return waiter.Gives ? TryLastResort(waiter, under) : TryStates(waiter, under, space, need);
+    }
+
+    /// <summary>
+    /// Whether the state <paramref name="space"/> is to wait though there is room for <paramref name="bytes"/> more: the half of
+    /// a memory past what each work is sure of is for the oldest first. The oldest may take all of it, the next half of it,
+    /// the one after a quarter, each of what is left of the whole memory. The younger ones' lanes go to the older meanwhile,
+    /// which end the sooner; all of them growing at once would each go to disk before the end. Not a state of a few pages, whose
+    /// lane has as much in batches that it gives back once they are folded; nor when none of the others goes on.
+    /// </summary>
+    private bool IsHeldBack(Workspace space, long bytes)
+    {
+        Work work = space.Work;
+        if (work.IsEnding || space.Present < (long)Work.LanePages * work.PageBytes || work.Taken + bytes <= Guarantee(work))
+        {
+            return false;
+        }
+
+        for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
+        {
+            if (ceiling.Active <= 1 || ceiling.Taken + bytes <= ceiling.Limit / 2)
+            {
+                continue;
+            }
+
+            int older = 0;
+            foreach (Work other in CollectionsMarshal.AsSpan(_works))
+            {
+                if (other == work)
+                {
+                    break;
+                }
+
+                older += !other.IsAtCaller && other.Ceiling.IsUnder(ceiling) ? 1 : 0;
+            }
+
+            if (older > 0 && ceiling.Taken + bytes > (ceiling.Limit / 2) + ((ceiling.Limit / 2) >> Math.Min(older, 62)) && AnyGivesBack(ceiling, space))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>

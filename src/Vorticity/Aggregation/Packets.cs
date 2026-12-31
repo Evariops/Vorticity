@@ -36,8 +36,16 @@ internal sealed class Packets
     /// Packets by <paramref name="bits"/> bits of a hash, past the first <paramref name="depth"/>, which every group or value
     /// in them shares: those of <paramref name="prefix"/>.
     /// </summary>
-    internal Packets(Work work, int bits, int depth = 0, long prefix = 0, bool byValue = false, bool isInOrder = false)
+    /// <param name="work">The work they are of.</param>
+    /// <param name="bits">The bits that tell them apart.</param>
+    /// <param name="depth">Those before, the same in all of them.</param>
+    /// <param name="prefix">What those are.</param>
+    /// <param name="byValue">Whether the hash is that of the groups' distinct values.</param>
+    /// <param name="isInOrder">Whether one table lays its groups out in their order.</param>
+    /// <param name="part">The column of a composite key whose value alone is hashed (<see cref="Part"/>); -1 for the whole key.</param>
+    internal Packets(Work work, int bits, int depth = 0, long prefix = 0, bool byValue = false, bool isInOrder = false, int part = -1)
     {
+        Part = part;
         _work = work;
         Bits = bits;
         Depth = depth;
@@ -56,6 +64,12 @@ internal sealed class Packets
         _pages = new Spool?[runs.Count];
         _large = new List<Spool>?[runs.Count];
     }
+
+    /// <summary>
+    /// The column of a composite key the packets are cut by, the one of the most values: each is then in one packet, and looked
+    /// up in one table, rather than in as many as it has groups. -1 for the whole key's hash.
+    /// </summary>
+    internal int Part { get; } = -1;
 
     /// <summary>The runs of values the packets are; null for packets by hash.</summary>
     internal ValueRuns? Runs { get; }
@@ -161,6 +175,58 @@ internal sealed class Packets
 }
 
 /// <summary>
+/// Where the lanes of a pass lay their groups out: packets that the first to need them settles for all, by key, or by value
+/// where a few groups have many distinct values.
+/// </summary>
+internal sealed class PassPackets(Work work)
+{
+    private readonly Lock _gate = new Lock();
+    private Packets? _settled;
+
+    /// <summary>The packets, once they are settled.</summary>
+    internal Packets? Settled
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _settled;
+            }
+        }
+    }
+
+    /// <summary>The packets, settled now for <paramref name="table"/> if they were not.</summary>
+    internal Packets For(AggregationPartition table)
+    {
+        lock (_gate)
+        {
+            return _settled ??= table.CountsByValue ? ByValue(table.Keys is null) : new Packets(work, Packets.DeeperBits);
+        }
+    }
+
+    /// <summary>Settles <paramref name="packets"/>, when none were.</summary>
+    internal Packets Settle(Packets packets)
+    {
+        lock (_gate)
+        {
+            return _settled ??= packets;
+        }
+    }
+
+    /// <summary>Whether the packets are by value, settled now if they were not: a lane is about to lay its values by part.</summary>
+    internal bool TakeByValue()
+    {
+        lock (_gate)
+        {
+            return (_settled ??= ByValue(isOne: false)).ByValue;
+        }
+    }
+
+    // As many as the parts laid pairs are in, one of which is then written in its groups' order; of one group's values, fewer.
+    private Packets ByValue(bool isOne) => new Packets(work, isOne ? Packets.DeeperBits : LaidPairs<int>.PartBits, byValue: true);
+}
+
+/// <summary>
 /// The span of an integer key's values, from <see cref="Least"/> on, cut in runs of 2^<see cref="Shift"/> of them: a table of a
 /// run numbers its groups by value, with no hash and no probe. The last packet is what lies past the span, a null's group too.
 /// </summary>
@@ -191,8 +257,9 @@ internal readonly record struct HashShare(long Prefix, int Bits)
 /// and goes on from there: a layout is resumed as many times as it takes.
 /// </summary>
 /// <remarks>
-/// The groups of a packet come from a list of them all by packet when there is room for one, a word of 32 bits a group; and
-/// from reading the hashes of every group again for each packet when there is none, which needs no memory at all.
+/// The groups are listed by packet a window of them at a time, as many as a page has words for: the packets of one window,
+/// then those of the next. A table that others merge from where it is has all of its groups listed (<see cref="TryPlace"/>),
+/// and is laid out by that list.
 /// </remarks>
 internal sealed class PacketWriter(AggregationPartition table)
 {
@@ -214,10 +281,13 @@ internal sealed class PacketWriter(AggregationPartition table)
     private int _copied;
     private Spool? _large;
 
-    // Where the layout is: the packet, the group to look at next, the groups by packet and where each packet's end.
+    // Where the layout is: the packet, the group to look at next; the groups by packet, and where each packet's end: those of a
+    // window, up to where they go, or all of them (TryPlace).
     private int _packet;
     private int _next;
     private Block _placed;
+    private ScratchBlock<int> _window;
+    private int _windowEnd;
     private int[]? _ends;
 
     // The packets left out of the layout, taken from the table where it was; null for none.
@@ -265,6 +335,12 @@ internal sealed class PacketWriter(AggregationPartition table)
 
             if (_packet == _into.Count)
             {
+                if (_windowEnd < CountOf(_met, table.Known))
+                {
+                    PlaceWindow();
+                    continue;
+                }
+
                 End(in step);
                 return true;
             }
@@ -295,10 +371,33 @@ internal sealed class PacketWriter(AggregationPartition table)
         _aim = 64;
         _met = table.ToLayOut();
         _taken = table.Held?.Leave();
-        if (_ends is null && into.Count > 1 && !into.ByValue && table.Known > MostGroups)
+        _pageGroups = step.Space.Work.PageBytes / sizeof(int);
+        _windowEnd = 0;
+        if (_ends is not null || into.ByValue || into.Count == 1)
         {
-            _ = TryPlace(in step, into);
+            // Listed already, or read in the order they lie.
+            _windowEnd = CountOf(_met, table.Known);
         }
+        else
+        {
+            _packet = into.Count;
+        }
+    }
+
+    // The groups of a window: a page of their numbers.
+    private int _pageGroups;
+
+    private static int CountOf(Block<int> met, int known) => met.IsDefault ? known : met.Length;
+
+    /// <summary>Lists the next window of the groups by packet.</summary>
+    private void PlaceWindow()
+    {
+        int from = _windowEnd;
+        _windowEnd = Math.Min(CountOf(_met, table.Known), from + _pageGroups);
+        Scratch.Grow(ref _window, _windowEnd - from);
+        _ends = Place(_into!, from, _windowEnd, _window.AsSpan(0, _windowEnd - from));
+        _packet = 0;
+        _next = 0;
     }
 
     /// <summary>
@@ -322,6 +421,7 @@ internal sealed class PacketWriter(AggregationPartition table)
     {
         step.Return(ref _page);
         step.Return(ref _placed);
+        Scratch.Return(ref _window);
         Blocks.Return(_met);
         _met = default;
         _ends = null;
@@ -335,25 +435,35 @@ internal sealed class PacketWriter(AggregationPartition table)
     /// <summary>Lists the groups of the table by packet of <paramref name="into"/>, if there is room for the list now.</summary>
     internal bool TryPlace(in Step step, Packets into)
     {
-        ReadOnlySpan<int> met = _met.IsDefault ? default : _met.AsSpan();
-        int count = _met.IsDefault ? table.Known : met.Length;
-        int[] ends = new int[into.Count];
+        int count = table.Known;
         if (count == 0)
         {
-            _ends = ends;
+            _ends = new int[into.Count];
             return true;
         }
 
-        if (!step.TryRentSpare((long)count * sizeof(int), out _placed))
+        if (!step.TryRent(count * sizeof(int), out _placed))
         {
             return false;
         }
 
+        _ends = Place(into, 0, count, MemoryMarshal.Cast<byte, int>(step.Span(_placed)));
+        return true;
+    }
+
+    /// <summary>
+    /// Puts the groups from the one at <paramref name="first"/> to the one at <paramref name="until"/> in
+    /// <paramref name="placed"/>, packet after packet: where each packet's end.
+    /// </summary>
+    private int[] Place(Packets into, int first, int until, Span<int> placed)
+    {
+        ReadOnlySpan<int> met = _met.IsDefault ? default : _met.AsSpan();
+        int[] ends = new int[into.Count];
         Span<int> numbers = stackalloc int[GroupKeys.HashedAtOnce];
         Span<int> packets = stackalloc int[GroupKeys.HashedAtOnce];
-        for (int from = 0; from < count; from += GroupKeys.HashedAtOnce)
+        for (int from = first; from < until; from += GroupKeys.HashedAtOnce)
         {
-            ReadOnlySpan<int> groups = GroupsFrom(from, count, met, numbers);
+            ReadOnlySpan<int> groups = GroupsFrom(from, until, met, numbers);
             table.Keys!.PacketsOf(groups, into, packets);
             foreach (int packet in packets[..groups.Length])
             {
@@ -368,10 +478,9 @@ internal sealed class PacketWriter(AggregationPartition table)
             (ends[packet], start) = (start, start + ends[packet]);
         }
 
-        Span<int> placed = MemoryMarshal.Cast<byte, int>(step.Span(_placed));
-        for (int from = 0; from < count; from += GroupKeys.HashedAtOnce)
+        for (int from = first; from < until; from += GroupKeys.HashedAtOnce)
         {
-            ReadOnlySpan<int> groups = GroupsFrom(from, count, met, numbers);
+            ReadOnlySpan<int> groups = GroupsFrom(from, until, met, numbers);
             table.Keys!.PacketsOf(groups, into, packets);
             for (int i = 0; i < groups.Length; i++)
             {
@@ -379,14 +488,13 @@ internal sealed class PacketWriter(AggregationPartition table)
             }
         }
 
-        _ends = ends;
-        return true;
+        return ends;
     }
 
     /// <summary>The next groups from the one at <paramref name="from"/>, as many as are hashed at once: of <paramref name="met"/>, or of every one.</summary>
-    private static ReadOnlySpan<int> GroupsFrom(int from, int count, ReadOnlySpan<int> met, Span<int> numbers)
+    private static ReadOnlySpan<int> GroupsFrom(int from, int until, ReadOnlySpan<int> met, Span<int> numbers)
     {
-        int read = Math.Min(numbers.Length, count - from);
+        int read = Math.Min(numbers.Length, until - from);
         if (!met.IsEmpty)
         {
             return met.Slice(from, read);
@@ -467,6 +575,11 @@ internal sealed class PacketWriter(AggregationPartition table)
                 return false;
             }
 
+            if (_next == 0)
+            {
+                table.BeginShare(_into!.ShareOf(_packet));
+            }
+
             BeginGroup(_met.IsDefault ? _next : _met[_next]);
             _next++;
         }
@@ -487,7 +600,7 @@ internal sealed class PacketWriter(AggregationPartition table)
     private void WriteSome(in Step step, HashShare share)
     {
         BeginChunk(in step);
-        bool states = _fresh && (_packet == 0 || !_into!.ByValue);
+        bool states = _fresh && (_into!.ByValue ? _packet == 0 && table.Held is not { StatesTaken: true } : true);
         if (!table.WriteSome(_group, _buffer, share, states, step.Space.Work.PageBytes / 2, _cursors!))
         {
             _group = -1;
@@ -505,49 +618,20 @@ internal sealed class PacketWriter(AggregationPartition table)
         {
             int from = (_packet == 0 ? 0 : ends[_packet - 1]) + _next;
             int count = Math.Min(most, ends[_packet] - from);
-            MemoryMarshal.Cast<byte, int>(step.Span(_placed)).Slice(from, count).CopyTo(_chosen);
+            ReadOnlySpan<int> placed = _placed.IsEmpty ? _window.AsSpan() : MemoryMarshal.Cast<byte, int>(step.Span(_placed));
+            placed.Slice(from, count).CopyTo(_chosen);
             _next += count;
             return count;
         }
 
-        Packets into = _into!;
-        int all = _met.IsDefault ? table.Known : _met.Length;
-        int chosen = 0;
-        if (into.Count == 1)
+        // One packet: the groups as they lie, or as their reader has them.
+        int chosen = Math.Min(most, CountOf(_met, table.Known) - _next);
+        for (int i = 0; i < chosen; i++)
         {
-            chosen = Math.Min(most, all - _next);
-            for (int i = 0; i < chosen; i++)
-            {
-                _chosen[i] = _met.IsDefault ? _next + i : _met[_next + i];
-            }
-
-            _next += chosen;
-            return chosen;
+            _chosen[i] = _met.IsDefault ? _next + i : _met[_next + i];
         }
 
-        Span<int> groups = stackalloc int[GroupKeys.HashedAtOnce];
-        Span<int> packets = stackalloc int[GroupKeys.HashedAtOnce];
-        while (chosen < most && _next < all)
-        {
-            // Never more than there is room to choose.
-            int read = Math.Min(Math.Min(groups.Length, most - chosen), all - _next);
-            for (int i = 0; i < read; i++)
-            {
-                groups[i] = _met.IsDefault ? _next + i : _met[_next + i];
-            }
-
-            table.Keys!.PacketsOf(groups[..read], into, packets);
-            for (int i = 0; i < read; i++)
-            {
-                if (packets[i] == _packet)
-                {
-                    _chosen[chosen++] = groups[i];
-                }
-            }
-
-            _next += read;
-        }
-
+        _next += chosen;
         return chosen;
     }
 

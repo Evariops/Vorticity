@@ -658,6 +658,8 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         _account.Return(_keys);
         _account.Return(_words);
         _account.Return(_table);
+        _account.Return(_there);
+        (_there, _cut) = (default, -1);
         _keys = default;
         _words = default;
         _table = default;
@@ -773,14 +775,21 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         Span<int> starts = startScratch.Span;
         for (int p = 0; p < _parts.Length; p++)
         {
-            starts[p + 1] = starts[p] + _parts[p].Count;
+            starts[p + 1] = starts[p] + (p == _cut ? 0 : _parts[p].Count);
         }
 
         Block<int> partMaps = Buffers.Blocks.Rent<int>(Math.Max(starts[^1], 1));
         try
         {
+            ulong table = 0;
             for (int p = 0; p < _parts.Length; p++)
             {
+                if (p == _cut)
+                {
+                    table = MergeCutInto(into, groups);
+                    continue;
+                }
+
                 MergePartInto(into, p, groups, partMaps.AsSpan(starts[p], _parts[p].Count));
             }
 
@@ -791,7 +800,7 @@ internal sealed class PackedKeys<TKey> : GroupKeys
                 TKey key = _keys[groups[i]];
                 for (int p = 0; p < _parts.Length; p++)
                 {
-                    ids[p] = partMaps[starts[p] + Id(key, p)];
+                    ids[p] = p == _cut ? (int)(_there[Id(key, p)] - table) : partMaps[starts[p] + Id(key, p)];
                 }
 
                 map[i] = into.Lookup(Pack(ids));
@@ -803,6 +812,91 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         }
 
         MergeSeen(target);
+    }
+
+    // The column the groups are merged by packet of (CutBy), -1 for none; and by the number of its values here, the table they
+    // were merged into last, its place in the count of all of them, above their number there. A value is in one packet, which
+    // one flow merges: each writes its own.
+    private int _cut = -1;
+    private Block<ulong> _there;
+    private static long s_merged;
+
+    internal override int WidestPart(int least)
+    {
+        int widest = 0;
+        for (int p = 1; p < _parts.Length; p++)
+        {
+            widest = _parts[p].Count > _parts[widest].Count ? p : widest;
+        }
+
+        return _parts.Length > 1 && _parts[widest].Count >= least ? widest : -1;
+    }
+
+    internal override void CutBy(int part)
+    {
+        if (_cut < 0)
+        {
+            _there = _account.Rent<ulong>(Math.Max(1, _parts[part].Count), zeroed: true);
+            _cut = part;
+        }
+    }
+
+    internal override void PacketsOf(ReadOnlySpan<int> groups, Packets into, Span<int> packets)
+    {
+        if (into.Part < 0)
+        {
+            base.PacketsOf(groups, into, packets);
+            return;
+        }
+
+        Span<int> ids = stackalloc int[HashedAtOnce];
+        Span<ulong> hashes = stackalloc ulong[HashedAtOnce];
+        for (int i = 0; i < groups.Length; i++)
+        {
+            ids[i] = Id(_keys[groups[i]], into.Part);
+        }
+
+        _parts[into.Part].Hashes(ids[..groups.Length], hashes);
+        for (int i = 0; i < groups.Length; i++)
+        {
+            packets[i] = into.PacketOf(hashes[i]);
+        }
+    }
+
+    /// <summary>
+    /// The numbers in <paramref name="into"/> of the values <paramref name="groups"/> have of the column their packets are cut
+    /// by, left where each value tells it: past what is returned, the place of that table.
+    /// </summary>
+    private ulong MergeCutInto(PackedKeys<TKey> into, ReadOnlySpan<int> groups)
+    {
+        ulong table = (ulong)Execution.Atomic.Increment(ref s_merged) << 32;
+        Block<int> met = Buffers.Blocks.Rent<int>(Math.Max(2 * Math.Min(groups.Length, _parts[_cut].Count), 2));
+        try
+        {
+            int count = 0;
+            foreach (int group in groups)
+            {
+                int id = Id(_keys[group], _cut);
+                if (_there[id] < table)
+                {
+                    _there[id] = table;
+                    met[count++] = id;
+                }
+            }
+
+            Span<int> numbers = met.AsSpan(met.Length / 2, count);
+            _parts[_cut].MergeInto(into._parts[_cut], met.AsSpan(0, count), numbers);
+            for (int i = 0; i < count; i++)
+            {
+                _there[met[i]] = table | (uint)numbers[i];
+            }
+        }
+        finally
+        {
+            Buffers.Blocks.Return(met);
+        }
+
+        return table;
     }
 
     /// <summary>

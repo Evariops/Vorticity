@@ -716,7 +716,7 @@ internal sealed class StreamingGroupBatches : ResultBatches
 
         // On the one lane a memory may have room for, the rows stream through one table, which lets each group
         // go as it closes, where a range holds every group of its rows until it goes out.
-        int lanes = ranges is null ? 1 : work.Lanes(degree, AggregationEngine.LanePages);
+        int lanes = ranges is null ? 1 : work.Lanes(degree);
         pass = AggregationEngine.Batched(pass, work, lanes);
         if (ranges is null || lanes == 1)
         {

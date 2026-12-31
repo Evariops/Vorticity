@@ -54,6 +54,17 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
     // The account the tables and the counts grow under, the query's memory's.
     private TableArrays _account = TableArrays.Uncounted;
 
+    // The part of each value by its number (LaidPairs), named so far, once the pairs are laid or listed by part; then the
+    // numbers by part, where each part's end, and the number each has where its share is counted: written by who counts it.
+    private Block<byte> _parts;
+    private int _named;
+    private Block<int> _byPart;
+    private int[] _ends = [];
+    private Block<int> _there;
+
+    // The pairs of the share being counted, of a slot that counts shares of groups' values (CountShares); null for any other.
+    private PairSet<int>? _share;
+
     /// <summary>The account the slot grows from, set as it is made, before any value: its table made again on it.</summary>
     internal override void Govern(TableArrays account)
     {
@@ -67,6 +78,11 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
     {
         _values.Release();
         _pairs.Release();
+        _share?.Release();
+        _account.Return(_parts);
+        _account.Return(_byPart);
+        _account.Return(_there);
+        (_parts, _named, _byPart, _there) = (default, 0, default, default);
         _account.Return(_counts);
         _counts = default;
         _groups = 0;
@@ -91,7 +107,143 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
         }
 
         _groups = Math.Max(_groups, groups);
+        if (_pairs.TurnsToLay())
+        {
+            Lay();
+        }
     }
+
+    internal override bool IsLaid => _pairs.Laid is not null;
+
+    internal override void MayLay(Func<bool>? takes)
+    {
+        if (!_one)
+        {
+            _pairs.MayLay(takes);
+        }
+    }
+
+    /// <summary>The pairs laid by part of their text: each group is counted with the other lanes' from then on.</summary>
+    private void Lay()
+    {
+        _pairs.Lay(PartsNamed());
+        _counts.AsSpan(0, _groups).Clear();
+    }
+
+    /// <summary>The part of every value there is, by its number.</summary>
+    private ReadOnlySpan<byte> PartsNamed()
+    {
+        int count = _values.Count;
+        if (count > _parts.Length)
+        {
+            TableArrays.Resize(_account, ref _parts, Scratch.Capacity(count, _parts.Length));
+        }
+
+        for (; _named < count; _named++)
+        {
+            _parts[_named] = (byte)LaidPairs<int>.PartOf(_values.SeedHashOf(_named));
+        }
+
+        return _parts.AsSpan(0, count);
+    }
+
+    /// <summary>The parts of the values when the pairs are laid by them; none otherwise.</summary>
+    private ReadOnlySpan<byte> Parts() => IsLaid ? PartsNamed() : default;
+
+    internal override void CutByPart()
+    {
+        if (_counted || !_byPart.IsDefault || _values.Count == 0)
+        {
+            return;
+        }
+
+        ReadOnlySpan<byte> parts = PartsNamed();
+        if (!_one && !IsLaid)
+        {
+            Lay();
+        }
+
+        int[] ends = new int[LaidPairs<int>.Parts];
+        foreach (byte part in parts)
+        {
+            ends[part]++;
+        }
+
+        int start = 0;
+        for (int part = 0; part < ends.Length; part++)
+        {
+            (ends[part], start) = (start, start + ends[part]);
+        }
+
+        Block<int> there = _one ? default : _account.Rent<int>(parts.Length, zeroed: false);
+        try
+        {
+            _byPart = _account.Rent<int>(parts.Length, zeroed: false);
+        }
+        catch (Paging.NoRoomException)
+        {
+            _account.Return(there);
+            throw;
+        }
+
+        for (int number = 0; number < parts.Length; number++)
+        {
+            _byPart[ends[parts[number]]++] = number;
+        }
+
+        (_ends, _there) = (ends, there);
+    }
+
+    internal override void CountShares(bool isOne) => _share = isOne ? null : new PairSet<int>(_account);
+
+    internal override void MergeShare(AggregateSlot other, ReadOnlySpan<int> map, HashShare share)
+    {
+        BytesDistinctSlot source = (BytesDistinctSlot)other;
+        if (source._byPart.IsDefault)
+        {
+            return;
+        }
+
+        (int from, int to) = LaidPairs<int>.PartsOf(share);
+        ReadOnlySpan<int> entries = source._byPart.AsSpan()[(from == 0 ? 0 : source._ends[from - 1])..source._ends[to - 1]];
+        Span<int> known = stackalloc int[Chunk];
+        for (; !entries.IsEmpty; entries = entries[Math.Min(Chunk, entries.Length)..])
+        {
+            ReadOnlySpan<int> some = entries[..Math.Min(Chunk, entries.Length)];
+            _values.GetOrAddMany(source._values, some, known);
+            for (int i = 0; !_one && i < some.Length; i++)
+            {
+                source._there[some[i]] = known[i];
+            }
+        }
+
+        Span<PairEntry<int>> pairs = stackalloc PairEntry<int>[Chunk];
+        for (int part = from; !_one && part < to; part++)
+        {
+            LaidPairs<int>.Walk walk = source._pairs.Laid!.Of(part);
+            while (walk.Next(out ReadOnlySpan<PairEntry<int>> run))
+            {
+                for (; !run.IsEmpty; run = run[Math.Min(Chunk, run.Length)..])
+                {
+                    int count = Math.Min(Chunk, run.Length);
+                    for (int i = 0; i < count; i++)
+                    {
+                        pairs[i] = new PairEntry<int> { Value = source._there[run[i].Value], Group = map[run[i].Group] };
+                    }
+
+                    _share!.Add(pairs[..count]);
+                }
+            }
+        }
+    }
+
+    internal override void DropShare()
+    {
+        _share?.Clear();
+        _values.Clear();
+    }
+
+    internal override void BeginShare(HashShare share) => _pairs.Order(share);
 
     internal override void StepRange(in BatchInput input, int start, int end, int group)
     {
@@ -217,7 +369,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
 
             if (groups.IsEmpty)
             {
-                _pairs.AddMany(group, numbers[..count], _counts);
+                AddPairs(group, numbers[..count]);
                 continue;
             }
 
@@ -227,7 +379,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
                 gathered[i] = groups[gathered[i]];
             }
 
-            _pairs.AddMany(gathered[..count], numbers[..count], _counts);
+            _pairs.AddMany(gathered[..count], numbers[..count], _counts, Parts());
         }
     }
 
@@ -339,7 +491,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
                 numbers[count++] = number;
             }
 
-            _pairs.AddMany(of[..count], numbers[..count], _counts);
+            _pairs.AddMany(of[..count], numbers[..count], _counts, Parts());
         }
     }
 
@@ -381,10 +533,39 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Take(int group, int number)
     {
-        if (!_one && _pairs.Add(group, number))
+        if (_one)
+        {
+            return;
+        }
+
+        if (_share is not null || IsLaid)
+        {
+            AddPairs(group, new ReadOnlySpan<int>(in number));
+        }
+        else if (_pairs.Add(group, number))
         {
             _counts[group]++;
         }
+    }
+
+    /// <summary>Counts the values <paramref name="numbers"/> at <paramref name="group"/>, those that are new to it.</summary>
+    private void AddPairs(int group, ReadOnlySpan<int> numbers)
+    {
+        if (_share is { } share)
+        {
+            share.Add(group, numbers);
+            return;
+        }
+
+        if (!IsLaid)
+        {
+            _pairs.AddMany(group, numbers, _counts);
+            return;
+        }
+
+        Span<int> of = stackalloc int[Chunk];
+        of[..numbers.Length].Fill(group);
+        _pairs.AddMany(of[..numbers.Length], numbers, _counts, Parts());
     }
 
     /// <summary>Adds <paramref name="value"/> to <paramref name="group"/>.</summary>
@@ -403,6 +584,12 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
                 _counts[into[i]] += source._counts[from[i]];
             }
 
+            return;
+        }
+
+        if (_counted)
+        {
+            // Of the groups alone: their values are counted a share at a time, by others.
             return;
         }
 
@@ -516,9 +703,11 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
                 count = _pairs.CopyShare(group, HashShare.All, ref cursor, numbers);
             }
 
+            // Pairs laid come with the share they are of (BeginShare).
+            bool isWhole = share.Bits == 0 || (!_one && IsLaid);
             foreach (int number in numbers[..count])
             {
-                if (share.Bits == 0 || share.Holds(_values.SeedHashOf(number)))
+                if (isWhole || share.Holds(_values.SeedHashOf(number)))
                 {
                     buffer.WriteBytes(_values.KeyOf(number));
                     written++;
@@ -560,9 +749,12 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
             _counts[0] += _values.Count;
         }
 
+        _share?.CountInto(_counts);
         if (last)
         {
             _counted = true;
+            _share?.Release();
+            _share = null;
             _values.Release();
             _pairs.Release();
             return;
@@ -595,7 +787,7 @@ internal sealed class BytesDistinctSlot : AggregateSlot<long>
             _values.Clear();
             _codesOf = default;
         }
-        else if (!_one && !_counted && _values.Count > (2L * _pairs.Count) + LeastForgotten)
+        else if (!_one && !_counted && !IsLaid && _values.Count > (2L * _pairs.Count) + LeastForgotten)
         {
             Forget();
         }

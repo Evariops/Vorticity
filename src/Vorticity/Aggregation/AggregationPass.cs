@@ -26,6 +26,9 @@ internal sealed class AggregationPass : IDisposable
     /// <summary>The bytes of the lanes' tables a packet is meant to merge, about.</summary>
     private const long PacketBytes = 8L << 20;
 
+    /// <summary>The values of a column for each packet, at least, for the packets to be cut by it: fewer would fill them unevenly.</summary>
+    private const int ValuesPerPacket = 256;
+
     /// <summary>The bits of the most packets a pass that never lacked memory lays its groups out in.</summary>
     private const int MostBits = 6;
 
@@ -35,7 +38,8 @@ internal sealed class AggregationPass : IDisposable
     private readonly Work _work;
     private readonly long _ended;
     private readonly int _lanes = 1;
-    private Packets _packets;
+    private Packets _packets = null!;
+    private readonly PassPackets? _shared;
 
     // The tables that stay in memory for the packets to be merged from.
     private HeldTables? _held;
@@ -52,16 +56,16 @@ internal sealed class AggregationPass : IDisposable
         _session = session;
         _work = work;
         _tables = [];
-        _packets = null!;
     }
 
     /// <summary>The pass that filled <paramref name="tables"/>, a lane's each, which laid out in <paramref name="packets"/> what the memory did not hold.</summary>
-    internal AggregationPass(AggregationPlan plan, AggregationPartition[] tables, Packets packets, VortexSession session, Work work)
+    internal AggregationPass(AggregationPlan plan, AggregationPartition[] tables, PassPackets packets, VortexSession session, Work work)
     {
         _plan = plan;
         _tables = [.. tables];
         _lanes = tables.Length;
-        _packets = packets;
+        _shared = packets;
+        work.IsEnding = true;
         _session = session;
         _work = work;
         _ended = Stopwatch.GetTimestamp();
@@ -273,7 +277,7 @@ internal sealed class AggregationPass : IDisposable
         long groups = 0;
         long bytes = 0;
         long most = 0;
-        if (Array.Exists(_tables, static table => table!.HasAside))
+        if (Array.Exists(_tables, static table => table!.HasAside || table.IsLaid))
         {
             return false;
         }
@@ -285,18 +289,22 @@ internal sealed class AggregationPass : IDisposable
                 return true;
             }
 
-            groups += table.GroupCount;
-            bytes += table.Present;
-            most = Math.Max(most, table.Present);
+            // One no row was folded into holds nothing to merge.
+            if (table.RowsFolded > 0)
+            {
+                groups += table.GroupCount;
+                bytes += table.Present;
+                most = Math.Max(most, table.Present);
+            }
         }
 
-        return _tables.Length == 1 || (groups <= FewGroups && bytes - most <= Math.Min(_work.Sure / 2, FewBytes));
+        return _tables.Length == 1 || bytes == most || (groups <= FewGroups && bytes - most <= Math.Min(_work.Sure / 2, FewBytes));
     }
 
     private ResultParts Packed(AggregationPartition kind, PartBuilder builder, CancellationToken cancellationToken)
     {
         _kindTaken |= ReferenceEquals(kind, _kind);
-        int lanes = _work.Lanes(_lanes, AggregationEngine.LanePages);
+        int lanes = _work.Lanes(_lanes);
         _plan.LastRun = _plan.LastRun! with { MergeParts = _packets.Count };
         _plan.LastGroups = 0;
         HeldTables? held = _held;
@@ -330,26 +338,22 @@ internal sealed class AggregationPass : IDisposable
     {
         long groups = 0;
         long bytes = 0;
-        bool begun = false;
         long entries = 0;
         foreach (AggregationPartition? table in _tables)
         {
             groups += table!.GroupCount;
             bytes += table.Present;
-            begun |= table.HasAside;
             entries += table.GroupsAtEnd;
         }
 
         _kind ??= _tables[0]!.Alike();
-        if (!begun && _tables[0]!.Keys is not null)
+        _packets = _shared!.Settled ?? _shared.Settle(NewPackets(groups, bytes));
+        foreach (AggregationPartition? table in _tables)
         {
-            // Enough of them for each lane to have several, unless the groups are fewer.
-            long worth = Math.Max(Math.Max(groups / PacketGroups, bytes / PacketBytes), 2L * _tables.Length);
-            int bits = Math.Clamp(BitOperations.Log2((ulong)Math.Min(worth, Math.Max(1, groups / _tables.Length))) + 1, 1, MostBits);
-            _packets = RunsOf(_tables, groups) is { } runs ? new Packets(_work, runs) : new Packets(_work, bits);
-            foreach (AggregationPartition? table in _tables)
+            table!.Shared = _shared;
+            if (_packets.ByValue)
             {
-                table!.Shared = _packets;
+                await table.PinAsync(cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -361,30 +365,38 @@ internal sealed class AggregationPass : IDisposable
 
         _plan.LastRun = _plan.LastRun! with { MergeEntries = entries };
         AggregationPartition[] tables = Array.ConvertAll(_tables, static table => table!);
-        HeldTables? held = _packets.ByValue ? null : new HeldTables(tables, _packets);
+        HeldTables held = _held = new HeldTables(tables, _packets);
+        _tables = [];
         await Lanes.ForAsync(
             _session.Lanes, tables.Length, tables.Length,
             async (lane, token) =>
             {
-                if (held is null || !await tables[lane].HoldAsync(held, token).ConfigureAwait(false))
-                {
-                    await tables[lane].EmptyAsync(token).ConfigureAwait(false);
-                }
+                await tables[lane].HoldAsync(held, token).ConfigureAwait(false);
             },
-            cancellationToken).ConfigureAwait(false);
-        _tables = [];
-        _held = held;
-        if (held is not null)
+            cancellationToken,
+            _work).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The packets for tables none of which was laid out: by value when a few groups have many distinct ones; by runs of an
+    /// integer key's values, or by its hash, as many as the groups and their bytes fill.
+    /// </summary>
+    private Packets NewPackets(long groups, long bytes)
+    {
+        if (Array.Exists(_tables, static table => table!.CountsByValue))
         {
-            return;
+            return new Packets(_work, LaidPairs<int>.PartBits, byValue: true);
         }
 
-        foreach (AggregationPartition table in tables)
+        if (RunsOf(_tables, groups) is { } runs)
         {
-            // Of tables that are not the lanes', packets of their own: there is one, then.
-            _packets = table.TakeAside() ?? _packets;
-            table.Dispose();
+            return new Packets(_work, runs);
         }
+
+        // Enough of them for each lane to have several, unless the groups are fewer.
+        long worth = Math.Max(Math.Max(groups / PacketGroups, bytes / PacketBytes), 2L * _tables.Length);
+        int bits = Math.Clamp(BitOperations.Log2((ulong)Math.Min(worth, Math.Max(1, groups / _tables.Length))) + 1, 1, MostBits);
+        return new Packets(_work, bits, part: _tables[0]!.Keys!.WidestPart(ValuesPerPacket << bits));
     }
 
     /// <summary>
@@ -394,7 +406,10 @@ internal sealed class AggregationPass : IDisposable
     private async ValueTask<AggregationPartition> CountAsync(CancellationToken cancellationToken)
     {
         AggregationPartition kind = _kind!;
-        AggregationPartition?[] counted = new AggregationPartition?[_work.Lanes(Math.Min(_lanes, _packets.Count), AggregationEngine.LanePages)];
+        HeldTables? held = _held;
+        AggregationPartition? whole = held is null ? null : kind.ForPacket(_packets, counts: true);
+        int[][] maps = whole is null ? [] : await whole.TakeStatesAsync(held!, cancellationToken).ConfigureAwait(false);
+        AggregationPartition?[] counted = new AggregationPartition?[_work.Lanes(Math.Min(_lanes, _packets.Count))];
         int[] next = [-1];
         try
         {
@@ -403,17 +418,29 @@ internal sealed class AggregationPass : IDisposable
                 async (lane, token) =>
                 {
                     AggregationPartition table = counted[lane] = kind.ForPacket(_packets, counts: true);
+                    if (whole is not null)
+                    {
+                        await table.NumberAsAsync(whole, token).ConfigureAwait(false);
+                    }
+
                     int share;
                     while ((share = Interlocked.Increment(ref next[0])) < _packets.Count)
                     {
+                        if (held is not null)
+                        {
+                            await table.CountHeldAsync(held, share, maps, token).ConfigureAwait(false);
+                        }
+
                         await PacketParts.CountAsync(kind, table, _packets, share, token).ConfigureAwait(false);
                     }
 
                     await table.EndPassAsync(last: true, token).ConfigureAwait(false);
                 },
-                cancellationToken).ConfigureAwait(false);
-            AggregationPartition first = counted[0]!;
-            for (int lane = 1; lane < counted.Length; lane++)
+                cancellationToken,
+                _work).ConfigureAwait(false);
+            AggregationPartition first = whole ?? counted[0]!;
+            first.Unpin();
+            for (int lane = whole is null ? 1 : 0; lane < counted.Length; lane++)
             {
                 if (counted[lane] is { } other)
                 {
@@ -424,13 +451,14 @@ internal sealed class AggregationPass : IDisposable
             }
 
             _plan.LastRun = _plan.LastRun! with { MergeTicks = Stopwatch.GetTimestamp() - _ended, MergeParts = _packets.Count };
-            _plan.LastGroups = 1;
-            _plan.Held(1);
-            counted[0] = null;
+            _plan.LastGroups = first.GroupCount;
+            _plan.Held(first.GroupCount);
+            (counted[0], whole) = (null, null);
             return first;
         }
         finally
         {
+            whole?.Dispose();
             foreach (AggregationPartition? table in counted)
             {
                 table?.Dispose();

@@ -89,8 +89,12 @@ internal sealed class PacketParts : ResultParts
 
     private readonly Lane _own;
     private readonly List<Lane> _lanes = [];
-    private readonly ChannelReader<Lane>? _built;
-    private Begun<int> _running;
+    private readonly Channel<Lane>? _built;
+
+    // The lanes beside the reader's, one more of which begins as one of the session's comes free, and their end, once nothing is
+    // left for them to take.
+    private readonly GrowingLanes? _crew;
+    private Begun<int> _ending;
     private long _groups;
     private bool _stopped;
 
@@ -127,32 +131,47 @@ internal sealed class PacketParts : ResultParts
             return;
         }
 
-        Channel<Lane> built = Channel.CreateBounded<Lane>(new BoundedChannelOptions(beside) { SingleReader = true });
-        _built = built.Reader;
+        _built = Channel.CreateBounded<Lane>(new BoundedChannelOptions(beside) { SingleReader = true });
         for (int lane = 0; lane < beside; lane++)
         {
             _lanes.Add(new Lane(this, new PartLane(builder, _work, whole: false)));
         }
 
-        Task[] running = Lanes.Start(budget, beside, lane => new ValueTask(PublishAsync(_lanes[lane - 1], built.Writer)));
-        _running.Keep(CompleteAsync(running, built.Writer));
+        _crew = new GrowingLanes(budget, beside, lane => PublishAsync(_lanes[lane], _built.Writer), HasMore, _work);
+        _crew.Begin();
+    }
+
+    /// <summary>Whether a packet is left that no lane took.</summary>
+    private bool HasMore()
+    {
+        lock (_gate)
+        {
+            return _left.Count > 0 && !_stopping.IsCancellationRequested;
+        }
     }
 
     internal override async ValueTask<PartSlate?> NextAsync(CancellationToken cancellationToken)
     {
         while (true)
         {
-            if (_built is not null && _built.TryRead(out Lane? ready))
+            if (_built is not null && _built.Reader.TryRead(out Lane? ready))
             {
                 return await ready.TakeAsync(cancellationToken).ConfigureAwait(false);
             }
 
+            _crew?.Grow();
             if (await _own.NextAsync(cancellationToken).ConfigureAwait(false) is { } own)
             {
                 return own;
             }
 
-            if (_built is null || !await HeldLane.AwaitAsync(_built.WaitToReadAsync(cancellationToken)).ConfigureAwait(false))
+            if (_built is null)
+            {
+                return null;
+            }
+
+            End();
+            if (!await HeldLane.AwaitAsync(_built.Reader.WaitToReadAsync(cancellationToken)).ConfigureAwait(false))
             {
                 return null;
             }
@@ -168,17 +187,19 @@ internal sealed class PacketParts : ResultParts
 
         _stopped = true;
         await _stopping.CancelAsync().ConfigureAwait(false);
-        while (_built is not null && await WaitAsync(_built).ConfigureAwait(false))
+        if (_built is { } built)
         {
-            while (_built.TryRead(out Lane? ready))
+            End();
+            while (await WaitAsync(built.Reader).ConfigureAwait(false))
             {
-                ready.Stop();
+                while (built.Reader.TryRead(out Lane? ready))
+                {
+                    ready.Stop();
+                }
             }
-        }
 
-        if (_running.IsHeld)
-        {
-            await _running.TakeAsync().ConfigureAwait(false);
+            _ = await _ending.TakeAsync().ConfigureAwait(false);
+            _crew!.Dispose();
         }
 
         await _own.DisposeAsync().ConfigureAwait(false);
@@ -208,8 +229,24 @@ internal sealed class PacketParts : ResultParts
 
     private async Task PublishAsync(Lane lane, ChannelWriter<Lane> writer)
     {
+        try
+        {
+            await MergeAllAsync(lane, writer).ConfigureAwait(false);
+        }
+        catch
+        {
+            // One lane's failure stops the others.
+            await _stopping.CancelAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async Task MergeAllAsync(Lane lane, ChannelWriter<Lane> writer)
+    {
         while (await lane.MakeReadyAsync(_token).ConfigureAwait(false))
         {
+            _crew!.Grow();
+
             // There is a place for each lane, which has one batch ready.
             _ = writer.TryWrite(lane);
             await HeldLane.AwaitReaderAsync(lane.WhenTakenAsync(), _token).ConfigureAwait(false);
@@ -220,19 +257,28 @@ internal sealed class PacketParts : ResultParts
         }
     }
 
-    private async ValueTask<int> CompleteAsync(Task[] lanes, ChannelWriter<Lane> writer)
+    /// <summary>No lane begins any more once those that run have ended, and their batches are the last.</summary>
+    private void End()
+    {
+        if (!_ending.IsHeld)
+        {
+            _ending.Keep(CompleteAsync());
+        }
+    }
+
+    private async ValueTask<int> CompleteAsync()
     {
         Exception? failure = null;
         try
         {
-            await AggregationEngine.GuardedAsync(lanes, _stopping).ConfigureAwait(false);
+            await _crew!.EndedAsync().ConfigureAwait(false);
         }
         catch (Exception error)
         {
             failure = error;
         }
 
-        writer.TryComplete(failure);
+        _built!.Writer.TryComplete(failure);
         return 0;
     }
 
@@ -365,7 +411,7 @@ internal sealed class PacketParts : ResultParts
     /// <summary>Counts one share of the values into <paramref name="counted"/>; one too large for the memory is cut in shares first.</summary>
     internal static async ValueTask CountAsync(AggregationPartition kind, AggregationPartition counted, Packets shares, int share, CancellationToken cancellationToken)
     {
-        if (shares.BytesOf(share) <= counted.Work!.Limit / 16 || shares.Depth + shares.Bits > MostDepth)
+        if (!IsLarge(shares, share, counted.Work!) || shares.Depth + shares.Bits > MostDepth)
         {
             counted.ShareFrom(shares.Depth + shares.Bits);
             await counted.AbsorbAsync(shares, share, cancellationToken).ConfigureAwait(false);
@@ -384,6 +430,9 @@ internal sealed class PacketParts : ResultParts
             await CountAsync(kind, counted, deeper!, smaller, cancellationToken).ConfigureAwait(false);
         }
     }
+
+    /// <summary>Whether the pages of a share hold more values than are counted at once: it is cut in smaller shares first.</summary>
+    internal static bool IsLarge(Packets shares, int share, Work work) => shares.BytesOf(share) > work.Limit / 16;
 
     // The bits of a hash past which cutting again tells nothing apart.
     private const int MostDepth = 48;

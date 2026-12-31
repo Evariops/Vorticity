@@ -24,12 +24,6 @@ namespace Vorticity.Aggregating;
 internal static class AggregationEngine
 {
     /// <summary>
-    /// The pages a lane is worth: those of its table, which it lays out when it lacks more, the one it writes them in, and what
-    /// it reads and decodes. A memory with room for fewer lanes runs fewer.
-    /// </summary>
-    internal const int LanePages = 8;
-
-    /// <summary>
     /// Folds the rows of <paramref name="source"/> the scan keeps into the tables of as many lanes as they are worth and the
     /// memory of <paramref name="work"/> has room for; or reads none, when the statistics or the structures have the answer.
     /// </summary>
@@ -144,7 +138,7 @@ internal static class AggregationEngine
             top = null;
         }
 
-        int lanes = work.Lanes(asked, LanePages);
+        int lanes = work.Lanes(asked);
         pass = Batched(pass, work, lanes);
 
         // Lanes read ahead over a source that copies its reads, the largest split of the layout so many times a lane. A pass on
@@ -160,7 +154,7 @@ internal static class AggregationEngine
 
         // What the memory does not hold goes to the same packets from every lane, whose groups are then merged a packet at a
         // time; an aggregation without a key has one group, whose distinct values are what is cut.
-        Packets packets = new Packets(work, Packets.DeeperBits, byValue: !plan.Grouped);
+        PassPackets packets = new PassPackets(work);
         AggregationPartition NewTable() => new AggregationPartition(plan, settled, columns, inputs, sorted, source: source, facts: facts, work: work)
         {
             Top = lanes > 1 && top is { FirstMet: true, EndsRead: false } ? null : top,
@@ -176,6 +170,10 @@ internal static class AggregationEngine
             for (int lane = 0; lane < tables.Length; lane++)
             {
                 tables[lane] = NewTable();
+                if (top is null && plan.Grouped)
+                {
+                    tables[lane].MayLay();
+                }
             }
 
             plan.Watch?.Invoke(tables);
@@ -670,6 +668,7 @@ internal static class AggregationEngine
         await foreach (RecordBatch batch in source.Rows.BatchesAsync(spec, metrics).WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             await partition.ProcessAsync(batch, cancellationToken).ConfigureAwait(false);
+            partition.Crew?.Grow();
             if (partition.IsFull || partition.IsLost)
             {
                 break;
@@ -752,11 +751,15 @@ internal static class AggregationEngine
         int[] next = [-1];
 
         // The partitions that read: the first on the caller's flow, which is one of the degree, and each other on a lane of the
-        // session's it holds while it reads, as many as are free now. A question and a job together never compute past the
-        // session's degree: each partition ran on a task of the pool the degree did not count. A partition left without a lane
-        // reads nothing, and ends empty for the merge.
-        long[] entered = partitions.Length > 1 ? Execution.Lanes.Take(source.Session.Lanes, partitions.Length - 1) : [];
-        int running = 1 + entered.Length;
+        // session's it holds while it reads: as many as are free now, and one more as another work gives its own back, while
+        // ranges are left to take. A question and a job together never compute past the session's
+        // degree: each partition ran on a task of the pool the degree did not count. A partition no lane came for stays empty.
+        GrowingLanes? crew = null;
+        int running = 1;
+        using GrowingLanes lanes = crew = new GrowingLanes(
+            source.Session.Lanes, partitions.Length, ReadAsync,
+            () => Volatile.Read(ref next[0]) + 1 < ranges.Length, partitions[0].Work);
+        running = lanes.Enter();
         metrics.NoteLanes(running);
 
         // What the ranges read, opened ahead by the source in the order the lanes take them: the
@@ -771,15 +774,26 @@ internal static class AggregationEngine
         if (pool is not null)
         {
             pool.Reads = reads;
+            for (int p = running; p < partitions.Length; p++)
+            {
+                pool.Finished(shared);
+            }
         }
 
         async Task ReadAsync(int p)
         {
             AggregationPartition partition = partitions[p];
+            partition.Crew = crew;
+            if (p >= running)
+            {
+                pool?.Began(shared);
+                metrics.NoteLanes(p + 1);
+            }
+
             try
             {
                 int at;
-                while (p < running && (at = Interlocked.Increment(ref next[0])) < ranges.Length)
+                while ((at = Interlocked.Increment(ref next[0])) < ranges.Length)
                 {
                     if (settling is not null)
                     {
@@ -800,23 +814,9 @@ internal static class AggregationEngine
             }
         }
 
-        // The partitions left without a lane end first, empty, on the caller.
-        for (int p = running; p < partitions.Length; p++)
-        {
-            await ReadAsync(p).ConfigureAwait(false);
-        }
-
-        Task[] lanes = new Task[running];
-        for (int p = 1; p < running; p++)
-        {
-            int partition = p;
-            lanes[p] = Execution.Lanes.RunOnAsync(source.Session.Lanes, entered[p - 1], () => new ValueTask(ReadAsync(partition)));
-        }
-
         // The caller's lane first, then the others': what it held goes to other work while it waits for them.
-        lanes[0] = ReadAsync(0);
-        await lanes[0].ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        await Execution.HeldLane.AwaitAsync(new ValueTask(Task.WhenAll(lanes))).ConfigureAwait(false);
+        await lanes.BeginAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await Execution.HeldLane.AwaitAsync(new ValueTask(lanes.EndedAsync())).ConfigureAwait(false);
     }
 
     /// <summary>

@@ -266,7 +266,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     internal int Lanes { get; init; } = 1;
 
     /// <summary>Where the lanes of a pass lay their groups out, all in the same packets; null for a table that is not a lane's.</summary>
-    internal Packets? Shared { get; set; }
+    internal PassPackets? Shared { get; set; }
 
     /// <summary>The groups it holds.</summary>
     internal int GroupCount => Keys?.MetGroups ?? 1;
@@ -345,6 +345,43 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
     /// <summary>Whether an aggregate counts distinct values, which grow without a new group.</summary>
     internal bool CountsPairs => Array.Exists(Slots, static slot => slot.CountsPairs);
+
+    /// <summary>Whether distinct values of it are laid by part: its groups have no count before the shares of every lane are counted.</summary>
+    internal bool IsLaid => Array.Exists(Slots, static slot => slot.IsLaid);
+
+    /// <summary>
+    /// Whether the distinct values of its groups weigh more than a cut of the groups could divide, and are to be counted a share
+    /// at a time: those of the one group of no key, those laid by part, those of a few groups.
+    /// </summary>
+    internal bool CountsByValue =>
+        CountsPairs && (Keys is null || IsLaid || Present / Math.Max(1, Keys.Count) > Math.Min(Work!.PageBytes / 4, HeavyGroup));
+
+    /// <summary>The bytes a group holds on the mean from which its distinct values are better cut than the groups are.</summary>
+    private const int HeavyGroup = 4 << 10;
+
+    /// <summary>The lanes of its pass, which take one more as it comes free, between two of its batches; null for a pass on one.</summary>
+    internal GrowingLanes? Crew { get; set; }
+
+    /// <summary>The distinct values may be laid by part, the lanes' packets (<see cref="Shared"/>) then settled by value.</summary>
+    internal void MayLay()
+    {
+        _lays = true;
+        foreach (AggregateSlot slot in Slots)
+        {
+            slot.MayLay(Shared!.TakeByValue);
+        }
+    }
+
+    private bool _lays;
+
+    /// <summary>What comes next is written a share of the values at a time, <paramref name="share"/> now.</summary>
+    internal void BeginShare(HashShare share)
+    {
+        foreach (AggregateSlot slot in Slots)
+        {
+            slot.BeginShare(share);
+        }
+    }
 
     /// <summary>Folds <paramref name="batch"/>, in as many steps as it takes.</summary>
     internal async ValueTask ProcessAsync(RecordBatch batch, CancellationToken cancellationToken)
@@ -489,12 +526,60 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
     /// <summary>
     /// The table stays where it is for its groups to be taken packet by packet, listed by those of
-    /// <paramref name="held"/>; false when there is no room for the list, and the table is to be laid out.
+    /// <paramref name="held"/>; or goes to pages, when there will never be room for the list.
     /// </summary>
-    internal async ValueTask<bool> HoldAsync(HeldTables held, CancellationToken cancellationToken)
+    internal async ValueTask HoldAsync(HeldTables held, CancellationToken cancellationToken)
     {
-        using Step step = await _space!.StepAsync(cancellationToken);
+        try
+        {
+            while (true)
+            {
+                using Step step = await _space!.StepAsync(cancellationToken);
+                if (TryHoldIn(held, in step))
+                {
+                    return;
+                }
+            }
+        }
+        catch (VortexMemoryException)
+        {
+            // Never room for the lists: its groups go to pages, and are merged from there.
+            await EmptyAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private bool TryHoldIn(HeldTables held, in Step step)
+    {
         _writer ??= new PacketWriter(this);
+        try
+        {
+            if (held.Packets.Runs is null)
+            {
+                // Listed with the others, the values of a span no row met would each be a group.
+                DropUnmet();
+            }
+
+            if (held.Packets.Part is >= 0 and int part)
+            {
+                Keys!.CutBy(part);
+            }
+
+            foreach (AggregateSlot slot in held.Packets.ByValue ? Slots : [])
+            {
+                slot.CutByPart();
+            }
+        }
+        catch (NoRoomException)
+        {
+            return false;
+        }
+
+        if (held.Packets.ByValue)
+        {
+            Held = held;
+            return true;
+        }
+
         if (Known > 0 && !_writer.TryRuns(held.Packets) && !_writer.TryPlace(in step, held.Packets))
         {
             return false;
@@ -517,16 +602,11 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// </summary>
     internal async ValueTask TakeHeldAsync(HeldTables held, int packet, CancellationToken cancellationToken)
     {
-        // It grew past what the memory has twice from what the tables hold: from their pages it can be cut.
-        const int MostAgain = 2;
         for (int again = 0; ; again++)
         {
             if (again == MostAgain)
             {
-                for (int i = 0; i < held.Tables.Length; i++)
-                {
-                    await held.Tables[i].EmptyAsync(cancellationToken).ConfigureAwait(false);
-                }
+                await held.LayOutAsync(cancellationToken).ConfigureAwait(false);
             }
 
             try
@@ -546,6 +626,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     private async ValueTask<bool> TryTakeHeldAsync(HeldTables held, int packet, CancellationToken cancellationToken)
     {
         // Laid out meanwhile, what it took is let go of: it is in the tables still, or in their pages.
+        LeaveOthers(true);
         _isTaking = true;
         _isDropped = false;
         int layouts = held.Layouts;
@@ -589,6 +670,7 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
                         return false;
                     }
 
+                    LeaveOthers(false);
                     _isTaking = false;
                     return true;
                 }
@@ -601,10 +683,201 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         return true;
     }
 
-    /// <summary>Until nobody lays the table out.</summary>
+    /// <summary>
+    /// Takes the groups of the tables <paramref name="held"/>, and their states but the distinct values, which are counted a
+    /// share at a time (<see cref="CountHeldAsync"/>): the number here of each table's groups, none for one that went to pages.
+    /// </summary>
+    internal async ValueTask<int[][]> TakeStatesAsync(HeldTables held, CancellationToken cancellationToken)
+    {
+        int[][] maps = new int[held.Tables.Length][];
+        for (int again = 0; ; again++)
+        {
+            if (again == MostAgain)
+            {
+                await held.LayOutAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await EndPassAsync(last: true, cancellationToken).ConfigureAwait(false);
+            LeaveOthers(true);
+            int layouts = held.Layouts;
+            int taken = 0;
+            while (taken < maps.Length && await TryTakeGroupsAsync(held.Tables[taken], cancellationToken).ConfigureAwait(false) is { } map)
+            {
+                maps[taken++] = map;
+            }
+
+            if (taken == maps.Length && held.TryTakeStates(layouts))
+            {
+                LeaveOthers(false);
+                return maps;
+            }
+
+            using Step step = await _space!.StepAsync(cancellationToken);
+            Drop();
+        }
+    }
+
+    /// <summary>The number here of each group of <paramref name="other"/>, taken in where it is; null when this table found no room.</summary>
+    private async ValueTask<int[]?> TryTakeGroupsAsync(AggregationPartition other, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            using (Step step = await _space!.StepAsync(cancellationToken))
+            {
+                if (other._space!.TryShare())
+                {
+                    try
+                    {
+                        ReadOnlySpan<int> all = other.Known == 0 ? default : other.Every();
+                        return TryTakeIn(other, all, isEarlier: false, follows: false) ? [.. _followMap.AsSpan(0, all.Length)] : null;
+                    }
+                    finally
+                    {
+                        other._space.EndShare();
+                    }
+                }
+            }
+
+            await other.SettleAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// The groups of <paramref name="whole"/>, under the numbers they have there, without their states: for shares of their
+    /// values to be counted here.
+    /// </summary>
+    internal async ValueTask NumberAsAsync(AggregationPartition whole, CancellationToken cancellationToken)
+    {
+        await whole.PinAsync(cancellationToken).ConfigureAwait(false);
+        while (true)
+        {
+            using Step step = await _space!.StepAsync(cancellationToken);
+            try
+            {
+                Begin();
+                if (whole.Keys is { } keys)
+                {
+                    ReadOnlySpan<int> all = whole.Every();
+                    Scratch.Grow(ref _followMap, Math.Max(1, all.Length));
+                    keys.MergeInto(Keys!, all, _followMap.AsSpan(0, all.Length));
+                }
+
+                EnsureGroups(Keys?.Count ?? 1);
+                return;
+            }
+            catch (NoRoomException)
+            {
+                // Numbered again at the next step, those there are as they were.
+                continue;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Adds the distinct values of packet <paramref name="packet"/> of the tables <paramref name="held"/>, where they are, the
+    /// groups of table <c>t</c> under the numbers <c>maps[t]</c> has: all of them, or none and again, as <see cref="TakeHeldAsync"/>.
+    /// </summary>
+    internal async ValueTask CountHeldAsync(HeldTables held, int packet, int[][] maps, CancellationToken cancellationToken)
+    {
+        HashShare share = held.Packets.ShareOf(packet);
+        ShareFrom(share.Bits);
+        for (int again = 0; ; again++)
+        {
+            if (again == MostAgain || PacketParts.IsLarge(held.Packets, packet, Work!))
+            {
+                // Its pages alone are cut in smaller shares: what the tables have of it goes with them.
+                await held.LayOutAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            int layouts = held.Layouts;
+            bool isRefused = false;
+            try
+            {
+                for (int i = 0; i < maps.Length && !isRefused;)
+                {
+                    AggregationPartition other = held.Tables[i];
+                    using (Step step = await _space!.StepAsync(cancellationToken))
+                    {
+                        if (other._space!.TryShare())
+                        {
+                            try
+                            {
+                                isRefused = other.Known > 0 && !TryCountShare(other, maps[i], share);
+                            }
+                            finally
+                            {
+                                other._space.EndShare();
+                            }
+
+                            i++;
+                            continue;
+                        }
+                    }
+
+                    await other.SettleAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (VortexMemoryException) when (again < MostAgain)
+            {
+                isRefused = true;
+                again = MostAgain - 1;
+            }
+
+            if (!isRefused && held.TryTake(packet, layouts))
+            {
+                return;
+            }
+
+            foreach (AggregateSlot slot in Slots)
+            {
+                slot.DropShare();
+            }
+        }
+    }
+
+    private bool TryCountShare(AggregationPartition other, ReadOnlySpan<int> map, HashShare share)
+    {
+        try
+        {
+            for (int i = 0; i < Slots.Length; i++)
+            {
+                if (Slots[i].CountsPairs)
+                {
+                    Slots[i].MergeShare(other.Slots[i], map, share);
+                }
+            }
+
+            return true;
+        }
+        catch (NoRoomException)
+        {
+            return false;
+        }
+    }
+
+    // The times a packet is taken again from tables where they are before they are laid out: it grew past what the memory has
+    // twice, and from their pages it can be cut.
+    private const int MostAgain = 2;
+
+    /// <summary>Until nobody lays the table out; or at once, behind the flows that wait for a core, when it was held for an instant.</summary>
     private async ValueTask SettleAsync(CancellationToken cancellationToken)
     {
+        if (!_space!.IsGiving)
+        {
+            await Execution.Lanes.YieldBehind();
+            return;
+        }
+
         using Step step = await _space!.StepAsync(cancellationToken);
+    }
+
+    /// <summary>What is merged into the table stays as it is where it comes from, or no more (<see cref="AggregateSlot.LeavesOther"/>).</summary>
+    private void LeaveOthers(bool leaves)
+    {
+        foreach (AggregateSlot slot in Slots)
+        {
+            slot.LeavesOther = leaves;
+        }
     }
 
     /// <summary>What the table took of others is let go of, within a step: it is taken again.</summary>
@@ -771,8 +1044,16 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
             table.Keys = Keys!.ForRun(runs, packet, table._arrays);
         }
 
-        table._depth = of.ByValue ? 0 : of.Depth + of.Bits;
+        table._depth = of.ByValue || of.Part >= 0 ? 0 : of.Depth + of.Bits;
         table._counts = counts;
+        if (counts)
+        {
+            foreach (AggregateSlot slot in table.Slots)
+            {
+                slot.CountShares(isOne: table.Keys is null);
+            }
+        }
+
         return table;
     }
 
@@ -1158,6 +1439,11 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
         }
 
         Records = records;
+        if (_lays)
+        {
+            MayLay();
+        }
+
         Keys = Keys?.ForSpill(_arrays);
         _begun = false;
         Known = 0;
@@ -1187,11 +1473,10 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
 
         if (Shared is { } shared)
         {
-            return shared;
+            return shared.For(this);
         }
 
-        bool byValue = CountsPairs && (Keys is null || Present / Math.Max(1, Keys.Count) > Work!.PageBytes / 4);
-        return byValue ? new Packets(Work!, Packets.DeeperBits, byValue: true) : new Packets(Work!, Packets.DeeperBits, _depth);
+        return CountsByValue ? new Packets(Work!, Packets.DeeperBits, byValue: true) : new Packets(Work!, Packets.DeeperBits, _depth);
     }
 
     private bool TryProcess(RecordBatch batch)
@@ -2026,6 +2311,13 @@ internal sealed class AggregationPartition : ISpillable, IDisposable
     /// </summary>
     internal void FoldsNoMore()
     {
+        // What it takes in from here on is counted where it is.
+        _lays = false;
+        foreach (AggregateSlot slot in Slots)
+        {
+            slot.MayLay(takes: null);
+        }
+
         GiveBackRowGroups();
         LetFiltersGo();
     }

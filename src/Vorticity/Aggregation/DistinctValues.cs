@@ -49,7 +49,7 @@ internal sealed class DistinctValues<TValue>
     /// The values to come share the top <paramref name="bits"/> bits of their hash: a share's, whose homes, from the bits below,
     /// spread over the slots, where the top bits would have put them all in one run. Of a table that holds none.
     /// </summary>
-    internal void Skip(int bits) => _skip = Count == 0 ? bits : throw new InvalidOperationException("The values held lie where the bits before put them.");
+    internal void Skip(int bits) => _skip = Count == 0 || bits == _skip ? bits : throw new InvalidOperationException("The values held lie where the bits before put them.");
 
     /// <summary>Makes the slots take <paramref name="capacity"/> values before they double, the values held placed again.</summary>
     internal void Reserve(int capacity)

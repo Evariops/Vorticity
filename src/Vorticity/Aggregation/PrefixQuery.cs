@@ -650,7 +650,7 @@ internal sealed class PrefixQuery : ResultQuery
             else
             {
                 // As many lanes as the memory has room for.
-                int lanes = work.Lanes(Math.Min(degree, ranges.Length), AggregationEngine.LanePages);
+                int lanes = work.Lanes(Math.Min(degree, ranges.Length));
                 ScanSpec lane = spec with { Options = spec.Options with { DegreeOfParallelism = 1 } };
                 await Lanes.ForAsync(
                     session.Lanes,
@@ -680,7 +680,8 @@ internal sealed class PrefixQuery : ResultQuery
                             }
                         }
                     },
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    work).ConfigureAwait(false);
             }
 
             kept = await MergeAsync(made, trees, runs, cancellationToken).ConfigureAwait(false);

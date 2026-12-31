@@ -118,6 +118,13 @@ internal sealed class ReadAheadPool : IDisposable
     /// <summary>Gives back a split taken, once its read landed.</summary>
     internal void Give(int splits) => Interlocked.Add(ref _free, splits);
 
+    /// <summary>A lane begins to read whose share went to the others (<see cref="Finished"/>): it comes back as they give theirs.</summary>
+    internal void Began(int splits)
+    {
+        Interlocked.Decrement(ref _finished);
+        Give(-splits);
+    }
+
     /// <summary>A lane's ranges are all read: its share of <paramref name="splits"/> goes to the others.</summary>
     internal void Finished(int splits)
     {

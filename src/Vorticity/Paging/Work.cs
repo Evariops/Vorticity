@@ -75,6 +75,12 @@ internal sealed class Work : IDisposable
     /// <summary>Whether the caller reads a batch of it: until it comes back for the next, none of the work's state is of use.</summary>
     internal bool IsAtCaller { get; set; }
 
+    /// <summary>
+    /// Whether it reads no more, and only has what it holds to put together and hand over: it gives everything back soon, and
+    /// goes before the others that grow (<see cref="MemoryEngine"/>).
+    /// </summary>
+    internal bool IsEnding { get; set; }
+
     /// <summary>Whether the work gave everything back.</summary>
     internal bool Ended { get; set; }
 
@@ -155,10 +161,23 @@ internal sealed class Work : IDisposable
     }
 
     /// <summary>
-    /// The lanes the work opens, of <paramref name="most"/>: as many as half its memory has <paramref name="pages"/> pages for.
+    /// The lanes the work opens, of <paramref name="most"/>: as many as half its memory has <see cref="LanePages"/> pages for.
     /// Short of memory a lane more would wait for the others, and make them write.
     /// </summary>
-    internal int Lanes(int most, int pages) => (int)Math.Clamp(Limit / 2 / ((long)pages * PageBytes), 1, Math.Max(1, most));
+    internal int Lanes(int most) => (int)Math.Clamp(Limit / 2 / ((long)LanePages * PageBytes), 1, Math.Max(1, most));
+
+    /// <summary>
+    /// Whether <paramref name="lanes"/> lanes of the work under way may have one more beside them: nobody lacks memory, and what
+    /// the work is sure of is worth a table and a batch for each. A lane that waits for memory gives its core back, and is none
+    /// to begin another on: four questions under 4 MiB in all each began four lanes so on four cores, and took 25 times as long.
+    /// </summary>
+    internal bool HasRoomForOneMore(int lanes) => !Engine.IsShort(this) && Sure / (lanes + 1) >= (long)LanePages * PageBytes;
+
+    /// <summary>
+    /// The pages a lane is worth: those of its table, which it lays out when it lacks more, the one it writes them in, and what
+    /// it reads and decodes. A memory with room for fewer lanes runs fewer.
+    /// </summary>
+    internal const int LanePages = 8;
 
     /// <summary>
     /// The caller has a batch, until disposed: the work's state may go first when room is short. Said in one place, where the

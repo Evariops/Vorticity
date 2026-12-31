@@ -268,6 +268,12 @@ internal abstract class AggregateSlot
     internal int Folded { get; set; }
 
     /// <summary>
+    /// Whether the states merged into the slot's are to stay as they are in the other's, which others read beside it. Refused
+    /// room halfway, such a merge is not gone on with: the slot is let go of, and it begins again.
+    /// </summary>
+    internal bool LeavesOther { get; set; }
+
+    /// <summary>
     /// Goes on from where <paramref name="gone"/> stopped, the slot of the same aggregate that went to pages in the middle of a
     /// batch or of a merge: what it took of it went with it.
     /// </summary>
@@ -289,6 +295,50 @@ internal abstract class AggregateSlot
     /// </summary>
     internal virtual void WriteSome(int group, SpillBuffer buffer, HashShare share, int most, ref long cursor) =>
         throw new NotSupportedException("This aggregate counts no distinct value.");
+
+    /// <summary>
+    /// Whether the values are laid by part, as the rows gave them (<see cref="LaidPairs{TValue}"/>): no group has its count
+    /// before the shares of all the lanes are counted.
+    /// </summary>
+    internal virtual bool IsLaid => false;
+
+    /// <summary>
+    /// Lets the slot lay its values by part once nearly every row brings a new one: when <paramref name="takes"/>, asked then,
+    /// says that the lanes' values are to be counted a share at a time. Null once it may no more.
+    /// </summary>
+    internal virtual void MayLay(Func<bool>? takes)
+    {
+    }
+
+    /// <summary>Lists what the slot holds by part of the values' hash, for its shares to be taken where they are (<see cref="MergeShare"/>).</summary>
+    /// <exception cref="Paging.NoRoomException">There is no room for the list: nothing changed.</exception>
+    internal virtual void CutByPart()
+    {
+    }
+
+    /// <summary>The slot counts shares, one after the other: the values of one are held apart from the counts until it is done (<see cref="PassDone"/>).</summary>
+    /// <param name="isOne">Whether they are of the one group of no key.</param>
+    internal virtual void CountShares(bool isOne)
+    {
+    }
+
+    /// <summary>
+    /// Adds the values of <paramref name="other"/> that <paramref name="share"/> holds, a lane's slot listed by part
+    /// (<see cref="CutByPart"/>), its group <c>g</c> as <c>map[g]</c>.
+    /// </summary>
+    /// <exception cref="Paging.NoRoomException">The share is let go of (<see cref="DropShare"/>), and taken again.</exception>
+    internal virtual void MergeShare(AggregateSlot other, ReadOnlySpan<int> map, HashShare share) =>
+        throw new NotSupportedException("This aggregate counts no distinct value.");
+
+    /// <summary>Lets go of the values of the share being counted.</summary>
+    internal virtual void DropShare()
+    {
+    }
+
+    /// <summary>What comes next is written a share at a time, this one now (<see cref="WriteSome"/>), group after group.</summary>
+    internal virtual void BeginShare(HashShare share)
+    {
+    }
 
     /// <summary>The values to come are of one share, <paramref name="bits"/> bits of their hash the same. Of a slot that holds none.</summary>
     internal virtual void ShareFrom(int bits)

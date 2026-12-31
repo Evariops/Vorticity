@@ -290,6 +290,18 @@ internal abstract class GroupKeys
     /// </summary>
     internal virtual int MetIn(ValueRuns runs, int packet, ref ScratchBlock<int> groups) => -1;
 
+    /// <summary>
+    /// The column of a composite key that has the most values, when it has <paramref name="least"/> at least: packets cut by it
+    /// hold each of its values once among them all. -1 for none, or a key of one column.
+    /// </summary>
+    internal virtual int WidestPart(int least) => -1;
+
+    /// <summary>The groups are to be merged packet by packet, each of the values of column <paramref name="part"/> in one of them alone (<see cref="WidestPart"/>).</summary>
+    /// <exception cref="Paging.NoRoomException">There is no room for what tells the numbers its values have there: nothing changed.</exception>
+    internal virtual void CutBy(int part)
+    {
+    }
+
     /// <summary>An empty index for run <paramref name="packet"/> of <paramref name="runs"/>, which numbers its values by value.</summary>
     internal virtual GroupKeys ForRun(ValueRuns runs, int packet, TableArrays? account) => ForSpill(account);
 

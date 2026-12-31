@@ -635,7 +635,7 @@ internal sealed class QuantileSketch : IGroupSketch<QuantileSketch>
 
     /// <summary>Adds <paramref name="other"/>'s counts, a sketch of the same grid.</summary>
     /// <exception cref="ArgumentException">The grids differ.</exception>
-    internal void Merge(QuantileSketch other)
+    public void Merge(QuantileSketch other)
     {
         if (other.Bits != Bits)
         {
