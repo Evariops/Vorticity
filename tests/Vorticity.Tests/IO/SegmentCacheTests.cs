@@ -60,6 +60,36 @@ public sealed class SegmentCacheTests
     }
 
     /// <summary>
+    /// A small segment read into a slab of the work's is kept on another, of what is kept alone: the work's goes once its blocks
+    /// do. A large one stays where it was read.
+    /// </summary>
+    [Theory]
+    [InlineData(1_000, true)]
+    [InlineData(SegmentCache.MostCopied, true)]
+    [InlineData(SegmentCache.MostCopied + 1, false)]
+    public void ASmallSegmentKeptHoldsNoSlabOfTheWorks(int length, bool moves)
+    {
+        SegmentCache cache = new SegmentCache(64L << 20);
+        object source = new object();
+        byte[] content = Pattern(length);
+        BlockOwner segment = MemoryAccount.Kept.Rent(length, VortexLimits.MaxAlignment);
+        content.CopyTo(segment.WritableSpan);
+        Slabs.Slab? slab = segment.Slab;
+        nuint read = AddressOf(segment.Buffer);
+        cache.Add(source, 0, segment, segment.Buffer);
+        segment.Release();
+
+        Assert.True(cache.TryGet(source, 0, length, out SegmentOwner kept, out VortexBuffer view));
+        Assert.True(view.Span.SequenceEqual(content));
+
+        // A block of an array of its own, where the heap had no room for a slab, holds nothing else.
+        Assert.Equal(moves && slab is not null, AddressOf(view) != read);
+        Assert.True(slab is not { Lasts: true }, "The work's block was cut from a slab of what is kept.");
+        kept.Release();
+        cache.Clear();
+    }
+
+    /// <summary>
     /// The segments the synopsis cache serves from files it maps are held by reference up to a number, the others left to
     /// that cache, which serves them again without the store; those read from the store are held as any. A mapped one no scan
     /// read since the timer's turn before goes at the next, below the floor, and its mapping with it once the disk's cache
@@ -225,25 +255,26 @@ public sealed class SegmentCacheTests
     }
 
     [Fact]
-    public async Task ASegmentThatIsAllItsBlockHoldsIsKeptWithoutACopy()
+    public async Task ALargeSegmentThatIsAllItsBlockHoldsIsKeptWithoutACopy()
     {
-        byte[] content = Pattern(40_000);
+        const int Length = SegmentCache.MostCopied + 1_000;
+        byte[] content = Pattern(Length + 4_096);
         using TempFile file = new TempFile(content);
-        SegmentCache cache = new SegmentCache(1 << 20);
+        SegmentCache cache = new SegmentCache(4 << 20);
         await using VortexSession session = VortexSession.Create(options => options.SegmentCache = cache);
         FileSegmentSource source = new FileSegmentSource(file.Path_);
         ISegmentReader reader = SessionReader.Wrap(source, session);
         try
         {
-            using SegmentOwner read = await reader.ReadAsync(Spec(2_048, 1_000), CancellationToken.None);
-            Assert.True(cache.TryGet(source, 2_048, 1_000, out SegmentOwner kept, out VortexBuffer view));
+            using SegmentOwner read = await reader.ReadAsync(Spec(2_048, Length), CancellationToken.None);
+            Assert.True(cache.TryGet(source, 2_048, Length, out SegmentOwner kept, out VortexBuffer view));
             try
             {
                 // The read's own bytes, under the handle the cache made for the entry: no copy of them.
                 Assert.True(System.Runtime.CompilerServices.Unsafe.AreSame(
                     ref System.Runtime.InteropServices.MemoryMarshal.GetReference(view.Span),
                     ref System.Runtime.InteropServices.MemoryMarshal.GetReference(read.Buffer.Span)));
-                Assert.True(view.Span.SequenceEqual(content.AsSpan(2_048, 1_000)));
+                Assert.True(view.Span.SequenceEqual(content.AsSpan(2_048, Length)));
             }
             finally
             {

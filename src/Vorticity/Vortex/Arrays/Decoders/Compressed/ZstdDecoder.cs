@@ -533,7 +533,7 @@ internal sealed class ZstdDecoder : ArrayDecoder
         out bool allAscii)
     {
         context.ChargeBatch(place.Length);
-        BlockOwner text = MemoryAccount.Kept.Rent(place.Length, VortexLimits.MaxAlignment);
+        BlockOwner text = BlockOwner.Lasting(place.Length, VortexLimits.MaxAlignment);
         bool isHeld = false;
         try
         {
