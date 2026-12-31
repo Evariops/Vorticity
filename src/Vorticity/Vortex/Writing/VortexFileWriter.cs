@@ -6172,6 +6172,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                     {
                         values.Min = ScalarProtobuf.SerializeValue(Bound(scalars, stored, merged.Min));
                         values.Max = ScalarProtobuf.SerializeValue(Bound(scalars, stored, merged.Max));
+                        values.Sum = merged.HasSum ? SumValue(scalars, stored, merged.Sum) : null;
                     }
 
                     if (stored.Kind == DTypeKind.Primitive && stored.PType.IsFloat() && !merged.NansUnknown)
@@ -6215,11 +6216,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     {
         if (type.Kind == DTypeKind.Decimal)
         {
-            Span<byte> unscaled = stackalloc byte[Int256.ByteCount];
-            long value = bound.SignedValue;
-            unscaled = unscaled[..DecimalStorage.ByteWidth(DecimalStorage.ForBounds(type.Precision, value, value))];
-            DecimalStorage.WriteLittleEndian(unscaled, value);
-            return scalars.Bytes(unscaled);
+            return Unscaled(scalars, type.Precision, bound.SignedValue);
         }
 
         PType ptype = type.PType;
@@ -6240,6 +6237,21 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             _ => scalars.F64(bound.FloatValue),
         };
     }
+
+    /// <summary>An unscaled decimal of <paramref name="precision"/> digits, in the fewest bytes that hold it.</summary>
+    private static ScalarValue Unscaled(ScalarStore scalars, byte precision, long value)
+    {
+        Span<byte> unscaled = stackalloc byte[Int256.ByteCount];
+        unscaled = unscaled[..DecimalStorage.ByteWidth(DecimalStorage.ForBounds(precision, value, value))];
+        DecimalStorage.WriteLittleEndian(unscaled, value);
+        return scalars.Bytes(unscaled);
+    }
+
+    /// <summary>The sum of a column of <paramref name="type"/>, in the wider type the statistic has: 64 bits for an integer, ten digits more for a decimal.</summary>
+    private static byte[] SumValue(ScalarStore scalars, DType type, Int128 sum) => ScalarProtobuf.SerializeValue(
+        type.Kind == DTypeKind.Decimal
+            ? Unscaled(scalars, (byte)Math.Min(DTypeArena.MaxDecimalPrecision, type.Precision + 10), (long)sum)
+            : type.PType.IsUnsignedInteger() ? scalars.UInt64((ulong)sum) : scalars.Int64((long)sum));
 
     private static void CreateStrings(FlatBufferBuilder builder, IReadOnlyList<string> ids, Span<int> offsets)
     {

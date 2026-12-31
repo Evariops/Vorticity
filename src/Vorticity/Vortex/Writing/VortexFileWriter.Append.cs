@@ -447,6 +447,19 @@ public sealed partial class VortexFileWriter
             values.Max = ScalarProtobuf.SerializeValue(Bound(append.Scalars, column, high));
         }
 
+        // The sum: the old statistic's and the new rows', when no old row was read again with these.
+        if (old.Rows + fresh.Rows == all.Rows && (old.Sum is not null || !oldHasValues) && (fresh.HasSum || !freshHasValues) && column.Kind is DTypeKind.Primitive or DTypeKind.Decimal)
+        {
+            bool isUnsigned = column.Kind == DTypeKind.Primitive && column.PType.IsUnsignedInteger();
+            BlockStats whole = default;
+            whole.AddSum(old.Sum ?? 0, isUnsigned);
+            whole.AddSum(fresh.HasSum ? fresh.Sum : 0, isUnsigned);
+            if (whole.HasSum && (oldHasValues || freshHasValues))
+            {
+                values.Sum = SumValue(append.Scalars, column, isUnsigned ? unchecked((ulong)whole.TotalBytes) : whole.TotalBytes);
+            }
+        }
+
         (values.IsSorted, values.IsStrictSorted) = Order(old, fresh);
     }
 
@@ -1141,6 +1154,9 @@ public sealed partial class VortexFileWriter
 
         internal bool BoundsExact { get; init; }
 
+        /// <summary>The old file's sum of an integer or a decimal column; null when it states none in 64 bits.</summary>
+        internal Int128? Sum { get; init; }
+
         internal bool? Sorted { get; init; }
 
         internal bool? Strict { get; init; }
@@ -1165,6 +1181,7 @@ public sealed partial class VortexFileWriter
             FilterLiteral? min = null;
             FilterLiteral? max = null;
             bool exact = false;
+            Int128? sum = null;
             bool? sorted = null;
             bool? strict = null;
             if (statistics is not null && field < statistics.FieldCount)
@@ -1184,6 +1201,16 @@ public sealed partial class VortexFileWriter
                     min = low;
                     max = high;
                     exact = stats.MinPrecision == StatPrecision.Exact && stats.MaxPrecision == StatPrecision.Exact;
+                }
+
+                if (stats.HasSum && FileStatisticsPruner.TryLiteral(stats.Sum, isDecimal, out FilterLiteral total))
+                {
+                    sum = total.Kind switch
+                    {
+                        FilterLiteralKind.Signed => total.SignedValue,
+                        FilterLiteralKind.Unsigned => total.UnsignedValue,
+                        _ => null,
+                    };
                 }
 
                 if (stats.TryGetIsSorted(out bool s))
@@ -1208,6 +1235,7 @@ public sealed partial class VortexFileWriter
                 Min = min,
                 Max = max,
                 BoundsExact = exact,
+                Sum = sum,
                 Sorted = sorted,
                 Strict = strict,
             };

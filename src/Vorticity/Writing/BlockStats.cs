@@ -72,9 +72,15 @@ internal struct BlockStats
 
     /// <summary>
     /// For utf8 and binary: the bytes of the valid values, which is the heap a <c>vortex.varbin</c>
-    /// form would carry. Zero for every other kind.
+    /// form would carry. For an integer or a decimal, the word <see cref="Sum"/> is kept in. Zero for every other kind.
     /// </summary>
     internal long TotalBytes;
+
+    /// <summary>Whether <see cref="Sum"/> is that of the valid values: a block of integers or decimals that has one.</summary>
+    internal bool HasSum;
+
+    /// <summary>Whether the sum passed 64 bits, or is not known of some rows: there is none, now or later.</summary>
+    internal bool SumLost;
 
     /// <summary>
     /// Rows of this block that differ from the row before them in the file, the block's own first
@@ -321,6 +327,7 @@ internal struct BlockStats
         block.IsSummarizable = summarizable;
         block.WidthsBroken = true;
         block.OrderUntracked = true;
+        block.SumLost = true;
         block.WrittenScheme = scheme;
         if (min is { } low && max is { } high && low.Kind == high.Kind)
         {
@@ -397,7 +404,19 @@ internal struct BlockStats
         NullCount += other.NullCount;
         NanCount += other.NanCount;
         NansUnknown |= other.NansUnknown;
-        TotalBytes += other.TotalBytes;
+        if (other.SumLost)
+        {
+            LoseSum();
+        }
+        else if (other.HasSum)
+        {
+            AddSum(other.Sum, other.Domain == BoundDomain.Unsigned);
+        }
+        else
+        {
+            TotalBytes += other.TotalBytes;
+        }
+
         RunBoundaries += other.RunBoundaries;
         IsSummarizable |= other.IsSummarizable;
         WidthsBroken |= other.WidthsBroken;
@@ -528,6 +547,39 @@ internal struct BlockStats
     {
         Domain = BoundDomain.Wide;
         HasBounds = false;
+        LoseSum();
+    }
+
+    /// <summary>The sum of the valid values, a decimal's unscaled, when <see cref="HasSum"/>: in the column's own domain, 64 bits.</summary>
+    internal readonly Int128 Sum => Domain == BoundDomain.Unsigned ? unchecked((ulong)TotalBytes) : TotalBytes;
+
+    /// <summary>Adds <paramref name="more"/>, the sum of some rows, whose bounds were folded in: kept as long as the whole fits 64 bits.</summary>
+    /// <param name="more">The sum.</param>
+    /// <param name="isUnsigned">Whether the column's values are unsigned.</param>
+    internal void AddSum(Int128 more, bool isUnsigned)
+    {
+        if (SumLost)
+        {
+            return;
+        }
+
+        Int128 total = more + (!HasSum ? 0 : isUnsigned ? unchecked((ulong)TotalBytes) : TotalBytes);
+        if (isUnsigned ? total > ulong.MaxValue : total < long.MinValue || total > long.MaxValue)
+        {
+            LoseSum();
+            return;
+        }
+
+        TotalBytes = unchecked((long)total);
+        HasSum = true;
+    }
+
+    /// <summary>There is no sum of these rows, whatever comes.</summary>
+    internal void LoseSum()
+    {
+        TotalBytes = HasSum ? 0 : TotalBytes;
+        HasSum = false;
+        SumLost = true;
     }
 
     /// <summary>Folds one signed bound pair in, widening to the accumulator's domain.</summary>

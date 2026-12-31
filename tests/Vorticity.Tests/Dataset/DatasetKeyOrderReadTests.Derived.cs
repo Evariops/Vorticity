@@ -193,7 +193,8 @@ public sealed partial class DatasetKeyOrderReadTests
                 List<KeyRow> read = await ReadAsync(dataset, paths, descending, bySequence, counters);
                 string label = $"({string.Join(", ", paths)}) {(descending ? "downward" : "upward")}";
                 Assert.Equal(all.Count, read.Count);
-                Assert.True(counters.Cursors <= (descending ? 2 * 3 : 3) + 2, $"{label}: {counters.Cursors} objects open at once of {objects}");
+                // One of each partition, and the next one of each, whose first service may be the last of the one before.
+                Assert.True(counters.Cursors <= (descending ? 3 : 2) * 3, $"{label}: {counters.Cursors} objects open at once of {objects}");
                 for (int i = 1; i < read.Count; i++)
                 {
                     (string? before, string? after) = (read[i - 1].Service, read[i].Service);
