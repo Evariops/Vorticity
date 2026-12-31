@@ -368,9 +368,13 @@ public sealed class SegmentCache : IHeldMemory
     // A mark of each place whose text was decompressed and not kept, by its hash; made at the first.
     private int[]? _seen;
     private long _textsServed;
+    private long _textsKept;
 
     /// <summary>The texts served that were decompressed before.</summary>
     internal long TextsServed => Atomic.Read(ref _textsServed);
+
+    /// <summary>The texts kept decompressed since the cache was created.</summary>
+    internal long TextsKept => Atomic.Read(ref _textsKept);
 
     /// <summary>
     /// The text decompressed at <paramref name="place"/> of <paramref name="source"/>, its owner retained for the caller, and whether
@@ -414,8 +418,11 @@ public sealed class SegmentCache : IHeldMemory
     }
 
     /// <summary>Keeps the text decompressed at <paramref name="place"/>, the whole of <paramref name="text"/>, by a reference of the cache's own.</summary>
-    internal void AddText(object source, in Place place, BlockOwner text, bool isAscii) =>
+    internal void AddText(object source, in Place place, BlockOwner text, bool isAscii)
+    {
+        Atomic.Increment(ref _textsKept);
         Keep(source, place, text, text.Buffer, copy: null, mapped: false, isAscii);
+    }
 
     /// <summary>Drops every segment of <paramref name="source"/>, whose file is closing.</summary>
     internal void Evict(object source)
