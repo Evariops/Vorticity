@@ -1,20 +1,10 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.Numerics;
-using System.Runtime.InteropServices;
-using System.Runtime.Intrinsics.X86;
 using System.Threading;
 using System.Threading.Tasks;
-using Vorticity.Arrays;
 using Vorticity.Buffers;
-using Vorticity.Compute;
 using Vorticity.Execution;
-using Vorticity.Expressions;
-using Vorticity.Layouts;
 using Vorticity.Paging;
-using Vorticity.Scanning;
-using Vorticity.Types;
 
 namespace Vorticity.Aggregating;
 
