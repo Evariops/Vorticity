@@ -107,6 +107,91 @@ internal sealed class AggregationPass : IDisposable
         }
     }
 
+    /// <summary>How many groups there are, a null's aside, of a pass with no aggregate: none of them is built.</summary>
+    internal async ValueTask<long> CountGroupsAsync(CancellationToken cancellationToken)
+    {
+        if (await JoinAsync(cancellationToken).ConfigureAwait(false) is { } joined)
+        {
+            using (joined)
+            {
+                await joined.PinAsync(cancellationToken).ConfigureAwait(false);
+                return ValuesOf(joined);
+            }
+        }
+
+        AggregationPartition kind = _kind!;
+        int[] next = [-1];
+        long[] counted = new long[_work.Lanes(Math.Min(_lanes, _packets.Count))];
+        await Lanes.ForAsync(
+            _session.Lanes, counted.Length, counted.Length,
+            async (lane, token) =>
+            {
+                AggregationPartition? table = null;
+                try
+                {
+                    int packet;
+                    while ((packet = Interlocked.Increment(ref next[0])) < _packets.Count)
+                    {
+                        if (table?.TryTurnTo(_packets) != true)
+                        {
+                            table?.Dispose();
+                            table = kind.ForPacket(_packets, packet: packet);
+                        }
+
+                        counted[lane] += await CountGroupsAsync(kind, table, _held, _packets, packet, token).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    table?.Dispose();
+                }
+            },
+            cancellationToken,
+            _work).ConfigureAwait(false);
+        long count = 0;
+        foreach (long some in counted)
+        {
+            count += some;
+        }
+
+        _plan.LastRun = _plan.LastRun! with { MergeTicks = Stopwatch.GetTimestamp() - _ended, MergeParts = _packets.Count };
+        return count;
+    }
+
+    /// <summary>The values of packet <paramref name="packet"/>, met in <paramref name="table"/>, empty; one that outgrows the memory is cut again.</summary>
+    private static async ValueTask<long> CountGroupsAsync(
+        AggregationPartition kind, AggregationPartition table, HeldTables? held, Packets of, int packet, CancellationToken cancellationToken)
+    {
+        if (held is not null)
+        {
+            await table.TakeHeldAsync(held, packet, cancellationToken).ConfigureAwait(false);
+        }
+
+        await table.AbsorbAsync(of, packet, cancellationToken).ConfigureAwait(false);
+        of.LetGo(packet);
+        await table.PinAsync(cancellationToken).ConfigureAwait(false);
+        if (!table.HasAside)
+        {
+            long values = ValuesOf(table);
+            table.Unpin(default, 0, 0);
+            return values;
+        }
+
+        long count = 0;
+        table.Unpin();
+        await table.EmptyAsync(cancellationToken).ConfigureAwait(false);
+        Packets deeper = table.TakeAside()!;
+        for (int smaller = 0; smaller < deeper.Count; smaller++)
+        {
+            using AggregationPartition some = kind.ForPacket(deeper, packet: smaller);
+            count += await CountGroupsAsync(kind, some, held: null, deeper, smaller, cancellationToken).ConfigureAwait(false);
+        }
+
+        return count;
+    }
+
+    private static long ValuesOf(AggregationPartition table) => table.GroupCount - (table.Keys!.NullNumber >= 0 ? 1 : 0);
+
     /// <summary>The rows of the groups of <paramref name="query"/>: of one table when they are few, or a packet of them at a time.</summary>
     internal async ValueTask<ResultParts> PartsAsync(AggregationQuery query, PartBuilder builder, CancellationToken cancellationToken)
     {
