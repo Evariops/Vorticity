@@ -115,6 +115,9 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// <summary>Whether nobody holds it.</summary>
     internal bool IsAtRest => Volatile.Read(ref _state) == AtRest;
 
+    /// <summary>Whether a step has it, or a layout, and not only who reads its blocks beside others (<see cref="TryShare"/>).</summary>
+    internal bool IsHeld => Volatile.Read(ref _state) == Held;
+
     /// <summary>Whether it is being laid out in pages: what it asks for then is to give more back.</summary>
     internal bool IsGiving { get; private set; }
 
@@ -191,7 +194,11 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// </summary>
     internal async ValueTask EmptyAsync(CancellationToken cancellationToken)
     {
-        Wanted = _scratchBytes > 0 && _scratch is null ? Wanted : 0;
+        if (_scratchBytes == 0 || _scratch is not null)
+        {
+            Engine.Forgoes(this);
+        }
+
         Volatile.Write(ref _isEmptying, true);
         bool isLaid;
         using (Step step = await StepAsync(cancellationToken))

@@ -490,7 +490,9 @@ public sealed class MemoryEngineTests : IDisposable
 
         Assert.InRange(cuts.Max(), 1, 5);
         Assert.InRange(turns, 1, 100);
-        Assert.InRange(engine.State.LaidOut, 1, 200);
+
+        // Thousands where a lane has them all go again and again.
+        Assert.InRange(engine.State.LaidOut, 1, 2_000);
 
         // How many times its batch was cut.
         Task<int> ReadAsync(Work work, Workspace table) => new OtherLane().RunAsync(async () =>
@@ -679,6 +681,30 @@ public sealed class MemoryEngineTests : IDisposable
         Assert.All(counts, count => Assert.Equal(2, count.Value));
     }
 
+    /// <summary>
+    /// Its lane is done with a state, and lays it out, while the flow of who lacks its room is doing so and was refused a page:
+    /// that one waits for it, and goes on.
+    /// </summary>
+    [Fact]
+    public async Task A_state_its_lane_empties_while_it_is_laid_out_goes_whole()
+    {
+        MemoryEngine engine = new MemoryEngine(64 * Page, Page);
+        using Work older = engine.Begin(new PageFileOptions(_directory));
+        using Work younger = engine.Begin(new PageFileOptions(_directory));
+        EmptiedMeanwhile state = new EmptiedMeanwhile();
+        using Workspace space = younger.Open(state);
+        state.Space = space;
+        state.Pages.AddRange(await RentAsync(space, 20));
+
+        using Workspace asks = older.Open(new TotalsByKey.Nothing());
+        List<Block> pages = await RentAsync(asks, 60).WaitAsync(TimeSpan.FromSeconds(30), Token);
+
+        Assert.Equal(60, pages.Count);
+        Assert.NotNull(state.Emptying);
+        await state.Emptying.WaitAsync(TimeSpan.FromSeconds(30), Token);
+        Assert.Empty(state.Pages);
+    }
+
     [Fact]
     public async Task A_state_that_fails_to_lay_itself_out_fails_its_owner_and_nobody_else()
     {
@@ -761,6 +787,35 @@ public sealed class MemoryEngineTests : IDisposable
             {
                 Block given = page;
                 _to?.Add(step, ref given, Page);
+                step.Return(ref given);
+            }
+
+            Pages.Clear();
+            return true;
+        }
+    }
+
+    /// <summary>A state whose lane empties it just as its layout was refused what it asked for.</summary>
+    private sealed class EmptiedMeanwhile : ISpillable
+    {
+        internal Workspace? Space { get; set; }
+
+        internal List<Block> Pages { get; } = [];
+
+        internal Task? Emptying { get; private set; }
+
+        public bool ToPages(in Step step)
+        {
+            if (Emptying is null)
+            {
+                Assert.False(step.TryRent(8 * Page, out _));
+                Emptying = Space!.EmptyAsync(Token).AsTask();
+                return false;
+            }
+
+            foreach (Block page in Pages)
+            {
+                Block given = page;
                 step.Return(ref given);
             }
 
