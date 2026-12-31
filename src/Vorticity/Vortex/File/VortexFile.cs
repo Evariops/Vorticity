@@ -1852,6 +1852,12 @@ public sealed partial class VortexFile : IAsyncDisposable
         return true;
     }
 
+    /// <summary>The cache that keeps the texts decompressed of the file's segments; null when the session keeps none.</summary>
+    internal SegmentCache? Texts => Session.Options.KeepDecompressedText ? Session.Options.ReadCache : null;
+
+    /// <summary>What <see cref="Texts"/> keeps the file's under: what its segments are.</summary>
+    internal object TextSource => SessionReader.KeyOf(_source);
+
     /// <summary>
     /// Releases the tail buffer and the index runs the file decoded, and disposes the segment source the file owns, which
     /// is every source handed to an open. Idempotent. A file of its session must be disposed before the
@@ -1879,6 +1885,7 @@ public sealed partial class VortexFile : IAsyncDisposable
 
         if (_ownsSource)
         {
+            Texts?.Evict(TextSource);
             await _source.DisposeAsync().ConfigureAwait(false);
         }
     }

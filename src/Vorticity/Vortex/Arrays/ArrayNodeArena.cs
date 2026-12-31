@@ -253,6 +253,12 @@ internal sealed class ArrayNodeArena
     /// <param name="length">The tree's bytes.</param>
     internal static int TreeBufferFor(int length) => Grow(LeastTree, length);
 
+    /// <summary>
+    /// Where the segment the blob held was loaded from starts in its file: what names, with a node's index, the bytes of a node
+    /// for the whole life of the file. -1 for a blob nobody named, until the next is loaded.
+    /// </summary>
+    internal long SegmentAt { get; set; } = -1;
+
     /// <summary>Number of serialized nodes currently held.</summary>
     public int NodeCount => _recordCount;
 
@@ -319,6 +325,7 @@ internal sealed class ArrayNodeArena
         _statsCount = 0;
         _treeLength = 0;
         _rootIndex = -1;
+        SegmentAt = -1;
     }
 
     // ------------------------------------------------------------------ internals used by the loader

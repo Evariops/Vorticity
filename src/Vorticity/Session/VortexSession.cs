@@ -30,6 +30,7 @@ public sealed class VortexSessionOptions
     private VortexKeyring? _keyring;
     private bool _encryptFiles;
     private bool _refusePlaintext;
+    private bool _keepDecompressedText;
     private bool _frozen;
 
     internal VortexSessionOptions()
@@ -316,6 +317,28 @@ public sealed class VortexSessionOptions
     /// default: a library opens no connection and reads no credential on a host that did not ask.
     /// </summary>
     public ObjectStoreRegistry ObjectStores { get; } = new ObjectStoreRegistry();
+
+    /// <summary>
+    /// Whether the texts zstd compressed are kept decompressed in the session's <see cref="SegmentCache"/>, for the questions
+    /// that read them again. False by default.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A filter on a text, or an order by one, spends most of its time decompressing it, each time it is asked. Kept, a text
+    /// takes several times its bytes in the file, of the memory the work leaves: the cache gives it back when a question
+    /// needs the room, or once nothing read it for a while.
+    /// </para>
+    /// <para>
+    /// A text is kept from the second time it is decompressed, so that a question asked once pushes nothing out. A mapped
+    /// file's are kept as well, whose segments the cache does not hold. A session with no cache, as one with a
+    /// <see cref="Keyring"/> that was given none, keeps none.
+    /// </para>
+    /// </remarks>
+    public bool KeepDecompressedText
+    {
+        get => _keepDecompressedText;
+        set => _keepDecompressedText = Set(value);
+    }
 
     /// <summary>The cache the session's reads go through: the one given, the process's when none is and the session has no keyring, none for a cache of 0 bytes.</summary>
     internal SegmentCache? ReadCache => _segmentCache switch
