@@ -34,6 +34,9 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     private const int AtRest = 0;
     private const int Held = 1;
 
+    // One reader of a state shared; one more for each beside it.
+    private const int Shared = 2;
+
     private readonly ISpillable _user;
     private readonly int _scratchBytes;
     private byte[]? _scratch;
@@ -675,6 +678,57 @@ internal sealed class Workspace : MemoryHolder, IDisposable
             _failure = ExceptionDispatchInfo.Capture(failure);
             return true;
         }
+    }
+
+    /// <summary>
+    /// Takes hold of the space beside others who read its blocks as this one does, if nobody else has it: within a step of
+    /// another state's, for as long as that lasts. It is counted as a step under way.
+    /// </summary>
+    internal bool TryShare()
+    {
+        int state = Volatile.Read(ref _state);
+        while (state != Held)
+        {
+            int seen = Interlocked.CompareExchange(ref _state, state == AtRest ? Shared : state + 1, state);
+            if (seen == state)
+            {
+                return true;
+            }
+
+            state = seen;
+        }
+
+        return false;
+    }
+
+    /// <summary>One of those who share the space (<see cref="TryShare"/>) reads it no more.</summary>
+    internal void EndShare()
+    {
+        int state = Volatile.Read(ref _state);
+        while (state > Shared)
+        {
+            int seen = Interlocked.CompareExchange(ref _state, state - 1, state);
+            if (seen == state)
+            {
+                return;
+            }
+
+            state = seen;
+        }
+
+        // The last, and nobody comes in between: one who did would have been seen.
+        if (Interlocked.CompareExchange(ref _state, AtRest, Shared) != Shared)
+        {
+            EndShare();
+            return;
+        }
+
+        if (Volatile.Read(ref _doomed) != 0)
+        {
+            Dispose();
+        }
+
+        Engine.StepEnded(Work, 0);
     }
 
     /// <summary>Lets go of a space <see cref="TryHold"/> gave, for its owner to dispose of what it keeps in it.</summary>

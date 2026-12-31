@@ -267,25 +267,31 @@ internal abstract class GroupKeys
     /// </summary>
     internal virtual void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes) => throw NotSpilled();
 
-    /// <summary>The groups whose hashes a caller of <see cref="HashesFrom"/> has room for on its stack.</summary>
+    /// <summary>The groups whose packets a caller of <see cref="PacketsOf"/> has room for on its stack.</summary>
     internal const int HashedAtOnce = 256;
 
     /// <summary>
-    /// The hashes (<see cref="Hashes"/>) of the groups from <paramref name="first"/> to <paramref name="until"/>, as many as
-    /// <paramref name="groups"/> holds, their numbers left there.
+    /// The packet of <paramref name="into"/> each of <paramref name="groups"/> falls in, as many as <see cref="HashedAtOnce"/>:
+    /// by its key's hash, or by its value where the packets are runs of values (<see cref="ValueRuns"/>).
     /// </summary>
-    /// <returns>How many: 0 past the last.</returns>
-    internal int HashesFrom(int first, int until, Span<int> groups, Span<ulong> hashes)
+    internal virtual void PacketsOf(ReadOnlySpan<int> groups, Packets into, Span<int> packets)
     {
-        int count = Math.Min(groups.Length, until - first);
-        for (int i = 0; i < count; i++)
+        Span<ulong> hashes = stackalloc ulong[HashedAtOnce];
+        Hashes(groups, hashes);
+        for (int i = 0; i < groups.Length; i++)
         {
-            groups[i] = first + i;
+            packets[i] = into.PacketOf(hashes[i]);
         }
-
-        Hashes(groups[..count], hashes);
-        return count;
     }
+
+    /// <summary>
+    /// The groups of a span numbered whole that lie in run <paramref name="packet"/> of <paramref name="runs"/>, those some row
+    /// met, into <paramref name="groups"/>; -1 for keys that number their groups as they come, which are to be listed.
+    /// </summary>
+    internal virtual int MetIn(ValueRuns runs, int packet, ref ScratchBlock<int> groups) => -1;
+
+    /// <summary>An empty index for run <paramref name="packet"/> of <paramref name="runs"/>, which numbers its values by value.</summary>
+    internal virtual GroupKeys ForRun(ValueRuns runs, int packet, TableArrays? account) => ForSpill(account);
 
     /// <summary>
     /// Writes the keys of <paramref name="groups"/>, in order: what <see cref="ReadKeys"/> reads back. Each group once at most:
@@ -2393,6 +2399,84 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     internal override GroupKeys ForSpill(TableArrays? account) => new FixedKeys<TValue>(_shape, sorted: false, probeAhead: _probeAhead, account: account);
 
     internal override int MetGroups => _unmet >= 0 ? Count - _unmet : Count;
+
+    internal override void PacketsOf(ReadOnlySpan<int> groups, Packets into, Span<int> packets)
+    {
+        if (into.Runs is not { } runs)
+        {
+            base.PacketsOf(groups, into, packets);
+            return;
+        }
+
+        for (int i = 0; i < groups.Length; i++)
+        {
+            ulong number = groups[i] == _null ? ulong.MaxValue : (ulong)(Integer(_keys[groups[i]]) - runs.Least);
+            packets[i] = runs.RunOf(number);
+        }
+    }
+
+    internal override int MetIn(ValueRuns runs, int packet, ref ScratchBlock<int> groups)
+    {
+        if (_unmet < 0)
+        {
+            return -1;
+        }
+
+        // The numbers are the values less the least, the runs' too; past the span, whatever came as it came.
+        int span = (int)_span;
+        (int from, int to) = packet == runs.Count - 1 ? (span, Count) : (packet << runs.Shift, (int)Math.Min(span, (packet + 1L) << runs.Shift));
+        Scratch.Grow(ref groups, Math.Max(1, to - from));
+        Span<int> met = groups.AsSpan(0, to - from);
+        int count = 0;
+        if (from >= span)
+        {
+            for (int group = from; group < to; group++)
+            {
+                met[count++] = group;
+            }
+        }
+        else if (!_metBits.IsDefault)
+        {
+            for (int w = from >> 6; w < (to + 63) >> 6; w++)
+            {
+                for (ulong word = _metBits[w]; word != 0; word &= word - 1)
+                {
+                    met[count++] = (w << 6) + BitOperations.TrailingZeroCount(word);
+                }
+            }
+        }
+        else
+        {
+            for (int number = from; number < to; number++)
+            {
+                byte[] slab = _pages![number >> PageBits];
+                if (slab == Unmet)
+                {
+                    number |= PageMask;
+                    continue;
+                }
+
+                if (SlabNumbers(slab)[_pageStarts![number >> PageBits] + (number & PageMask)] >= 0)
+                {
+                    met[count++] = number;
+                }
+            }
+        }
+
+        return count;
+    }
+
+    internal override GroupKeys ForRun(ValueRuns runs, int packet, TableArrays? account)
+    {
+        if (packet == runs.Count - 1)
+        {
+            return ForSpill(account);
+        }
+
+        long least = runs.Least + ((long)packet << runs.Shift);
+        KeyBounds bounds = new KeyBounds(least, least + (long)Math.Min((1UL << runs.Shift) - 1, runs.Span - 1 - ((ulong)packet << runs.Shift)));
+        return new FixedKeys<TValue>(_shape, sorted: false, bounds, _probeAhead, rows: 1L << runs.Shift, account: account);
+    }
 
     /// <summary>The group of a number in a span numbered whole with no table of groups: the number itself, its bit set, counted met the first time.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

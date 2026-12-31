@@ -77,6 +77,7 @@ internal sealed class TableParts(TableRows rows, PartLane lane) : ResultParts
 internal sealed class PacketParts : ResultParts
 {
     private readonly AggregationPartition _kind;
+    private readonly HeldTables? _held;
     private readonly Work _work;
     private readonly long _started;
     private readonly CancellationTokenSource _stopping;
@@ -99,15 +100,17 @@ internal sealed class PacketParts : ResultParts
     /// </summary>
     /// <param name="kind">A table of the query's, empty.</param>
     /// <param name="packets">The packets every lane laid its groups out in.</param>
+    /// <param name="held">The lanes' tables that hold groups of those packets still; null when none does.</param>
     /// <param name="builder">How the groups become batches.</param>
     /// <param name="lanes">The lanes, one at least.</param>
     /// <param name="budget">The session's lanes.</param>
     /// <param name="started">When the last row was read.</param>
     /// <param name="cancellationToken">Cancels the merge.</param>
     internal PacketParts(
-        AggregationPartition kind, Packets packets, PartBuilder builder, int lanes, LaneBudget budget, long started, CancellationToken cancellationToken)
+        AggregationPartition kind, Packets packets, HeldTables? held, PartBuilder builder, int lanes, LaneBudget budget, long started, CancellationToken cancellationToken)
     {
         _kind = kind;
+        _held = held;
         _work = kind.Work!;
         _started = started;
         _stopping = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -185,6 +188,7 @@ internal sealed class PacketParts : ResultParts
         }
 
         _kind.Dispose();
+        _held?.Dispose();
         _stopping.Dispose();
     }
 
@@ -278,10 +282,15 @@ internal sealed class PacketParts : ResultParts
     /// </summary>
     private async ValueTask<AggregationPartition?> MergeAsync(Packets of, int packet, CancellationToken cancellationToken)
     {
-        AggregationPartition table = _kind.ForPacket(of);
+        AggregationPartition table = _kind.ForPacket(of, packet: packet);
         AggregationPartition? merged = null;
         try
         {
+            if (_held is { } held && held.Packets == of)
+            {
+                await table.TakeHeldAsync(held, packet, cancellationToken).ConfigureAwait(false);
+            }
+
             await table.AbsorbAsync(of, packet, cancellationToken).ConfigureAwait(false);
             of.LetGo(packet);
             await table.PinAsync(cancellationToken).ConfigureAwait(false);
