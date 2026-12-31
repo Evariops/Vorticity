@@ -90,7 +90,8 @@ public sealed partial class DecompressedTextTests : IAsyncLifetime
             await SameAsync(file);
         }
 
-        Assert.Equal((0, 0), (cache.HeldBytes, cache.TextsServed));
+        // The cache of a process that maps no file holds the segments all the same.
+        Assert.Equal((0, 0), (cache.TextsKept, cache.TextsServed));
     }
 
     [Fact]
@@ -100,7 +101,7 @@ public sealed partial class DecompressedTextTests : IAsyncLifetime
         await using VortexSession session = Session(cache, isMapped: true, degree: 1);
         await using VortexFile file = await session.OpenAsync(_path, cancellationToken: Ct);
         await SameAsync(file);
-        Assert.Equal(0, cache.HeldBytes);
+        Assert.Equal(0, cache.TextsKept);
     }
 
     /// <summary>A cache that holds a part of the texts alone lets the oldest go, and what a question is reading stays as it is.</summary>
