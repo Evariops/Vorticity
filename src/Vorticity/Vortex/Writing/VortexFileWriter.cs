@@ -588,17 +588,18 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     private int _stagedRows;
 
     /// <summary>
-    /// Whether the writer's arenas keep their blocks from one use to the next: while nobody waits for memory they could give
-    /// back. Read by each arena's owner where it resets it, a lane's workspace, a staging, an index's keys, which then keeps
+    /// Whether the writer's arenas keep their blocks from one use to the next: while there is room for more than they hold, and
+    /// nobody waits for memory they could give back. Read by each arena's owner where it resets it, a lane's workspace, a staging, an index's keys, which then keeps
     /// its blocks or gives them back.
     /// </summary>
     /// <remarks>
     /// Kept, the blocks spare their owner the pool and the budget at each use: given back each time, those of the leaves
     /// and of the indexes' keys took a consolidation of log records from 4.6 to 5.4 s to 7.3 to 8.1 s. But they are what a
     /// writer holds past its share when the room is short: 70 to 100 MiB of the 339 to 358 a consolidation's writer held
-    /// under 2 GiB at degree 14, for a share of 269 (2026-11-21).
+    /// under 2 GiB at degree 14, for a share of 269 (2026-11-21). A writer past its budget has nobody wait, being refused
+    /// nothing: of 600 columns under 64 MiB, a block's worth of rows weighing 81 MB, two stagings held 200 MB each, half of it idle.
     /// </remarks>
-    internal bool KeepsBlocks => !_memory.Room.IsShort;
+    internal bool KeepsBlocks => _memory.HasRoom;
 
     /// <summary>The blocks the line sent through only once the blocks before them landed, the memory of the work not admitting more in flight.</summary>
     internal int FlightsHeldBack { get; private set; }
@@ -2692,7 +2693,16 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// </summary>
     private void Own(Staging staging)
     {
-        if (!_mayShareChildren && Windowed(staging))
+        // Gathered in their order at once, one copy of the rows and one node; a form that gather does not take, a window of each
+        // batch copied, or each run, which the block's assembly then puts in order: of 600 columns, three copies of the rows at
+        // once where one does.
+        if (FirstLent(staging) is >= 0 and int first && GatheredByRuns(staging, held: null, first) is >= 0 and int gathered)
+        {
+            List<StagedPart> parts = staging.Parts;
+            parts.RemoveRange(first, parts.Count - first);
+            parts.Add(new StagedPart(null, 0, 0, staging.Context.Canonical.GetNode(gathered).Length, gathered));
+        }
+        else if (!_mayShareChildren && Windowed(staging))
         {
             OwnWindows(staging);
         }
@@ -2715,6 +2725,36 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         Ledger?.Release(staging, ref staging.FirstRun);
     }
+
+    /// <summary>
+    /// Has the rows <paramref name="staging"/> copied, in several parts, assembled in another context than theirs, when there is
+    /// little room: theirs, which the caller gives back once they are, or null. An arena gives nothing back before it is reset, and
+    /// a block that waits for its chunk held the copies it was assembled from beside it.
+    /// </summary>
+    private ScanContext? Elsewhere(Staging staging)
+    {
+        List<StagedPart> parts = staging.Parts;
+        if (parts.Count <= 1 || KeepsBlocks || !parts.Exists(static part => part.Source is null) || !CanonicalRuns.Takes(_schema))
+        {
+            return null;
+        }
+
+        ScanContext left = staging.Context;
+        staging.Context = TransitContexts.Rent(Account);
+        for (int i = 0; i < parts.Count; i++)
+        {
+            StagedPart part = parts[i];
+            if (part.Source is null)
+            {
+                parts[i] = new StagedPart(left.Canonical, part.Node, part.Row, part.Rows, -1);
+            }
+        }
+
+        return left;
+    }
+
+    /// <summary>The first of <paramref name="staging"/>'s parts whose rows lie in a merge's input still; -1 when none do.</summary>
+    private static int FirstLent(Staging staging) => staging.Parts.FindIndex(static part => part.Source is not null);
 
     /// <summary>
     /// Whether the runs of <paramref name="staging"/> still held in a merge's inputs are copied a window of each input batch at
@@ -2881,13 +2921,24 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         // variant columns' rows are taken from what the inputs took of them is decided first: it decides what is gathered
         // of their values.
         bool[]? held = RunsHeld(staging);
-        if (GatheredByRuns(staging, held) is >= 0 and int assembled)
+        ScanContext? left = Elsewhere(staging);
+        try
         {
-            TakeRuns(staging, assembled, held);
-            staging.Gathers = false;
-            staging.Parts.Clear();
-            Ledger?.Release(staging, ref staging.FirstRun);
-            return assembled;
+            if (GatheredByRuns(staging, held) is >= 0 and int assembled)
+            {
+                TakeRuns(staging, assembled, held);
+                staging.Gathers = false;
+                staging.Parts.Clear();
+                Ledger?.Release(staging, ref staging.FirstRun);
+                return assembled;
+            }
+        }
+        finally
+        {
+            if (left is not null)
+            {
+                TransitContexts.Return(left);
+            }
         }
 
         if (held is not null)
@@ -2943,29 +2994,25 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     }
 
     /// <summary>
-    /// The rows of <paramref name="staging"/>, some still held where they lie in a merge's inputs, gathered run after run into
-    /// one node of its arena that owns its bytes (<see cref="CanonicalRuns"/>): each column in one pass over the runs, a text
-    /// that repeats the one copied last viewing its bytes. -1 when no run lies in an input, or when the schema holds a form
-    /// the gather does not take, the staging then left as it was.
+    /// The rows of <paramref name="staging"/> from its part <paramref name="first"/> on, some still held where they lie in a
+    /// merge's inputs, gathered run after run into one node of its arena that owns its bytes (<see cref="CanonicalRuns"/>): each
+    /// column in one pass over the runs, a text that repeats the one copied last viewing its bytes. -1 when no run lies in an
+    /// input nor names rows of a window copied before, or when the schema holds a form the gather does not take, the staging then
+    /// left as it was.
     /// </summary>
     /// <remarks>
     /// A window of each batch sliced, the windows concatenated, the runs' rows gathered by their indices and the result
     /// copied gave the same node, every fixed value and every view copied three times over: 16.6 % of the processor of a
     /// consolidation of 74 appends of metric records, whose blocks take 240 runs of 80 batches each (2026-11-18).
     /// </remarks>
-    private int GatheredByRuns(Staging staging, bool[]? held = null)
+    private int GatheredByRuns(Staging staging, bool[]? held = null, int first = 0)
     {
-        List<StagedPart> parts = staging.Parts;
-        bool lent = false;
-        for (int i = 0; i < parts.Count && !lent; i++)
-        {
-            lent = parts[i].Source is not null;
-        }
-
-        if (!lent || !CanonicalRuns.Takes(_schema))
+        if ((!staging.Gathers && FirstLent(staging) < 0) || !CanonicalRuns.Takes(_schema))
         {
             return -1;
         }
+
+        ReadOnlySpan<StagedPart> parts = CollectionsMarshal.AsSpan(staging.Parts)[first..];
 
         // The batches the runs lie in, in the order their first run comes, a part the staging owns a batch of its own; the
         // runs kept as integers in the room the gather by indices keeps its rows in.
@@ -2974,14 +3021,14 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         List<RunWindow> windows = staging.Windows ??= [];
         windows.Clear();
         const int RunInts = 3;
-        if (staging.Picks.Length < RunInts * parts.Count)
+        if (staging.Picks.Length < RunInts * parts.Length)
         {
-            staging.Picks = new int[Math.Max(RunInts * parts.Count, staging.Picks.Length * 2)];
+            staging.Picks = new int[Math.Max(RunInts * parts.Length, staging.Picks.Length * 2)];
         }
 
-        Span<CanonicalRuns.Run> runs = MemoryMarshal.Cast<int, CanonicalRuns.Run>(staging.Picks.AsSpan(0, RunInts * parts.Count));
+        Span<CanonicalRuns.Run> runs = MemoryMarshal.Cast<int, CanonicalRuns.Run>(staging.Picks.AsSpan(0, RunInts * parts.Length));
         int rows = 0;
-        for (int i = 0; i < parts.Count; i++)
+        for (int i = 0; i < parts.Length; i++)
         {
             StagedPart part = parts[i];
             (CanonicalArena arena, int node) = part.Source is { } from ? (from, part.Root) : (into, part.Node);
@@ -3626,9 +3673,9 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         // The rows still held where they lie in a merge's inputs are copied now, and concatenated: a block that flies was
         // assembled on its lane already, while the block before it went through. What it names is counted as it was
         // assembled, as a block on the line counts it at its prologue, before any of its values are put back together.
-        ScanContext context = staging.Context;
         int rows = staging.Rows;
         int assembled = staging.Assembled >= 0 ? staging.Assembled : Assemble(staging);
+        ScanContext context = staging.Context;
         if (flown && Weights is { } weights)
         {
             weights.Weigh(_flown - 1, ColumnBytes(context.Canonical, assembled).Total);

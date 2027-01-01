@@ -80,6 +80,9 @@ internal sealed class WriterMemory : IDisposable
     /// </summary>
     internal bool Lacks(long bytes) => bytes >= WorthWriting && !Room.HasRoomFor(bytes);
 
+    /// <summary>Whether there is room for as much again as is worth writing early, and nobody lacks any: what is kept idle for the next rows may stay.</summary>
+    internal bool HasRoom => Room.Work.Engine.HasRoomFor(Room.Work, WorthWriting);
+
     /// <summary>Has <paramref name="bytes"/> lent for a copy of that size, if there is room for them now: how many were, for <see cref="Room.Unstock"/> once it is taken.</summary>
     internal long Raise(long bytes) => bytes > 0 && Room.TryStock(bytes) ? bytes : 0;
 
