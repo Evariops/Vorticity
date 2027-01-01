@@ -341,8 +341,8 @@ public sealed partial class JobMemoryTests
     [Fact]
     public async Task AJobThatEndsShortOfRoomWithNothingLearnedHalvesItsWriterThenGoesPastItsBudget()
     {
-        // A budget that stays as it is, where the process's follows what else its memory holds.
-        await using VortexSession session = VortexSession.Create(static options => options.JobMemoryBudget = Budgets.Of(1L << 30));
+        // A budget that stays as it is, apart from the process's, which follows what else its memory holds and may leave less.
+        await using VortexSession session = VortexSession.Create(static options => options.JobMemoryBudget = Budgets.Of(1L << 30, process: null));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session, fanout: 4), Ct);
         long whole = DatasetCompactor.GatherCeiling(dataset);

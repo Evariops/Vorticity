@@ -95,6 +95,17 @@ internal sealed partial class AggregationPartition : ISpillable, IDisposable
 
     // How the table goes to pages, where, and whether it did.
     private PacketWriter? _writer;
+
+    /// <summary>
+    /// What writes the table in pages, made within a step and nowhere else. Made by the lane between two steps while another
+    /// question had the table laid out, a second one took the place of the first halfway: it began again, and the groups
+    /// already in pages were there twice.
+    /// </summary>
+    private PacketWriter WriterIn(in Step step)
+    {
+        System.Diagnostics.Debug.Assert(step.Space == _space, "A table is written within a step of its own.");
+        return _writer ??= new PacketWriter(this);
+    }
     private Packets? _aside;
     private bool _isLaidOut;
     private int _depth;
@@ -556,8 +567,7 @@ internal sealed partial class AggregationPartition : ISpillable, IDisposable
             }
         }
 
-        _writer ??= new PacketWriter(this);
-        return _writer.Write(in step, _aside ??= NewAside());
+        return WriterIn(in step).Write(in step, _aside ??= NewAside());
     }
 
     /// <summary>What a table that never goes to pages alone knows before its first step: a table of one group makes its state then.</summary>
@@ -976,7 +986,20 @@ internal sealed partial class AggregationPartition : ISpillable, IDisposable
     /// back with the partition's release, which the partition a merge in series keeps as the result
     /// never has: the next query's lane made another, half a megabyte.
     /// </summary>
-    internal void FoldsNoMore()
+    /// <remarks>Within a step: one laid out meanwhile makes its aggregates again, as what folded rows.</remarks>
+    internal async ValueTask FoldsNoMoreAsync(CancellationToken cancellationToken)
+    {
+        if (_space is null)
+        {
+            FoldsNoMore();
+            return;
+        }
+
+        using Step step = await _space.StepAsync(cancellationToken);
+        FoldsNoMore();
+    }
+
+    private void FoldsNoMore()
     {
         // What it takes in from here on is counted where it is.
         _lays = false;

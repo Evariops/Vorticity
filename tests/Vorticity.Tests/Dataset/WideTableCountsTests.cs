@@ -122,11 +122,23 @@ public sealed partial class WideTableCountsTests
         });
         List<CompactionResult> consolidated = [];
         await using VortexDataset dataset = await WriteAsync(store, rows, session, parts: 8, consolidated);
-        Assert.Equal(Ordered(rows), Ordered(await dataset.Scan<Wide>().ToRecordsAsync(Ct).ToListAsync(Ct)));
 
-        static IEnumerable<Wide> Ordered(IEnumerable<Wide> rows) =>
-            rows.OrderBy(static w => w.N0).ThenBy(static w => w.Day).ThenBy(static w => w.Key, StringComparer.Ordinal).ThenBy(static w => w.Route, StringComparer.Ordinal);
+        // Row by row: a list of them all is one array, which a 32-bit process does not always have the room for.
+        Dictionary<Wide, int> left = [];
+        foreach (Wide row in rows)
+        {
+            left[row] = left.GetValueOrDefault(row) + 1;
+        }
 
+        int read = 0;
+        await foreach (Wide row in dataset.Scan<Wide>().ToRecordsAsync(Ct))
+        {
+            Assert.True(left.TryGetValue(row, out int times) && times > 0, "A row was read that was not written, or once more than it was.");
+            left[row] = times - 1;
+            read++;
+        }
+
+        Assert.Equal(rows.Length, read);
 
         // 43 MB, and 70 before: a block of 8 192 of the rows weighs 5, its columns' states and its inputs the rest.
         long most = consolidated.Max(static made => made.MemoryReserved);

@@ -207,7 +207,7 @@ internal static class AggregationEngine
 
             foreach (AggregationPartition table in tables)
             {
-                table.FoldsNoMore();
+                await table.FoldsNoMoreAsync(cancellationToken).ConfigureAwait(false);
             }
 
             folded = true;
@@ -713,7 +713,7 @@ internal static class AggregationEngine
                     await RunPartitionAsync(source, lane with { Rows = range }, metrics, table, token).ConfigureAwait(false);
                 }
 
-                table.FoldsNoMore();
+                await table.FoldsNoMoreAsync(token).ConfigureAwait(false);
             },
             cancellationToken,
             work).ConfigureAwait(false);
