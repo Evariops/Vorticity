@@ -22,8 +22,8 @@ public sealed partial class VortexFileWriter
     /// Has <paramref name="bytes"/> the writer is about to take lent, on the flow that drives it, between two blocks. Without
     /// the room, what it holds goes first, by what it costs the file: its blocks in flight land and its chunks in emission
     /// end, those encoded go to the file, and its job gives back what it started ahead, all of which leaves the file the same;
-    /// then the rows its columns gather are written, in chunks shorter than they would be. It waits after that, and goes on
-    /// without the room once the memory will never have it.
+    /// then the rows its columns gather are written, in chunks shorter than they would be. It waits after that, and once the
+    /// memory will never have the room, lets go of its columns' counts, then goes on without it.
     /// </summary>
     /// <returns>What was lent, for <see cref="WriterMemory.Close"/> once the block is taken; 0 for none.</returns>
     /// <remarks>
@@ -43,6 +43,7 @@ public sealed partial class VortexFileWriter
     private async ValueTask<long> MakeRoomForAsync(long bytes, CancellationToken cancellationToken)
     {
         await LandAsync().ConfigureAwait(false);
+        LetIdleGo();
         await EmissionsEndAsync().ConfigureAwait(false);
         await FlushChunksAsync().ConfigureAwait(false);
         if (_memory.Raise(bytes) > 0)
@@ -69,7 +70,22 @@ public sealed partial class VortexFileWriter
             }
         }
 
-        return await _memory.Room.StockAsync(bytes, cancellationToken).ConfigureAwait(false) ? bytes : 0;
+        if (await _memory.Room.StockAsync(bytes, cancellationToken).ConfigureAwait(false))
+        {
+            return bytes;
+        }
+
+        // Nobody has anything left to give: the counts of its columns go rather than the budget, those that hold the most first. No
+        // question needs them to answer.
+        while (_indexes?.LetCountsGo() == true)
+        {
+            if (_memory.Raise(bytes) > 0)
+            {
+                return bytes;
+            }
+        }
+
+        return 0;
     }
 
     /// <summary>The chunks encoded that the file's pipe holds, counted for the writer, go to the file: the file is the same.</summary>

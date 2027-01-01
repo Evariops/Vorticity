@@ -2012,6 +2012,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         {
             (long widest, long total) = _automaticChunks ? ColumnBytes(arena, root, named) : (0, 0);
             long chunk = _automaticChunks ? Math.Min(AutomaticChunkRows(widest, total, rows), gathered) : gathered;
+            chunk = ChunkWithin(chunk, _pendingRows, rows);
             await WriteInChunksAsync(arena, root, rows, chunk, cancellationToken).ConfigureAwait(false);
             while (seal && _pendingRows >= _rowBlock)
             {
@@ -3448,7 +3449,8 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             return;
         }
 
-        long raised = await HoldRoomAsync(BlockCopied(staging), cancellationToken).ConfigureAwait(false);
+        _isShort = !_memory.Room.HasRoomFor(BlockTaken(staging) + staging.Bytes);
+        long raised = await HoldRoomAsync(BlockTaken(staging), cancellationToken).ConfigureAwait(false);
         try
         {
             await FlyOffLineAsync(staging, cancellationToken).ConfigureAwait(false);
@@ -3544,7 +3546,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         // and the chunks in emission end before the block is assembled, its rows copied out of the merge's inputs, and it
         // goes through alone: the file is the same either way. The wait came after the copy, which the writer then held
         // beside everything in the air.
-        bool alone = !_memory.Room.HasRoomFor(BlockCopied(staging));
+        bool alone = !_memory.Room.HasRoomFor(BlockTaken(staging) + staging.Bytes);
         if (alone)
         {
             FlightsHeldBack++;
@@ -3552,8 +3554,17 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             await line.SettleAsync(_flown, quietly: false, cancellationToken).ConfigureAwait(false);
         }
 
-        // What the assembly copies, lent before it is offered; what of it no block took goes back once the block landed (Epilogue).
-        long raised = await HoldRoomAsync(BlockCopied(staging), cancellationToken).ConfigureAwait(false);
+        if (alone)
+        {
+            // What the last block's counts read, which the next one attaches: no block is to hold it beside this one's.
+            FlushAttach();
+        }
+
+        // No flight is in the air as it changes to true, nor as it changes back.
+        _isShort = alone;
+
+        // What the block's copies take, lent before the first is offered; what of it no block took goes back once the block landed (Epilogue).
+        long raised = await HoldRoomAsync(BlockTaken(staging), cancellationToken).ConfigureAwait(false);
         long flight = NextFlight();
         _staging = null;
         BatchesFlown++;
@@ -3565,10 +3576,42 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
     /// <summary>
     /// What the assembly of <paramref name="staging"/>'s block takes: the bytes its rows name, copied out of the merge's
-    /// inputs, less what its arena holds already, the rows staged by copy and the blocks it kept of the block before.
+    /// inputs, less what its arena holds already, the rows staged by copy and the blocks it kept of the block before; but the whole
+    /// of them when rows staged by copy are put in order with others, which copies them again (<see cref="Assemble"/>).
     /// </summary>
     private static long BlockCopied(Staging staging) =>
-        Math.Max(0, staging.Bytes - staging.Context.Canonical.HeldBytes(out _));
+        staging.Parts.Count > 1 && staging.Parts.Exists(static part => part.Source is null)
+            ? staging.Bytes
+            : Math.Max(0, staging.Bytes - staging.Context.Canonical.HeldBytes(out _));
+
+    /// <summary>
+    /// What <paramref name="staging"/>'s block takes until it landed: its assembly (<see cref="BlockCopied"/>), and its rows copied
+    /// once more, in with what its columns gather, or into transit, where they wait for their chunk.
+    /// </summary>
+    /// <remarks>
+    /// Lent for its assembly alone, a block took its second copy past the budget, and its third, from transit into the columns:
+    /// 20 MiB over the 64 of a job.
+    /// </remarks>
+    private long BlockTaken(Staging staging) => BlockCopied(staging) + staging.Bytes + CountedTaken(staging.Rows);
+
+    /// <summary>What the values of <paramref name="rows"/> rows take beside the columns, for their counts: none once a block that landed left the room.</summary>
+    private long CountedTaken(int rows) =>
+        Volatile.Read(ref _spareCounted) is null or { Count: 0 } ? _indexes?.CountedRowsBytes(rows) ?? 0 : 0;
+
+    /// <summary>
+    /// Whether the block going through has no room for its rows to wait in transit, from which its columns gather them once more: it
+    /// then makes a chunk of the file alone, when every column gathers (<see cref="GathersAll"/>), its columns taking their rows
+    /// where they were assembled. Each column's own chunks are cut by its bytes all the same. On the flow that drives the writer,
+    /// while no other block is in the air.
+    /// </summary>
+    private bool _isShort;
+
+    /// <summary>Whether every column gathers its rows until they make a chunk of its own.</summary>
+    private bool GathersAll => _gathering is { } gathering && !Array.Exists(gathering, static column => column is null);
+
+    /// <summary>The rows of a chunk of the file, <paramref name="chunk"/> with room for them, for a block of <paramref name="rows"/> beside <paramref name="pending"/> in transit.</summary>
+    private long ChunkWithin(long chunk, long pending, int rows) =>
+        _isShort && GathersAll && rows % _rowBlock == 0 ? Math.Min(chunk, Math.Max(pending + rows, _leastChunkBlocks * _rowBlock)) : chunk;
 
 
     /// <summary>The assembly of a staging's block, a unit of the writer's crew (<see cref="Assemble"/>).</summary>
@@ -3649,7 +3692,8 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         await LandAsync().ConfigureAwait(false);
         if (_staging is { Rows: > 0 } staging)
         {
-            long raised = await HoldRoomAsync(BlockCopied(staging), cancellationToken).ConfigureAwait(false);
+            _isShort = !_memory.Room.HasRoomFor(BlockTaken(staging) + staging.Bytes);
+            long raised = await HoldRoomAsync(BlockTaken(staging), cancellationToken).ConfigureAwait(false);
             try
             {
                 await WriteStagedAsync(staging, cancellationToken).ConfigureAwait(false);
@@ -3821,21 +3865,32 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
         }
 
         int rows = root.Length;
-        _indexes?.PrepareCounts(Counted, arena, _fieldNodes, rows);
-        if (_isTabular)
+        _counted = TakeCounted();
+        try
         {
-            FeedPaths(arena, _fieldNodes, rows);
+            _indexes?.PrepareCounts(_counted, arena, _fieldNodes, rows);
+            if (_isTabular)
+            {
+                FeedPaths(arena, _fieldNodes, rows);
+            }
+
+            await IngestRowsAsync(arena, rows).ConfigureAwait(false);
+
+            // Once every column's builders took the batch: the distinct values the columns of few values keep of the wide ones.
+            _indexes?.AttachCounts(_counted, rows);
         }
-
-        await IngestRowsAsync(arena, rows).ConfigureAwait(false);
-
-        // Once every column's builders took the batch: the distinct values the columns of few values keep of the wide ones.
-        _indexes?.AttachCounts(Counted, rows);
+        finally
+        {
+            if (_counted is { } counted)
+            {
+                _counted = null;
+                SpareCounted(counted);
+            }
+        }
     }
 
-    /// <summary>What the batch being ingested holds for the counts beside its columns: its measures, its wide columns' hashes; null for a file that keeps no counts.</summary>
-    private CountedRows? Counted => _indexes is null ? null : _counted ??= _indexes.NewCountedRows();
-
+    // What the batch being ingested holds for the counts beside its columns: its measures, its wide columns' hashes; null for a
+    // file that keeps no counts, and between two batches.
     private CountedRows? _counted;
 
     /// <summary>Folds the batch's <paramref name="rows"/> into the open block of every column and feeds the indexes, crossing the blocks.</summary>
@@ -3903,7 +3958,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     {
         _ingestGathered = _gatherInIngest;
         Flight flight = _across ??= new Flight();
-        flight.Take(arena, _fieldNodes, rows, _blockFilled, Counted);
+        flight.Take(arena, _fieldNodes, rows, _blockFilled, _counted);
         try
         {
             if (_indexes is { AsksNothing: false, Streams: true } indexes && KeysApart(indexes) is int groups and > 0)
@@ -4213,7 +4268,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
 
         for (int field = 0; field < _fieldCount; field++)
         {
-            indexes.Accumulate(field, arena, _fieldNodes[field], start, count, counted: Counted);
+            indexes.Accumulate(field, arena, _fieldNodes[field], start, count, counted: _counted);
         }
 
         indexes.AccumulateKeys(arena, _fieldNodes, start, count);
