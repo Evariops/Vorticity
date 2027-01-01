@@ -381,6 +381,9 @@ internal sealed class PacketWriter(AggregationPartition table)
     private ChunkPager?[]? _open;
     private Packets? _openOf;
 
+    // Of those let go of before the layout's end (Close), the one whose last chunk has no block yet, for as long as it has none.
+    private ChunkPager? _last;
+
     // Where the layout is: the packet, the group to look at next; the groups by packet, and where each packet's end: those of a
     // window, up to where they go, or all of them (TryPlace).
     private int _packet;
@@ -418,14 +421,14 @@ internal sealed class PacketWriter(AggregationPartition table)
     private const int BlocksPerPage = 16;
 
     /// <summary>Where the packet is written.</summary>
-    private ChunkPager Pager => _open is null ? _whole : _open[_packet] ??= new ChunkPager(fills: true, table.Work!.PageBytes / BlocksPerPage);
+    private ChunkPager Pager => _last ?? (_open is null ? _whole : _open[_packet] ??= new ChunkPager(fills: true, table.Work!.PageBytes / BlocksPerPage));
 
     /// <summary>The blocks kept open go to their packets, and none is any more.</summary>
     internal void Flush(in Step step)
     {
         for (int packet = 0; packet < (_open?.Length ?? 0); packet++)
         {
-            if (_open![packet] is { } pager)
+            if (_open![packet] is { } pager && pager != _last)
             {
                 pager.Flush(in step, _openOf!.PagesOf(packet));
                 pager.LetGo(in step);
@@ -434,6 +437,32 @@ internal sealed class PacketWriter(AggregationPartition table)
 
         _open = null;
         _openOf = null;
+    }
+
+    /// <summary>
+    /// A block was refused: those held open go to their packets before the wait for it, and the rest of the layout goes a page at a
+    /// time. One page is kept for who lays a state out, whoever does: two layouts of a memory that is full, one of which held a part
+    /// of it in its open blocks, each waited for the rest, and the engine went past the budget for them to get on.
+    /// </summary>
+    private void Close(in Step step)
+    {
+        if (_open is not null)
+        {
+            _last = Pager is { HasAside: true } waits ? waits : null;
+            Flush(in step);
+        }
+    }
+
+    /// <summary>The bytes of the blocks held open.</summary>
+    private long OpenBytes()
+    {
+        long bytes = 0;
+        foreach (ChunkPager? pager in _open ?? [])
+        {
+            bytes += pager?.Held ?? 0;
+        }
+
+        return bytes;
     }
 
     /// <summary>Whether a layout stopped halfway.</summary>
@@ -457,10 +486,17 @@ internal sealed class PacketWriter(AggregationPartition table)
                 Spool queue = waits.IsLarge(in step) ? _large ??= _into.NewLarge(_packet) : _into.PagesOf(_packet);
                 if (!waits.TryCopyAside(in step, queue))
                 {
+                    Close(in step);
                     return false;
                 }
 
                 _large = null;
+                if (waits == _last)
+                {
+                    waits.Flush(in step, _into.PagesOf(_packet));
+                    waits.LetGo(in step);
+                    _last = null;
+                }
             }
 
             while (_packet < _into.Count && _taken is { } taken && taken[_packet])
@@ -488,6 +524,7 @@ internal sealed class PacketWriter(AggregationPartition table)
 
             if (!Pager.TryBegin(in step))
             {
+                Close(in step);
                 return false;
             }
 
@@ -618,6 +655,7 @@ internal sealed class PacketWriter(AggregationPartition table)
             Flush(in step);
         }
 
+        step.Space.LeftOpen = OpenBytes();
         step.Return(ref _placed);
         Scratch.Return(ref _window);
         Scratch.Return(ref _packets);

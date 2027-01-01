@@ -112,7 +112,6 @@ internal sealed partial class AggregationPartition
                 if (goesInPackets)
                 {
                     _rowsInPackets = _rowsFolded;
-                    WriterIn(in step).Keeps = true;
                 }
 
                 continue;
@@ -149,10 +148,22 @@ internal sealed partial class AggregationPartition
 
         if (goesInPackets)
         {
-            await EmptyAsync(cancellationToken).ConfigureAwait(false);
-            using Step step = await _space.StepAsync(cancellationToken);
-            WriterIn(in step).Keeps = false;
+            await GoInPacketsAsync(cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>The table goes to its packets, short of nothing, and leaves open what it wrote last of each, which its next groups fill (<see cref="PacketWriter.Keeps"/>).</summary>
+    internal async ValueTask GoInPacketsAsync(CancellationToken cancellationToken)
+    {
+        Workspace space = _space!;
+        using (Step step = await space.StepAsync(cancellationToken))
+        {
+            WriterIn(in step).Keeps = true;
+        }
+
+        await EmptyAsync(cancellationToken).ConfigureAwait(false);
+        using Step after = await space.StepAsync(cancellationToken);
+        WriterIn(in after).Keeps = false;
     }
 
     /// <summary>
