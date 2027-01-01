@@ -158,7 +158,10 @@ internal sealed class SlicedMerge : IMergedRuns
 
         Task<bool> answer = ahead.AskAsync();
         ahead.Runs.Writer.TryWrite(Run.Asking(level));
-        if (!await Execution.HeldLane.AwaitAsync(new ValueTask<bool>(answer)).ConfigureAwait(false) || ahead.GivenUp)
+
+        // Nothing it holds comes back before the taking flow comes: who waits for memory there is not to wait for it.
+        await Execution.HeldLane.AwaitReaderAsync(new ValueTask(answer), _stop.Token).ConfigureAwait(false);
+        if (!await answer.ConfigureAwait(false) || ahead.GivenUp)
         {
             return false;
         }
@@ -381,7 +384,9 @@ internal sealed class SlicedMerge : IMergedRuns
                 int waiting = Interlocked.Increment(ref ahead.Waiting);
                 if (waiting >= MostWaiting || IsShort?.Invoke() == true)
                 {
-                    await Execution.HeldLane.AwaitAsync(new ValueTask(ahead.WaitForRoomAsync(waiting / 2, _stop.Token))).ConfigureAwait(false);
+                    // The windows of its runs wait for the taking flow, which may wait for memory itself: what they hold is not on
+                    // its way back.
+                    await Execution.HeldLane.AwaitReaderAsync(new ValueTask(ahead.WaitForRoomAsync(waiting / 2, _stop.Token)), _stop.Token).ConfigureAwait(false);
                 }
 
                 await Execution.HeldLane.GiveWayAsync(_stop.Token).ConfigureAwait(false);
