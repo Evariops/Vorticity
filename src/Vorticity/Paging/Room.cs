@@ -540,6 +540,10 @@ internal sealed class Room : MemoryHolder, IDisposable
     /// <summary>What the lane's blocks are charged to.</summary>
     private sealed class RoomAccount(Room room, RoomUse use) : MemoryAccount
     {
+        internal override long Limit => room.Work.Limit;
+
+        internal override bool HasFree(long bytes) => room.Engine.HasFree(room.Work, bytes);
+
         internal override bool TryTake(long bytes)
         {
             if (use == RoomUse.Ahead && !Volatile.Read(ref room._hasAhead))

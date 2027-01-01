@@ -101,6 +101,50 @@ public sealed partial class VortexFileWriter
         return new Staging(TransitContexts.Rent(Account));
     }
 
+    /// <summary>
+    /// Gives back the blocks the stagings hold for rows that may not come, kept while there was room for them
+    /// (<see cref="KeepsBlocks"/>): what a writer short of room gives first, since it costs the file nothing. On the flow that
+    /// drives it; a staging in the air is none of the spares.
+    /// </summary>
+    internal void LetIdleGo()
+    {
+        if (_staging is { Parts.Count: 0, Rows: 0 } next)
+        {
+            next.Context.Canonical.Reset();
+        }
+
+        _landed?.Context.Canonical.Reset();
+
+        // The rows counted beside the columns, of every block in the air but one: the next block reads its own there again.
+        bool isKept = false;
+        if (Volatile.Read(ref _spareCounted) is { } counted)
+        {
+            lock (counted)
+            {
+                foreach (CountedRows rows in counted)
+                {
+                    if (isKept)
+                    {
+                        rows.Dispose();
+                    }
+
+                    isKept = true;
+                }
+            }
+        }
+
+        if (Volatile.Read(ref _spareStagings) is { } spare)
+        {
+            lock (spare)
+            {
+                foreach (Staging staging in spare)
+                {
+                    staging.Context.Canonical.Reset();
+                }
+            }
+        }
+    }
+
     /// <summary>Keeps <paramref name="staging"/>, its rows let go, for a block staged later.</summary>
     private void SpareStaging(Staging staging)
     {
@@ -225,6 +269,8 @@ public sealed partial class VortexFileWriter
             chunk = Math.Min(chunk, GatheredChunkRows(arena, node, rows));
         }
 
+        chunk = ChunkWithin(chunk, pending, rows);
+
         if (pending >= chunk || rows > chunk - pending)
         {
             return false;
@@ -332,16 +378,7 @@ public sealed partial class VortexFileWriter
             nodes[field] = root.GetFieldIndex(field);
         }
 
-        CountedRows? counted = null;
-        if (_indexes is { KeepsCounts: true })
-        {
-            Stack<CountedRows> spares = LazyInitializer.EnsureInitialized(ref _spareCounted);
-            lock (spares)
-            {
-                counted = spares.TryPop(out CountedRows? spare) ? spare : new CountedRows();
-            }
-        }
-
+        CountedRows? counted = TakeCounted();
         flight.Take(arena, nodes, rows, filled: 0, counted);
         if (afterCut)
         {
@@ -1268,6 +1305,28 @@ public sealed partial class VortexFileWriter
 
         SpareStaging(staging);
         flight.Land();
+    }
+
+    /// <summary>The room for the rows a batch's counts read beside its columns: one a batch before left, or a new one; null for a file that keeps no counts.</summary>
+    private CountedRows? TakeCounted()
+    {
+        if (_indexes is not { KeepsCounts: true } indexes)
+        {
+            return null;
+        }
+
+        if (Volatile.Read(ref _spareCounted) is { } spares)
+        {
+            lock (spares)
+            {
+                if (spares.TryPop(out CountedRows? spare))
+                {
+                    return spare;
+                }
+            }
+        }
+
+        return indexes.NewCountedRows();
     }
 
     private void SpareCounted(CountedRows counted)

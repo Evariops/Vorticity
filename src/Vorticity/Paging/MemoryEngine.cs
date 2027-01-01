@@ -290,6 +290,15 @@ internal sealed class MemoryEngine
         }
     }
 
+    /// <summary>Whether <paramref name="bytes"/> more are free for <paramref name="work"/>, whoever waits for more than there is.</summary>
+    internal bool HasFree(Work work, long bytes)
+    {
+        lock (Gate)
+        {
+            return HasRoom(work, bytes, laysOut: false);
+        }
+    }
+
     /// <summary>
     /// Waits for what <paramref name="holder"/> asks for (<see cref="MemoryHolder.Wanted"/>), making room for it if it is told
     /// to. Granted when it returns, a workspace held; false for more than the memory can ever give it.

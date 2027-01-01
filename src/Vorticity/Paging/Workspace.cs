@@ -896,6 +896,8 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// <summary>The space as an account.</summary>
     private sealed class SpaceAccount(Workspace space) : MemoryAccount
     {
+        internal override long Limit => space.Work.Limit;
+
         internal override bool TryTake(long bytes) => space.TryTake(bytes);
 
         internal override bool TrySpare(long bytes) => space.TryStock(bytes) && space.TryTake(bytes);
