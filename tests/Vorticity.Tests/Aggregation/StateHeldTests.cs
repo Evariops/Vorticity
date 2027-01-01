@@ -40,40 +40,25 @@ public sealed partial class StateHeldTests
 
             await using VortexFile file = await VortexFile.OpenAsync(path, Ct);
             Vorticity.Aggregation byKey = file.Scan<Row>().GroupBy(r => r.Key).Select(g => (g.Key, g.CountDistinct(x => x.Value)));
-            Task? done = null;
-            byKey.Plan.Watch = partitions =>
-            {
-                done = WaitsAsync(partitions[0], what, isChanged);
-            };
-            await foreach (Counted _ in byKey.As<Counted>().ToRecordsAsync(Ct))
-            {
-            }
+            AggregationPlan plan = byKey.Plan;
+            AggregateSlot?[] settled = new AggregateSlot?[plan.Aggregates.Length];
+            (ColumnShape[] columns, int[] inputs) = AggregationEngine.Columns(plan, settled);
+            QueryMemoryBudget budget = Budgets.Of(64L << 20);
+            using Work work = budget.Engine.Begin(budget.Ceiling);
+            using AggregationPartition table = new AggregationPartition(plan, settled, columns, inputs, sorted: false, work: work);
+            Workspace space = Assert.Single(work.Spaces);
 
-            Assert.NotNull(done);
-            await done;
+            // As another question does, which lays the table out.
+            Assert.True(space.TryHold());
+            Task doing = what(table).AsTask();
+            Assert.False(doing.IsCompleted);
+            Assert.False(isChanged(table));
+            space.EndStep();
+            await doing.WaitAsync(TimeSpan.FromSeconds(30), Ct);
         }
         finally
         {
             Refusals.DeleteDirectory(scratch);
-        }
-    }
-
-    private static Task WaitsAsync(AggregationPartition like, Func<AggregationPartition, ValueTask> what, Func<AggregationPartition, bool> isChanged)
-    {
-        int before = like.Work!.Spaces.Count;
-        AggregationPartition table = like.Alike();
-        Workspace space = like.Work.Spaces[before];
-        Assert.True(space.TryHold());
-        Task doing = what(table).AsTask();
-        Assert.False(doing.IsCompleted);
-        Assert.False(isChanged(table));
-        space.EndStep();
-        return EndAsync();
-
-        async Task EndAsync()
-        {
-            await doing.WaitAsync(TimeSpan.FromSeconds(30), Ct);
-            table.Dispose();
         }
     }
 
