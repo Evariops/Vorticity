@@ -82,12 +82,23 @@ internal sealed partial class AggregationPartition
             return;
         }
 
-        if (Shared?.Together is { } together && TryCut(batch, together))
+        if (Shared?.Together is { } together)
         {
-            await together.FoldAsync(_cut!, batch.Arena, cancellationToken).ConfigureAwait(false);
-            return;
+            // Within a step: its keys say where each row goes, and another question may have the table laid out.
+            bool isCut;
+            using (Step step = await _space.StepAsync(cancellationToken))
+            {
+                isCut = TryCut(batch, together);
+            }
+
+            if (isCut)
+            {
+                await together.FoldAsync(_cut!, batch.Arena, cancellationToken).ConfigureAwait(false);
+                return;
+            }
         }
 
+        bool goesInPackets = false;
         int refused = 0;
         long reached = 0;
         for (bool isDone = false; !isDone;)
@@ -97,6 +108,13 @@ internal sealed partial class AggregationPartition
             if (isDone)
             {
                 FoldMore();
+                goesInPackets = !_plan.KeepsFrequent && GoesInPackets();
+                if (goesInPackets)
+                {
+                    _rowsInPackets = _rowsFolded;
+                    WriterIn(in step).Keeps = true;
+                }
+
                 continue;
             }
 
@@ -129,13 +147,11 @@ internal sealed partial class AggregationPartition
             return;
         }
 
-        if (GoesInPackets())
+        if (goesInPackets)
         {
-            _rowsInPackets = _rowsFolded;
-            _writer ??= new PacketWriter(this);
-            _writer.Keeps = true;
             await EmptyAsync(cancellationToken).ConfigureAwait(false);
-            _writer.Keeps = false;
+            using Step step = await _space.StepAsync(cancellationToken);
+            WriterIn(in step).Keeps = false;
         }
     }
 
@@ -308,7 +324,7 @@ internal sealed partial class AggregationPartition
     private const double ManyValues = 200_000;
 
     /// <summary>
-    /// Whether the table goes to its packets now, short of nothing: it is about to outgrow a core's cache, and its key has many more
+    /// Whether the table goes to its packets now, short of nothing, asked within a step: it is about to outgrow a core's cache, and its key has many more
     /// values than it met. A row then costs what it does in a small table, and its group the write of an entry side by side with
     /// those of its packet, where a table of all the lane's groups misses the caches at every row, and once more as each packet
     /// reads it: 1.5 million texts met in 20 million rows took sixteen lanes 180 ms so, and 252 in one table a lane.
