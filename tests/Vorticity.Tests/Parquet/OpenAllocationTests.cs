@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Parquet;
+using Vorticity.Parquet.Metadata;
 using Xunit;
 
 namespace Vorticity.Tests.Parquet;
@@ -70,9 +71,10 @@ public sealed class OpenAllocationTests : IDisposable
         return least;
     }
 
-    /// <summary>What opening <paramref name="path"/>, reading its schema and its rows, and closing it allocate.</summary>
+    /// <summary>What opening <paramref name="path"/> for the first time, reading its schema and its rows, and closing it allocate.</summary>
     private static async Task<long> OpenAsync(string path)
     {
+        KeptFooters.Process.Forget();
         long before = GC.GetTotalAllocatedBytes(precise: true);
         await using (ParquetFile file = await ParquetFile.OpenAsync(path, Ct))
         {

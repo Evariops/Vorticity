@@ -268,13 +268,25 @@ public sealed class ParquetFile : IAsyncDisposable
         SegmentOwnerMemory memory = new(held, footerBytes);
         try
         {
-            ParquetFooter metadata = ParquetFooter.Read(memory.Memory);
+            if (KeptFooters.Process.Find(footerBytes.Span, out ulong hash, out bool again) is (ParquetFooter kept, ParquetSchema compiled))
+            {
+                ((IDisposable)memory).Dispose();
+                return new ParquetFile(reader, session, options, length, kept, compiled);
+            }
+
+            // Met before, it is kept for the opens to come: over a copy of its bytes, which outlives this file.
+            ParquetFooter metadata = ParquetFooter.Read(again ? footerBytes.Span.ToArray() : memory.Memory);
             if (metadata.Algorithm is { } algorithm)
             {
                 Signed(metadata, algorithm, options, footerBytes.Span);
             }
 
             ParquetSchema schema = Compile(metadata);
+            if (again && metadata.Algorithm is null)
+            {
+                KeptFooters.Process.Keep(hash, metadata, schema);
+            }
+
             return new ParquetFile(reader, session, options, length, metadata, schema, memory);
         }
         catch
