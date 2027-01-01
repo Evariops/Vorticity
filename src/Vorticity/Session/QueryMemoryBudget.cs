@@ -669,6 +669,8 @@ public sealed class QueryMemoryBudget
         private long _read;
         private long _at = -1;
 
+        internal override bool Falls => true;
+
         internal override long Limit
         {
             get
@@ -695,6 +697,8 @@ public sealed class QueryMemoryBudget
     /// <summary>One in <paramref name="share"/> of the process's limit, as it stands.</summary>
     private sealed class ShareCeiling(int share, MemoryCeiling process) : MemoryCeiling(0, process)
     {
+        internal override bool Falls => true;
+
         internal override long Limit => ProcessLimit() / share;
     }
 }

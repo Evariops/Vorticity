@@ -39,6 +39,9 @@ internal sealed class ChunkPager(bool fills = false, int blockBytes = 0)
     /// <summary>Whether the page holds chunks that are in no queue yet (<see cref="Flush"/>).</summary>
     internal bool HasPage => _used > 0;
 
+    /// <summary>The bytes of the page it holds; none between two.</summary>
+    internal int Held => _page.Length;
+
     /// <summary>Whether the chunk that lies aside goes over several pages.</summary>
     internal bool IsLarge(in Step step) => HasAside && (long)Buffer.Length + Head > PageBytes(in step);
 

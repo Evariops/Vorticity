@@ -143,6 +143,9 @@ internal sealed class Workspace : MemoryHolder, IDisposable
     /// <summary>Whether laying it out gives anything back: for the last resort, when nothing else moves.</summary>
     internal bool HasMore => !IsPinned && _failure is null && Present > Math.Max(Atomic.Read(in _least), _scratchBytes);
 
+    /// <summary>Of what the last layout left, what the next one gives back all the same: blocks the state left open. Within a layout.</summary>
+    internal long LeftOpen { get; set; }
+
     /// <summary>What a layout is known to give back.</summary>
     internal long Promise => Math.Max(0, Present - Atomic.Read(in _least));
 
@@ -699,6 +702,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
         _gavePage &= _halfway;
         _halfway = true;
         _ready = false;
+        LeftOpen = 0;
         try
         {
             while (!Lay())
@@ -721,7 +725,7 @@ internal sealed class Workspace : MemoryHolder, IDisposable
             _gaveNothing = !_gavePage || (TakesBack && ++_layouts > 1);
             _gavePage = false;
             _ready = _failure is null && _away is not { Count: > 0 } && (_scratchBytes == 0 || _scratch is not null);
-            Atomic.Write(ref _least, _present);
+            Atomic.Write(ref _least, _present - LeftOpen);
         }
         finally
         {
