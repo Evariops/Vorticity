@@ -209,11 +209,17 @@ public sealed partial class DatasetVariantGranulesTests
     [Fact]
     public async Task ALaneMadeDuringAFiltersPassReadsTheVariantsWhole()
     {
+        Assert.SkipWhen(Environment.ProcessorCount < 4, "a scan makes no lane beside a pass held on fewer cores");
         await using MemoryObjectStore memory = new MemoryObjectStore();
         await using CountingObjectStore store = new CountingObjectStore(memory);
         Call[] calls = await WrittenAsync(store);
         Call[] expected = [.. calls.Where(static c => c.Code >= 500)];
-        await using VortexDataset dataset = await VortexDataset.OpenAsync(store, new DatasetOptions { ContentsObjectBytes = 0, SheetObjectBytes = 0 }, Ct);
+
+        const int Reads = 30;
+
+        // Lanes of its own: the process's are as many as the machine's cores, and the other tests'. On four, none was ever made.
+        await using VortexSession session = VortexSession.Create(static options => options.MaxDegreeOfParallelism = 8);
+        await using VortexDataset dataset = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = session, ContentsObjectBytes = 0, SheetObjectBytes = 0 }, Ct);
 
         // One pass at a time waits for a lane to be made, the first one aside: a scan makes more lanes once its first batch is
         // delivered, and makes none while every pass waits. No lane is made after the last: the wait is short once one was seen.
@@ -231,7 +237,7 @@ public sealed partial class DatasetVariantGranulesTests
 
             try
             {
-                if (Volatile.Read(ref made).Task.Wait(Volatile.Read(ref beside) == 0 ? 1_000 : 20, Ct))
+                if (Volatile.Read(ref made).Task.Wait(Volatile.Read(ref beside) == 0 ? 100 : 20, Ct))
                 {
                     Interlocked.Increment(ref beside);
                 }
@@ -243,10 +249,16 @@ public sealed partial class DatasetVariantGranulesTests
         };
         try
         {
-            Scan<Call> scan = dataset.Scan<Call>().With(new ScanOptions { UseSynopses = false, DegreeOfParallelism = 8 }).Where(c => c.Attributes["code"].AsInt64() >= 500);
-            List<Call> read = await scan.ToRecordsAsync(Ct).ToListAsync(Ct);
-            Assert.Equal(expected.Length, read.Count);
-            Assert.All(read, static c => Assert.Equal((c.Code, c.Tenant), (c.Attributes["code"]!.Value.AsInt64(), c.Attributes["tenant"]!.Value.AsString())));
+            // Read again until a lane was made beside a pass: which read makes one follows how its lanes take their turns, and one
+            // in six made none where other processes took the cores.
+            for (int read = 0; read < Reads && beside == 0; read++)
+            {
+                Volatile.Write(ref passes, 0);
+                Scan<Call> scan = dataset.Scan<Call>().With(new ScanOptions { UseSynopses = false, DegreeOfParallelism = 8 }).Where(c => c.Attributes["code"].AsInt64() >= 500);
+                List<Call> answered = await scan.ToRecordsAsync(Ct).ToListAsync(Ct);
+                Assert.Equal(expected.Length, answered.Count);
+                Assert.All(answered, static c => Assert.Equal((c.Code, c.Tenant), (c.Attributes["code"]!.Value.AsInt64(), c.Attributes["tenant"]!.Value.AsString())));
+            }
         }
         finally
         {
