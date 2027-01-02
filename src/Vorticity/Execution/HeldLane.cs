@@ -13,10 +13,10 @@ namespace Vorticity.Execution;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Only the flow that holds it gives it back and takes it again, in its own order. It may hold a gate or a table as it waits,
-/// which another flow with a lane waits for: it takes its lane again at once, past the count if it must (<see cref="Leave()"/>,
-/// <see cref="Retake"/>), and gives the lane up where it holds nothing of the kind, between two batches or two runs of a
-/// merge (<see cref="StandAsideAsync"/>).
+/// Only the flow that holds it gives it back and takes it again, in its own order, or the reads it has go on together, which
+/// share it. It may hold a gate or a table as it waits, which another flow with a lane waits for: it takes its lane again at
+/// once, past the count if it must (<see cref="Leave()"/>, <see cref="Retake"/>), and gives the lane up where it holds nothing
+/// of the kind, between two batches or two runs of a merge (<see cref="StandAsideAsync"/>).
 /// </para>
 /// <para>
 /// A wait for a flow that takes a lane itself, the reader of a channel, a slice merged ahead, must give the lane back: held
@@ -52,6 +52,9 @@ internal sealed class HeldLane
     private int _state;
     private volatile bool _standsAside;
     private volatile bool _resumes;
+
+    // The wait for a lane of the reads of the flow that stand aside, one for all of them, while one does.
+    private TaskCompletionSource<bool>? _turn;
 
     /// <summary>The lane of <paramref name="lanes"/> a flow took at <paramref name="entered"/>.</summary>
     internal HeldLane(LaneBudget lanes, long entered)
@@ -251,17 +254,38 @@ internal sealed class HeldLane
     /// Gives the lane to the works that wait for one, and waits for it behind them: where <see cref="MustStandAside"/>, the flow
     /// holding nothing another waits for.
     /// </summary>
+    /// <remarks>
+    /// The reads of a flow that go on together, a top's objects, share its lane, and each stands aside between two batches:
+    /// the first gives the lane back, and all of them wait for one, together. Each waiting for its own, the lanes of all but one
+    /// were never given back, until the session had none left and every question waited for good.
+    /// </remarks>
     internal async ValueTask StandAsideAsync(CancellationToken cancellationToken)
     {
+        TaskCompletionSource<bool> own = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        while (Interlocked.CompareExchange(ref _turn, own, null) is { } others)
+        {
+            if (await others.Task.WaitAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            // The read that waited for all of them was called off, and not this one.
+        }
+
         _standsAside = true;
+        bool isTaken = false;
         try
         {
             Exit();
             await EnterAsync(cancellationToken).ConfigureAwait(false);
+            isTaken = true;
         }
         finally
         {
+            // Before the next read that stands aside may say so itself.
             _standsAside = false;
+            Volatile.Write(ref _turn, null);
+            own.SetResult(isTaken);
         }
     }
 

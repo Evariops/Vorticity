@@ -62,6 +62,48 @@ public sealed class HeldLaneTests
         Assert.Equal(0, budget.Held);
     }
 
+    /// <summary>
+    /// Three reads of one flow, which share its lane, stand aside together, as those of a top's objects do: each goes on, and
+    /// the flow holds one lane, not one a read.
+    /// </summary>
+    [Fact]
+    public async Task ReadsOfOneFlowThatStandAsideTogetherTakeOneLaneBack()
+    {
+        LaneBudget budget = new LaneBudget(1);
+        HeldLane held = new HeldLane(budget, await budget.EnterAsync(Ct));
+        Task<long> waiting = budget.EnterAsync(Ct).AsTask();
+        Task[] reads = [.. Enumerable.Range(0, 3).Select(_ => held.StandAsideAsync(Ct).AsTask())];
+
+        budget.Exit(await waiting.WaitAsync(TimeSpan.FromSeconds(30), Ct));
+        await Task.WhenAll(reads).WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        Assert.Equal(1, budget.Held);
+        held.Exit();
+        Assert.Equal(0, budget.Held);
+        Assert.Equal(0, budget.Waiting);
+    }
+
+    /// <summary>Of two reads of one flow that stand aside, the first is called off: the other waits for the lane in its place.</summary>
+    [Fact]
+    public async Task AReadWaitsForTheLaneInThePlaceOfOneCalledOff()
+    {
+        LaneBudget budget = new LaneBudget(1);
+        using CancellationTokenSource cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        HeldLane held = new HeldLane(budget, await budget.EnterAsync(Ct));
+        Task<long> waiting = budget.EnterAsync(Ct).AsTask();
+        Task first = held.StandAsideAsync(cancel.Token).AsTask();
+        Task second = held.StandAsideAsync(Ct).AsTask();
+        long entered = await waiting.WaitAsync(TimeSpan.FromSeconds(30), Ct);
+
+        await cancel.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        Assert.False(second.IsCompleted);
+        budget.Exit(entered);
+        await second.WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        Assert.Equal(1, budget.Held);
+        held.Exit();
+        Assert.Equal(0, budget.Held);
+    }
+
     /// <summary>A flow cancelled as it stands aside holds no lane, and gives none back twice as it ends.</summary>
     [Fact]
     public async Task AFlowCancelledAsItStandsAsideHoldsNoLane()
