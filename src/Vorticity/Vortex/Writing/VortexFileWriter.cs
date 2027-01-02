@@ -3687,7 +3687,9 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     }
 
     /// <summary>Writes the small batches waiting, as one batch of all their rows, and drops them: the rows in flight land first.</summary>
-    private async ValueTask UnstageAsync(CancellationToken cancellationToken)
+    /// <param name="cancellationToken">Cancels the write.</param>
+    /// <param name="ends">Whether the file ends with them, or with rows the caller hands over beside them.</param>
+    private async ValueTask UnstageAsync(CancellationToken cancellationToken, bool ends = false)
     {
         await LandAsync().ConfigureAwait(false);
         if (_staging is { Rows: > 0 } staging)
@@ -3696,7 +3698,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             long raised = await HoldRoomAsync(BlockTaken(staging), cancellationToken).ConfigureAwait(false);
             try
             {
-                await WriteStagedAsync(staging, cancellationToken).ConfigureAwait(false);
+                await WriteStagedAsync(staging, cancellationToken, ends: ends).ConfigureAwait(false);
             }
             finally
             {
@@ -3712,8 +3714,16 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
     /// Whether it is the last flight flown off the writer's line, which counts what its block names (<see cref="Weights"/>):
     /// the thread that hands the rows over flies no other until it lands.
     /// </param>
-    private async ValueTask WriteStagedAsync(Staging staging, CancellationToken cancellationToken, bool flown = false)
+    /// <param name="ends">
+    /// Whether the file's last chunk takes them: short of a block, with nothing in transit before them, they wait for it where
+    /// they were assembled (<see cref="Adopt"/>). Copied into the transit, they were held twice as an object ended, where
+    /// a job has the least room left.
+    /// </param>
+    private async ValueTask WriteStagedAsync(Staging staging, CancellationToken cancellationToken, bool flown = false, bool ends = false)
     {
+        // Rows the caller lends are not the writer's to keep: those are copied.
+        bool adopts = ends && staging is { Lent: false, Assembled: < 0 } && staging.Rows < _rowBlock && _pendingRows == 0 && !_mayShareChildren;
+
         // The rows still held where they lie in a merge's inputs are copied now, and concatenated: a block that flies was
         // assembled on its lane already, while the block before it went through. What it names is counted as it was
         // assembled, as a block on the line counts it at its prologue, before any of its values are put back together.
@@ -3739,7 +3749,14 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
                 staging.BorrowsOnly = false;
                 try
                 {
-                    await WriteDecodedAsync(context.Canonical, node, rows, seal: false, cancellationToken).ConfigureAwait(false);
+                    if (adopts)
+                    {
+                        await IngestAsync(context.Canonical, node).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await WriteDecodedAsync(context.Canonical, node, rows, seal: false, cancellationToken).ConfigureAwait(false);
+                    }
                 }
                 finally
                 {
@@ -3759,6 +3776,13 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             if (counting)
             {
                 await CountedPathsAsync(quietly: false).ConfigureAwait(false);
+            }
+
+            if (adopts)
+            {
+                // The staging takes the transit's context, empty, which is the one reset below.
+                Adopt(staging, node);
+                context = staging.Context;
             }
         }
         finally
@@ -5231,7 +5255,7 @@ public sealed partial class VortexFileWriter : IAsyncDisposable, IChunkLedger, I
             }
         }
 
-        await UnstageAsync(cancellationToken).ConfigureAwait(false);
+        await UnstageAsync(cancellationToken, ends: true).ConfigureAwait(false);
 
         bool direct = false;
         int tailRows = tailArena is null ? 0 : tailArena.GetNode(tailRoot).Length;
