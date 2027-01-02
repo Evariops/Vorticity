@@ -87,12 +87,17 @@ public sealed partial class RunTablesTests
         }
     }
 
-    /// <summary>Every group is exact, a null's too, alone and four questions at once, with room for all and under a budget that sends the tables to disk.</summary>
+    /// <summary>
+    /// Every group is exact, a null's too, alone and four questions at once, with room for all and under a budget that sends the
+    /// tables to disk; the file mapped, or read by copy, as a 32-bit process reads it, whose chunks take the budget's room.
+    /// </summary>
     [Theory]
-    [InlineData(1L << 30, 1)]
-    [InlineData(24L << 20, 1)]
-    [InlineData(8L << 20, 4)]
-    public async Task LanesThatFoldTogetherGiveEveryGroupOnce(long budget, int together)
+    [InlineData(1L << 30, 1, true)]
+    [InlineData(24L << 20, 1, true)]
+    [InlineData(8L << 20, 4, true)]
+    [InlineData(8L << 20, 4, false)]
+    [InlineData(4L << 20, 4, false)]
+    public async Task LanesThatFoldTogetherGiveEveryGroupOnce(long budget, int together, bool maps)
     {
         (string path, Row[] rows) = await s_file.Value;
         Dictionary<int, (long Count, long Sum, double Least, double Mean)> expected = rows.Where(r => r.Key is not null).GroupBy(r => r.Key!.Value)
@@ -103,6 +108,7 @@ public sealed partial class RunTablesTests
         {
             options.MaxDegreeOfParallelism = 8;
             options.MemoryBudget = memory;
+            options.MapFiles = maps;
         });
         await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
         bool[] used = await Task.WhenAll(Enumerable.Range(0, together).Select(_ => Task.Run(AskAsync, Ct)));
