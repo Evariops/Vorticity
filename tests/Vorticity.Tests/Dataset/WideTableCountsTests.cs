@@ -122,16 +122,93 @@ public sealed partial class WideTableCountsTests
         });
         List<CompactionResult> consolidated = [];
         await using VortexDataset dataset = await WriteAsync(store, rows, session, parts: 8, consolidated);
-        Assert.Equal(Ordered(rows), Ordered(await dataset.Scan<Wide>().ToRecordsAsync(Ct).ToListAsync(Ct)));
 
-        static IEnumerable<Wide> Ordered(IEnumerable<Wide> rows) =>
-            rows.OrderBy(static w => w.N0).ThenBy(static w => w.Day).ThenBy(static w => w.Key, StringComparer.Ordinal).ThenBy(static w => w.Route, StringComparer.Ordinal);
+        // Row by row: a list of them all is one array, which a 32-bit process does not always have the room for.
+        Dictionary<Wide, int> left = [];
+        foreach (Wide row in rows)
+        {
+            left[row] = left.GetValueOrDefault(row) + 1;
+        }
 
+        int read = 0;
+        await foreach (Wide row in dataset.Scan<Wide>().ToRecordsAsync(Ct))
+        {
+            Assert.True(left.TryGetValue(row, out int times) && times > 0, "A row was read that was not written, or once more than it was.");
+            left[row] = times - 1;
+            read++;
+        }
+
+        Assert.Equal(rows.Length, read);
 
         // 43 MB, and 70 before: a block of 8 192 of the rows weighs 5, its columns' states and its inputs the rest.
         long most = consolidated.Max(static made => made.MemoryReserved);
         Assert.True(most <= 56_000_000, $"A consolidation held {most:N0} bytes at once.");
     }
+
+    /// <summary>
+    /// A consolidation of texts of two thousand values beside numbers, whose counts alone weigh more than its budget: it keeps to
+    /// it, and ends where another work holds half of it; and the questions of the columns that kept no counts read the rows.
+    /// </summary>
+    [Theory]
+    [InlineData(24, 0)]
+    [InlineData(24, 12)]
+    [InlineData(48, 24)]
+    public async Task AConsolidationOfManyCountedValuesKeepsToItsBudget(int mebibytes, int held)
+    {
+        long budget = (long)mebibytes << 20;
+        Counted[] rows = [.. Enumerable.Range(0, Rows).Select(CountedOf)];
+        QueryMemoryBudget jobs = Budgets.Of(budget);
+        await using MemoryObjectStore store = new MemoryObjectStore();
+        await using VortexSession session = VortexSession.Create(options =>
+        {
+            options.JobMemoryBudget = jobs;
+            options.MaxDegreeOfParallelism = 4;
+        });
+        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Counted.Schema, new DatasetOptions
+        {
+            Layout = new DatasetLayout { Partition = LayoutValue.Column(nameof(Counted.Day)), SortKey = [LayoutValue.Column(nameof(Counted.Key))] },
+            Session = session,
+            ContentsObjectBytes = 0,
+            SheetObjectBytes = 0,
+        }, Ct);
+        const int Parts = 4;
+        for (int part = 0; part < Parts; part++)
+        {
+            await using ObjectDraft draft = dataset.StartObject();
+            await draft.Writer.WriteAsync<Counted>(rows.AsSpan(part * Rows / Parts, Rows / Parts), Ct);
+            await dataset.AppendAsync(draft, Ct);
+        }
+
+        // A consolidation that waits for memory nobody gives back waits for good.
+        using IDisposable other = Budgets.Press(jobs, (long)held << 20);
+        IReadOnlyList<CompactionResult> made = await dataset.ConsolidateAsync(Ct).AsTask().WaitAsync(TimeSpan.FromMinutes(1), Ct);
+        long most = made.Max(static one => one.MemoryReserved);
+
+        // 36 MB under 24 MiB before, and more that nobody counted.
+        Assert.True(most <= budget + (budget / 10), $"A consolidation held {most:N0} bytes at once.");
+
+        List<Totals> totals = await dataset.Scan<Counted>().GroupBy(static r => r.T7)
+            .Select(static g => (g.Key, g.Count(), g.Sum(static r => r.N19))).As<Totals>().ToRecordsAsync(Ct).ToListAsync(Ct);
+        Assert.Equal(
+            rows.GroupBy(static r => r.T7).Select(static g => new Totals(g.Key, g.Count(), g.Sum(static r => r.N19))).OrderBy(static s => s.Text, StringComparer.Ordinal),
+            totals.OrderBy(static s => s.Text, StringComparer.Ordinal));
+    }
+
+    private static Counted CountedOf(int row) => new Counted(
+        row % 2, N(row, 1), T(row, 0), T(row, 1), T(row, 2), T(row, 3), T(row, 4), T(row, 5), T(row, 6), T(row, 7),
+        N(row, 0), N(row, 1), N(row, 2), N(row, 3), N(row, 4), N(row, 5), N(row, 6), N(row, 7), N(row, 8), N(row, 9),
+        N(row, 10), N(row, 11), N(row, 12), N(row, 13), N(row, 14), N(row, 15), N(row, 16), N(row, 17), N(row, 18), N(row, 19));
+
+    private static string T(int row, int column) => $"value {(row * (column + 7L)) % 1_999:D5}";
+
+    [VortexRecord]
+    public readonly partial record struct Counted(
+        int Day, long Key, string T0, string T1, string T2, string T3, string T4, string T5, string T6, string T7,
+        long N0, long N1, long N2, long N3, long N4, long N5, long N6, long N7, long N8, long N9,
+        long N10, long N11, long N12, long N13, long N14, long N15, long N16, long N17, long N18, long N19);
+
+    [VortexRecord]
+    public readonly partial record struct Totals(string Text, long Count, long Sum);
 
     [VortexRecord]
     public readonly partial record struct Medians(string Route, double? Median);

@@ -31,6 +31,12 @@ internal class MemoryCeiling
     /// <summary>The bytes the works under it hold at most. It may move, for the process's: what else fills the heap lowers it.</summary>
     internal virtual long Limit => _limit;
 
+    /// <summary>
+    /// Whether <see cref="Limit"/> may fall under what is held: the process's, by what else fills its memory. A budget the host set
+    /// does not, and nothing passes it.
+    /// </summary>
+    internal virtual bool Falls => false;
+
     /// <summary>The bytes the works under it hold.</summary>
     internal long Taken
     {

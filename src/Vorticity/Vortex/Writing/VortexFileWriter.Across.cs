@@ -82,6 +82,10 @@ public sealed partial class VortexFileWriter
                 }
             }
 
+            // Copied once more, all at once: lent first, the chunks in emission ending while there is no room for it.
+            long copied = arena.ByteSize(rootIndex);
+            await RoomAsync(copied).ConfigureAwait(false);
+            long raised = _memory.Raise(copied);
             try
             {
                 await fan.RunAsync(columns, count, arena).ConfigureAwait(false);
@@ -90,6 +94,10 @@ public sealed partial class VortexFileWriter
             {
                 columns.Drop();
                 throw;
+            }
+            finally
+            {
+                _memory.Close(raised);
             }
         }
 

@@ -339,16 +339,28 @@ public sealed class QueryMemoryBudget
     /// </summary>
     internal static bool SlabRoom(long span, long piece)
     {
-        // A block of more than half a slab is a piece of one of twice its size, or refused.
-        long limit = HeapLimit();
-        if (span > limit / LeastSlabs && piece <= Slabs.SpanBytes / 2)
-        {
-            return false;
-        }
-
         QueryMemoryBudget process = Process;
         process._heap!.Observe();
-        return process.ReservedBytes + process.RestBytes + span - piece <= limit;
+        return SlabFits(span, piece, HeapLimit(), process.ReservedBytes, process._heap.Read().Rest, process.BesideBytes);
+    }
+
+    /// <summary>
+    /// <see cref="SlabRoom"/> under <paramref name="limit"/>, the work holding <paramref name="held"/> bytes, the heap
+    /// <paramref name="heap"/> past that, and what is beside it <paramref name="beside"/>.
+    /// </summary>
+    /// <remarks>
+    /// A block of more than half a slab is a piece of one of twice its size, or refused, for good when its work cannot do with less:
+    /// the heap's own limit alone tells then. What is used beside the heap has lowered what the work may hold already; weighed here
+    /// again, the other programs of a machine nearly full had a writer refused 32 MiB in a heap a quarter full.
+    /// </remarks>
+    internal static bool SlabFits(long span, long piece, long limit, long held, long heap, long beside)
+    {
+        if (piece > Slabs.SpanBytes / 2)
+        {
+            return held + heap + span - piece <= limit;
+        }
+
+        return span <= limit / LeastSlabs && held + heap + beside + span - piece <= limit;
     }
 
     /// <summary>
@@ -669,6 +681,8 @@ public sealed class QueryMemoryBudget
         private long _read;
         private long _at = -1;
 
+        internal override bool Falls => true;
+
         internal override long Limit
         {
             get
@@ -695,6 +709,8 @@ public sealed class QueryMemoryBudget
     /// <summary>One in <paramref name="share"/> of the process's limit, as it stands.</summary>
     private sealed class ShareCeiling(int share, MemoryCeiling process) : MemoryCeiling(0, process)
     {
+        internal override bool Falls => true;
+
         internal override long Limit => ProcessLimit() / share;
     }
 }

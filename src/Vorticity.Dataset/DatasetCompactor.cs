@@ -3449,6 +3449,7 @@ internal static partial class DatasetCompactor
             if (_output is { } output)
             {
                 await output.Writer.LandAsync().ConfigureAwait(false);
+                output.Writer.LetIdleGo();
                 await output.Writer.EmissionsEndAsync().ConfigureAwait(false);
             }
         }

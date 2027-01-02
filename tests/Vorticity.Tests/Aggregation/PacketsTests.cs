@@ -5,6 +5,8 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Aggregating;
+using Vorticity.Paging;
+using Vorticity.Scanning;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -216,6 +218,55 @@ public sealed partial class PacketsTests
         });
     }
 
+    /// <summary>
+    /// A table that goes to 128 packets with nothing free but the page kept for layouts keeps to it: the blocks it holds open, eight
+    /// pages of them, go to their packets before it waits for another, or the engine would pass the budget for it to get on.
+    /// </summary>
+    [Fact]
+    public async Task ATableThatGoesToManyPacketsTakesOnePageOfAFullMemory()
+    {
+        const int Groups = 20_000;
+        string scratch = TestScratch.Create("vorticity-many-");
+        try
+        {
+            string path = Path.Combine(scratch, "many.vortex");
+            await using (VortexFileWriter writer = VortexSession.Default.CreateWriter<Scattered>(path))
+            {
+                await writer.WriteAsync<Scattered>(Enumerable.Range(0, Groups).Select(static i => new Scattered(i * 7_919L, i)).ToArray(), Ct);
+                await writer.CompleteAsync(Ct);
+            }
+
+            await using VortexFile file = await VortexFile.OpenAsync(path, Ct);
+            Vorticity.Aggregation byKey = file.Scan<Scattered>().GroupBy(p => p.Key).Select(g => (g.Key, g.Sum(x => x.Value)));
+            AggregationPlan plan = byKey.Plan;
+            AggregateSlot?[] settled = new AggregateSlot?[plan.Aggregates.Length];
+            (ColumnShape[] columns, int[] inputs) = AggregationEngine.Columns(plan, settled);
+            QueryMemoryBudget budget = Budgets.Of(QueryMemoryBudget.LeastBytes);
+            using Work work = budget.Engine.Begin(budget.Ceiling);
+            PassPackets shared = new PassPackets(work);
+            using AggregationPartition table = new AggregationPartition(plan, settled, columns, inputs, sorted: false, work: work) { Shared = shared };
+            await foreach (RecordBatch batch in file.ScanSource.Rows.BatchesAsync(new ScanSpec(), new ScanCounters()).WithCancellation(Ct))
+            {
+                await table.ProcessAsync(batch, Ct);
+            }
+
+            Assert.Equal(Groups, table.GroupCount);
+            Packets packets = shared.TakeMany(table);
+            Assert.True(packets.Count * (work.PageBytes / 16) > 4 * work.PageBytes, "The blocks of the packets would fit in a page or so.");
+            using TestMemory rest = new TestMemory(budget);
+            Assert.True(rest.Room.Owing.TryTake(budget.CeilingBytes - budget.ReservedBytes - work.PageBytes));
+
+            await table.GoInPacketsAsync(Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(30), Ct);
+
+            Assert.Equal(Groups, packets.Groups);
+            Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"{budget.PeakBytes:N0} bytes held under {budget.CeilingBytes:N0}.");
+        }
+        finally
+        {
+            Refusals.DeleteDirectory(scratch);
+        }
+    }
+
     [Fact]
     public void ATableThatCannotDoubleSaysSo()
     {
@@ -368,4 +419,7 @@ public sealed partial class PacketsTests
 
     [VortexRecord]
     public partial record struct NameCount(string Key, long Count);
+
+    [VortexRecord]
+    public partial record struct Scattered(long Key, long Value);
 }

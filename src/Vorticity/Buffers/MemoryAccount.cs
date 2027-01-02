@@ -34,6 +34,12 @@ internal abstract class MemoryAccount
     /// </summary>
     internal static BlockPool Pool { get; } = BlockPool.ForProcess();
 
+    /// <summary>The bytes the memory it counts in has in all, now; <see cref="long.MaxValue"/> for an account of none.</summary>
+    internal virtual long Limit => long.MaxValue;
+
+    /// <summary>Whether its memory has <paramref name="bytes"/> free, beyond what was lent ahead for other blocks; always for an account of none.</summary>
+    internal virtual bool HasFree(long bytes) => true;
+
     /// <summary>Takes <paramref name="bytes"/>; false, and nothing taken, when the account refuses them.</summary>
     internal abstract bool TryTake(long bytes);
 
@@ -71,6 +77,10 @@ internal abstract class MemoryAccount
     /// <summary>What <see cref="Spare"/> gives.</summary>
     private sealed class Sparing(MemoryAccount of) : MemoryAccount
     {
+        internal override long Limit => of.Limit;
+
+        internal override bool HasFree(long bytes) => of.HasFree(bytes);
+
         internal override bool TryTake(long bytes) => of.TrySpare(bytes);
 
         internal override void Give(long bytes) => of.Give(bytes);

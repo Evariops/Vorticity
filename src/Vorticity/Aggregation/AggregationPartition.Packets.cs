@@ -90,8 +90,8 @@ internal sealed partial class AggregationPartition
 
     private bool TryHoldIn(HeldTables held, in Step step)
     {
-        _writer ??= new PacketWriter(this);
-        _writer.Flush(in step);
+        PacketWriter writer = WriterIn(in step);
+        writer.Flush(in step);
         try
         {
             if (held.Packets.Runs is null)
@@ -117,12 +117,12 @@ internal sealed partial class AggregationPartition
 
         if (held.Packets.ByValue)
         {
-            _writer.Note(held.Packets);
+            writer.Note(held.Packets);
             Held = held;
             return true;
         }
 
-        if (Known > 0 && !_writer.TryRuns(held.Packets) && !_writer.TryPlace(in step, held.Packets))
+        if (Known > 0 && !writer.TryRuns(held.Packets) && !writer.TryPlace(in step, held.Packets))
         {
             return false;
         }
@@ -248,13 +248,17 @@ internal sealed partial class AggregationPartition
                 await EndPassAsync(last: true, cancellationToken).ConfigureAwait(false);
             }
 
-            // Laid out meanwhile, what it took is let go of: it is in the tables still, or in their pages.
-            LeaveOthers(true);
-            _isTaking = true;
-            _isDropped = false;
             int layouts = held.Layouts;
             try
             {
+                using (Step step = await _space!.StepAsync(cancellationToken))
+                {
+                    // Laid out from here on, what it took is let go of: it is in the tables still, or in their pages.
+                    LeaveOthers(true);
+                    _isTaking = true;
+                    _isDropped = false;
+                }
+
                 if (await TryOverHeldAsync(held, takes, () => isAll(layouts), drops, cancellationToken).ConfigureAwait(false))
                 {
                     return;

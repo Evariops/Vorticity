@@ -290,6 +290,15 @@ internal sealed class MemoryEngine
         }
     }
 
+    /// <summary>Whether <paramref name="bytes"/> more are free for <paramref name="work"/>, whoever waits for more than there is.</summary>
+    internal bool HasFree(Work work, long bytes)
+    {
+        lock (Gate)
+        {
+            return HasRoom(work, bytes, laysOut: false);
+        }
+    }
+
     /// <summary>
     /// Waits for what <paramref name="holder"/> asks for (<see cref="MemoryHolder.Wanted"/>), making room for it if it is told
     /// to. Granted when it returns, a workspace held; false for more than the memory can ever give it.
@@ -654,13 +663,17 @@ internal sealed class MemoryEngine
         return ceiling;
     }
 
-    /// <summary>The most <paramref name="work"/> is ever granted, alone: all but the spare page of its ceilings.</summary>
+    /// <summary>
+    /// The most <paramref name="work"/> is ever granted, alone: all but the spare page of its ceilings. One that moves tells nothing
+    /// for good under the least budget there is: it rises again, and a work has as much all the same (<see cref="TryRelease"/>).
+    /// </summary>
     private static long Most(Work work)
     {
         long most = long.MaxValue;
         for (MemoryCeiling? ceiling = work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
         {
-            most = Math.Min(most, ceiling.Limit - ceiling.Spare);
+            long room = ceiling.Limit - ceiling.Spare;
+            most = Math.Min(most, ceiling.Falls ? Math.Max(room, QueryMemoryBudget.LeastBytes - work.PageBytes) : room);
         }
 
         return most;
@@ -1009,6 +1022,7 @@ internal sealed class MemoryEngine
     private bool TryRelease()
     {
         Waiter? told = null;
+        Waiter? layer = null;
         (int DoesWithLess, bool Yields, long Held, long Age, long Arrival) rank = default;
         foreach (Waiter waiter in CollectionsMarshal.AsSpan(_line))
         {
@@ -1019,8 +1033,15 @@ internal sealed class MemoryEngine
 
             if (waiter.LaysOut)
             {
-                // The page kept for it is gone: the ceiling fell under what is held. It goes past it by one page, which is all
-                // that brings any back; nobody else does meanwhile.
+                if (!FitsBudgets(waiter))
+                {
+                    // Its budget's page is another layout's, which goes first.
+                    layer ??= waiter;
+                    continue;
+                }
+
+                // The page kept for it is gone: the process's ceiling fell under what is held. It goes past it by one page, which is
+                // all that brings any back; nobody else does meanwhile.
                 return Grant(waiter, waiter.Holder.Wanted) == Verdict.Answered;
             }
 
@@ -1037,6 +1058,12 @@ internal sealed class MemoryEngine
                 told = waiter;
                 rank = own;
             }
+        }
+
+        if (layer is not null)
+        {
+            // Of layouts that all lack their budget's page, one goes past it, or none would end.
+            return Grant(layer, layer.Holder.Wanted) == Verdict.Answered;
         }
 
         if (told is null)
@@ -1061,7 +1088,54 @@ internal sealed class MemoryEngine
             }
         }
 
+        // What was set aside goes to the disk before anyone is told: who waits for the batches of the others to be given back never
+        // came to choose any of it.
+        List<LeavingPage>? pages = null;
+        if (Short(told.Holder.Work, Needed(told.Holder), laysOut: false) is { } full
+            && Choose(told.Holder, full, full.Lack(Needed(told.Holder), laysOut: false), ref pages) > 0)
+        {
+            Reply(told, new Answer(AnswerKind.Write, Pages: pages));
+            return true;
+        }
+
+        // Nobody has anything to give. The process's ceiling alone may lack the room, having fallen for what else its memory holds
+        // now: what the least budget would let a question hold, it may have all the same, one at a time, the oldest first. It goes
+        // on by that and gives it back, where it, or another, would fail for what may be gone in a moment. Never more: that memory
+        // is the process's last.
+        Waiter? sure = null;
+        foreach (Waiter waiter in CollectionsMarshal.AsSpan(_line))
+        {
+            if (waiter.StuckPass == _pass && waiter.Under is { Falls: true } && waiter.Holder.Work.Taken + Needed(waiter.Holder) <= QueryMemoryBudget.LeastBytes
+                && FitsBudgets(waiter) && (sure is null || (waiter.Holder.Work.Age, waiter.Arrival).CompareTo((sure.Holder.Work.Age, sure.Arrival)) < 0))
+            {
+                sure = waiter;
+            }
+        }
+
+        if (sure is not null)
+        {
+            return Grant(sure, Needed(sure.Holder)) == Verdict.Answered;
+        }
+
         Reply(told, new Answer(AnswerKind.TooMuch));
+        return true;
+    }
+
+    /// <summary>
+    /// Whether what <paramref name="waiter"/> asks fits under each ceiling over it that stays where it was set, a budget, whatever
+    /// those that move leave (<see cref="MemoryCeiling.Falls"/>).
+    /// </summary>
+    private static bool FitsBudgets(Waiter waiter)
+    {
+        long need = waiter.LaysOut ? waiter.Holder.Wanted : Needed(waiter.Holder);
+        for (MemoryCeiling? ceiling = waiter.Holder.Work.Ceiling; ceiling is not null; ceiling = ceiling.Parent)
+        {
+            if (!ceiling.Falls && !ceiling.HasRoom(need, waiter.LaysOut))
+            {
+                return false;
+            }
+        }
+
         return true;
     }
 
