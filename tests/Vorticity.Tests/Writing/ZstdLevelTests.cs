@@ -1,6 +1,7 @@
 // The zstd level a write asks for: the range the options accept, the bytes it changes and the ones
 // it leaves alone, and the shared compressors that serve every level.
 using System;
+using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
@@ -85,6 +86,56 @@ public sealed partial class ZstdLevelTests
             System.IO.File.Delete(one);
             System.IO.File.Delete(many);
         }
+    }
+
+    /// <summary>A level whose tables find no memory gives way to a lower one: the frame is larger, and holds the same bytes.</summary>
+    [Theory]
+    [InlineData(19, 3, new[] { 19, 19, 3 })]
+    [InlineData(19, 1, new[] { 19, 19, 3, 3, 1 })]
+    [InlineData(3, 1, new[] { 3, 3, 1 })]
+    public void AFrameWithoutMemoryForItsLevelIsCompressedAtALowerOne(int level, int most, int[] tried)
+    {
+        byte[] content = System.Text.Encoding.UTF8.GetBytes(string.Join('\n', Lines().Take(2_000).Select(static line => line.Text)));
+        byte[] frame = new byte[ZstdFrameEncoder.GetMaxCompressedLength(content.Length)];
+        List<int> levels = [];
+        ZstdFrameEncoder encoder = new ZstdFrameEncoder(level)
+        {
+            Allocates = at =>
+            {
+                levels.Add(at);
+                if (at > most)
+                {
+                    throw new OutOfMemoryException();
+                }
+            },
+        };
+        Assert.Equal(System.Buffers.OperationStatus.Done, encoder.Compress(content, frame, out int consumed, out int written));
+        Assert.Equal(content.Length, consumed);
+        Assert.Equal(tried, levels);
+        Assert.True(encoder.IsLowered);
+        byte[] back = new byte[content.Length];
+        Assert.True(System.IO.Compression.ZstandardDecoder.TryDecompress(frame.AsSpan(0, written), back, out int read));
+        Assert.Equal(content.Length, read);
+        Assert.Equal(content, back);
+
+        // The next frame goes to the lower level at once.
+        levels.Clear();
+        Assert.Equal(System.Buffers.OperationStatus.Done, encoder.Compress(content, frame, out _, out _));
+        Assert.Equal([tried[^1]], levels);
+
+        // And the next file is not given this compressor.
+        ZstdEncoders.Return(encoder);
+        ZstdFrameEncoder next = ZstdEncoders.Rent(level);
+        Assert.NotSame(encoder, next);
+        ZstdEncoders.Return(next);
+    }
+
+    /// <summary>No level finds memory: the failure is told.</summary>
+    [Fact]
+    public void AFrameNoLevelHasMemoryForFails()
+    {
+        ZstdFrameEncoder encoder = new ZstdFrameEncoder(19) { Allocates = static _ => throw new OutOfMemoryException() };
+        Assert.Throws<OutOfMemoryException>(() => encoder.Compress(new byte[100], new byte[1_000], out _, out _));
     }
 
     [Fact]

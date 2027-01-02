@@ -67,6 +67,12 @@ internal static class ZstdEncoders
     /// <summary>Keeps <paramref name="encoder"/> for a later writer, in place of the one kept longest when full.</summary>
     internal static void Return(ZstdFrameEncoder encoder)
     {
+        // The next file asks for its level again: there may be memory for it by then.
+        if (encoder.IsLowered)
+        {
+            return;
+        }
+
         lock (Kept.Gate)
         {
             if (_count == Capacity)
