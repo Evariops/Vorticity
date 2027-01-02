@@ -3295,8 +3295,8 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
         lane.Busy = null;
         lane.Context.Account = _room.Account;
 
-        // Whether what the scan kept was let go of for the split as it is: each attempt keeps as much again.
-        bool isForgotten = false;
+        // What the split needed when all the scan kept of the file was last let go of for it: each attempt keeps as much again.
+        long forgottenAt = 0;
 
         // A batch the consumer gives back while it runs this split starts no other.
         _ = handover is null ? false : handover.Running = true;
@@ -3323,7 +3323,7 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
                         }
                     }
 
-                    // It waits holding nothing: what it kept for the splits after this one is read again.
+                    // It waits without what it kept for the splits after this one, which is read again.
                     lane.Context.LetKeptGo();
                     while (!_room.TryFit() && (await LetAheadEndAsync().ConfigureAwait(false) || ForgetKept(lane.Sequence)))
                     {
@@ -3338,13 +3338,15 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
                         continue;
                     }
 
-                    if (ForgetKept(lane.Sequence) && !isForgotten)
+                    // Nobody gets on any more. What the split itself read goes too, and it waits for all it needs at once: lanes
+                    // that each kept one column's chunk and waited for the next one's were cut to a row, and failed.
+                    if (_room.Need > forgottenAt && ForgetKept(AnySequence))
                     {
-                        isForgotten = true;
+                        forgottenAt = _room.Need;
                         continue;
                     }
 
-                    isForgotten = false;
+                    forgottenAt = 0;
                     if (!TryCut(lane))
                     {
                         if (handover is not { GoesPast: true })
@@ -3427,6 +3429,9 @@ internal sealed class BatchAsyncEnumerator : IAsyncEnumerator<RecordBatch>
 
         return _extras is not LaneWindow && Ahead is { } reads && await LetReadsGoAsync(reads).ConfigureAwait(false);
     }
+
+    /// <summary>Before every split: what <see cref="ForgetKept"/> lets go of is then all the scan keeps.</summary>
+    private const long AnySequence = -1;
 
     /// <summary>
     /// Lets go of what the scan keeps of the file for the splits after <paramref name="sequence"/>, which is made again; false
