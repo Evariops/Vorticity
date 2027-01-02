@@ -9,6 +9,7 @@ using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.Keys;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.RowEncoding;
 using Vorticity.Scanning;
 using Vorticity.Types;
@@ -393,20 +394,24 @@ internal sealed partial class DatasetScanBuilder
     private ReadOnlyMemory<PositionedObject>? _over;
 
     /// <summary>
-    /// Makes the scan a step of the question whose memory is <paramref name="memory"/>, its objects' scans counting their
-    /// blocks in <paramref name="account"/>: its reads ahead reserve in that memory rather than in one of their own, and its
-    /// objects' scans count under that account rather than each under its own. Null for either leaves the scan its own.
+    /// Makes the scan a step of the question of <paramref name="work"/>, in which its objects' scans and what it makes of them
+    /// take their memory; null for a scan that begins a work an object.
     /// </summary>
-    internal DatasetScanBuilder OfMemory(QueryMemory? memory, Buffers.MemoryAccount? account)
+    internal DatasetScanBuilder OfWork(Work? work)
     {
-        _memory = memory;
-        _account = account;
+        _work = work;
         return this;
     }
 
-    // The memory of the question the scan is a step of, and the account its objects' scans count under; null for a scan's own.
-    private QueryMemory? _memory;
-    private Buffers.MemoryAccount? _account;
+    // The work of the question the scan is a step of; null for a scan's own.
+    private Work? _work;
+
+    /// <summary>
+    /// What the batches the scan makes of its objects' are counted in, those it merges and those of its states: a batch at a
+    /// time, half made when it might be refused, and so never refused. Given back as the question ends.
+    /// </summary>
+    private Buffers.MemoryAccount MadeAccount =>
+        _work is null ? Buffers.MemoryAccount.Kept : _work.StateOf(this, static (_, work) => work.OpenRoom()).Owing;
 
     /// <summary>
     /// What the question's scans read of its objects' indexes and their granules' geometry, kept for its other scans while a
@@ -543,13 +548,14 @@ internal sealed partial class DatasetScanBuilder
 
     private int[]? _fieldsRead;
 
-    /// <summary>What keys the scan filter's pages (<see cref="PredicatePages"/>): its canonical text and the version's columns.</summary>
-    private UInt128 PredicateKey => (_predicateKey ??= new StrongBox<UInt128>(
-        System.IO.Hashing.XxHash128.HashToUInt128(System.Runtime.InteropServices.MemoryMarshal.AsBytes(ExprText.Format(_filter!).AsSpan()))
-        ^ System.IO.Hashing.XxHash128.HashToUInt128(_version.Schema.Bytes.Span))).Value;
+    /// <summary>What keys the scan filter's pages in the object <paramref name="held"/> (<see cref="PredicateKeys"/>).</summary>
+    private UInt128 PredicateKeyOf(PositionedObject held) =>
+        KeysOfPredicates().Of(Pruner(), _summaries ? held.Summaries(_version.Schema).Columns : [], held.Entry.PhysicalRows);
 
-    // Behind a reference, which is written whole: objects read side by side ask for the key at once.
-    private StrongBox<UInt128>? _predicateKey;
+    private PredicateKeys KeysOfPredicates() => _predicateKeys ??= new PredicateKeys(_filter!, _version.Schema.Bytes.Span);
+
+    // Written whole: objects read side by side ask for it at once.
+    private PredicateKeys? _predicateKeys;
 
     /// <summary>
     /// Says that the variant columns of <paramref name="keys"/>, by name, are read only through those
@@ -578,7 +584,7 @@ internal sealed partial class DatasetScanBuilder
     /// <summary>
     /// The splits each object's scan of one lane reads ahead of the one it decodes, over a store whose read is a round
     /// trip (<see cref="ScanSpec.ReadAhead"/>): what an aggregation's lane is granted, which an object's scan reads as a
-    /// file's would. Null grants nothing, and leaves a scan of rows to reserve its own (<see cref="ReadsAhead"/>).
+    /// file's would. Null grants nothing, and leaves a scan of rows to its own (<see cref="ReadsAhead"/>).
     /// </summary>
     internal DatasetScanBuilder WithReadAhead(int? splits)
     {
@@ -730,7 +736,7 @@ internal sealed partial class DatasetScanBuilder
             // What a count or a scan of rows reads first of an object is read as part of its open; another question says what it
             // reads, or nothing.
             first ??= opens is not null ? null : counts ? FirstCountedAsync : FirstReadAsync;
-            ObjectOpener? opener = MayOpenAhead ? ObjectOpener.Start(_dataset, _version, _memory, _counters, cancellationToken, first) : null;
+            ObjectOpener? opener = MayOpenAhead ? ObjectOpener.Start(_dataset, _version, _work, _counters, cancellationToken, first) : null;
             _opener = opener;
             Queue<PositionedObject> waiting = new Queue<PositionedObject>();
             int window = whole && opener is not null ? opener.Most : 1;
@@ -871,7 +877,7 @@ internal sealed partial class DatasetScanBuilder
             part._filterColumns = _filterColumns;
             part._fieldsRead = _fieldsRead;
             part._fieldsJudged = _fieldsJudged;
-            part._predicateKey = _predicateKey;
+            part._predicateKeys = _filter is null ? null : KeysOfPredicates();
             part._sheetColumns = _sheetColumns;
             part._sheetColumnsKnown = _sheetColumnsKnown;
         }

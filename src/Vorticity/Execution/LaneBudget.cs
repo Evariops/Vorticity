@@ -35,6 +35,9 @@ namespace Vorticity.Execution;
 /// </remarks>
 internal sealed class LaneBudget
 {
+    // One a core of the process: before what is set to it.
+    private static readonly LaneBudget s_machine = new LaneBudget(Environment.ProcessorCount);
+
     // The waiters, oldest first, and what changes them: a lane given back while one waits goes to the oldest.
     private readonly Lock _waitGate = new Lock();
     private Waiter? _firstWaiter;
@@ -57,10 +60,19 @@ internal sealed class LaneBudget
 
     /// <summary>
     /// The process's lanes, one a core it may run on, its container's limit included: those every session shares that is given
-    /// no degree of its own, and work that has no session. The one place that reads how many cores there are to compute on. Set
-    /// by the benches alone, before any session is made: they compare one lane with one lane.
+    /// no degree of its own, and work that has no session. They follow the cores as the container is given more or fewer
+    /// (<see cref="Follow"/>). Set by the benches alone, before any session is made: they compare one lane with one lane.
     /// </summary>
-    internal static LaneBudget Process { get; set; } = new LaneBudget(Environment.ProcessorCount);
+    internal static LaneBudget Process { get; set; } = s_machine;
+
+    /// <summary>The process has <paramref name="cores"/> to compute on from now on; what a bench set in the place of its lanes stays.</summary>
+    internal static void Follow(int cores)
+    {
+        if (cores != s_machine.Lanes)
+        {
+            s_machine.Resize(cores);
+        }
+    }
 
     /// <summary>The lanes there are, which <see cref="Resize"/> changes.</summary>
     internal int Lanes => Volatile.Read(ref _read.Lanes);
@@ -130,6 +142,9 @@ internal sealed class LaneBudget
 
     /// <summary>The works that hold no lane and wait for one (<see cref="EnterAsync"/>): the crews' loops give theirs at a claim's end.</summary>
     internal int Waiting => Volatile.Read(ref _read.Waiting);
+
+    /// <summary>Whether a lane is free that no work waits for.</summary>
+    internal bool HasFree => Waiting == 0 && Held < Lanes;
 
     /// <summary>
     /// Waits for a lane, and returns when it was taken, for <see cref="Exit"/>: completed at once, with no async state, when

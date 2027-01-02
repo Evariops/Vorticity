@@ -244,7 +244,8 @@ source of yours, and `StoreCredentials.Anonymous` sends none, for an emulator.
 ## When the network fails
 
 Every attempt has a deadline for the first byte of its answer, 15 seconds by default, counted from
-the end of its body when it sends one. A body, sent or received, that goes 30 seconds without a byte
+the end of its body when it sends one. The first attempt of a read waits less once the service's answers
+say how long they take, two seconds at the least. A body, sent or received, that goes 30 seconds without a byte
 is abandoned, so that a slow link slows a put rather than failing it. A read, a head, a listing or a
 delete is sent again after a failure of the service, a throttle, a lost connection or a missed
 deadline, with an exponential and random delay, at most 5 times, while the store's retry budget

@@ -2,6 +2,7 @@ using System;
 using System.Threading;
 using Vorticity.Buffers;
 using Vorticity.Execution;
+using Vorticity.Paging;
 
 namespace Vorticity;
 
@@ -18,7 +19,7 @@ namespace Vorticity;
 /// it keeps for want of room.
 /// </para>
 /// <para>
-/// What the pools keep is no part of the rest either. A reservation it covers takes it as it is, and one it does not has the
+/// What the pools keep is no part of the rest either. A request it covers takes it as it is, and one it does not has the
 /// pools let go of as much before they allocate (<see cref="QueryMemoryBudget.MakeWay"/>): counted as taken, half the memory
 /// of a process was lost to the questions once the pools had grown to the other half.
 /// </para>
@@ -40,10 +41,13 @@ internal sealed class ProcessHeap
     // Taken by every writer of the last reading.
     private readonly Lock _gate = new Lock();
     private Reading _last = new Reading(-1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    private long _measured;
+    private readonly MemoryCeiling _ceiling;
 
-    /// <summary>The bytes the work measures now, its blocks' for nearly all of them.</summary>
-    internal long Measured => Atomic.Read(ref _measured);
+    /// <summary>The heap of the process, whose work is under <paramref name="ceiling"/>.</summary>
+    internal ProcessHeap(MemoryCeiling ceiling) => _ceiling = ceiling;
+
+    /// <summary>The bytes the work holds now, which the engine counts.</summary>
+    internal long Measured => _ceiling.Taken;
 
     // What the threads that make way for a new block are about to allocate (QueryMemoryBudget.MakeWay).
     private static long s_coming;
@@ -72,11 +76,8 @@ internal sealed class ProcessHeap
         Atomic.Add(ref s_letGo, bytes);
     }
 
-    /// <summary>The bytes the pools keep for the next blocks, those free in the slabs with them.</summary>
+    /// <summary>The bytes the pools keep for the next blocks, those free in the slabs with them (<see cref="Parts.SlabsFree"/>).</summary>
     internal static long Kept => Blocks.KeptBytes + MemoryAccount.Pool.HeldBytes;
-
-    /// <summary>The work measures <paramref name="delta"/> bytes more, or less.</summary>
-    internal void Measure(long delta) => Atomic.Add(ref _measured, delta);
 
     /// <summary>The bytes in use in the heap now, garbage and the pinned heap's holes with them, as far as the counts tell.</summary>
     internal long InUse => InUseOf(Volatile.Read(ref _last)) + Volatile.Read(ref _last).PinnedFree;
@@ -92,7 +93,7 @@ internal sealed class ProcessHeap
         long past = Math.Max(0, inUse - last.Uncertain - measured - kept);
         long pending = Math.Clamp(Atomic.Read(ref s_letGo) - last.LetGo, 0, past);
         long live = past - pending;
-        return new Parts(live, last.Uncertain, Math.Max(0, last.Committed - inUse - last.PinnedFree), last.PinnedFree, pending, Math.Max(0, live - last.Live));
+        return new Parts(live, last.Uncertain, Math.Max(0, last.Committed - inUse - last.PinnedFree), last.PinnedFree, Slabs.FreeBytes, pending, Math.Max(0, live - last.Live));
     }
 
     /// <summary>
@@ -269,12 +270,17 @@ internal sealed class ProcessHeap
     /// <param name="Uncertain">What a collection of the youngest generations saw past that and past what the library allocated: the host's growth, or garbage.</param>
     /// <param name="Reclaimable">What the collector keeps committed and free: no part of the rest, the next allocations taking it.</param>
     /// <param name="PinnedFree">The free space between the arrays of the pinned heap, which no collection gives back.</param>
+    /// <param name="SlabsFree">
+    /// What the slabs hold free: room for a block that is a piece of one, which is then counted as the work's and no more here, and
+    /// for no array. Taken for room, one slab of 32 MiB passed the margin of a heap held to 225: the tables filled what was left, and
+    /// the heap refused the page a state was to go to disk by.
+    /// </param>
     /// <param name="Pending">What the library let go of and no collection took yet.</param>
     /// <param name="Grown">What of <paramref name="Live"/> came since the last full collection: blocks their holders dropped, or keep.</param>
-    internal readonly record struct Parts(long Live, long Uncertain, long Reclaimable, long PinnedFree, long Pending, long Grown)
+    internal readonly record struct Parts(long Live, long Uncertain, long Reclaimable, long PinnedFree, long SlabsFree, long Pending, long Grown)
     {
         /// <summary>The rest of the process's heap.</summary>
-        internal long Rest => Live + Uncertain + PinnedFree + Pending;
+        internal long Rest => Live + Uncertain + PinnedFree + SlabsFree + Pending;
     }
 
     /// <summary>

@@ -81,7 +81,7 @@ public class KeyOrderedMergeBenchmarks
             _dataset.Snapshot, ObjectsAsync(), SortKey.OfColumns(_dataset.Snapshot.Schema.DType, Paths, descending: false), rankedTies: true,
             (lease, _, _) => lease.File.ScanBuilder().InKeyOrder(Paths, false).ExecuteAsync(), null, CancellationToken.None)
         {
-            Account = QueryMemoryBudget.Process.Account,
+            Account = MemoryAccount.Kept,
         };
         await using (merge.ConfigureAwait(false))
         {

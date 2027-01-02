@@ -214,109 +214,12 @@ public sealed partial class WideKeyTableTests
         Assert.True(table.Footprint < reserved * 11 / 10, $"{table.Footprint:N0} bytes, {reserved:N0} reserved");
 
         // Cleared, the keys come back in the other order and take the numbers of that order.
-        table.Clear(0);
+        table.Clear();
         Array.Reverse(keys);
         Assert.Equal(keys.Length, Insert(ref table, keys, held, 0));
         for (int i = 0; i < keys.Length; i++)
         {
             Assert.Equal(i, table.GetOrAdd(keys[i], keys.Length, held));
-        }
-    }
-
-    [Fact]
-    public void AClearedTableMakesRoomForTheKeysItHeldBesideThoseKept()
-    {
-        // 110 keys, the most 277 slots hold four tenths full; five kept and 110 more would pass it:
-        // cleared with room for 115, the table doubles empty, then takes them all without a growth.
-        Random random = new Random(43);
-        UInt128[] keys = new UInt128[115];
-        for (int i = 0; i < keys.Length; i++)
-        {
-            keys[i] = new UInt128((ulong)random.NextInt64(), (ulong)random.NextInt64());
-        }
-
-        WideKeyTable<UInt128> table = new WideKeyTable<UInt128>();
-        UInt128[] held = new UInt128[keys.Length];
-        Assert.Equal(110, Insert(ref table, keys[..110], held, 0));
-        long before = table.Footprint;
-        table.Clear(115);
-        long room = table.Footprint;
-        Assert.True(room > before, $"{room:N0} bytes, {before:N0} before");
-        Assert.Equal(115, Insert(ref table, keys, held, 0));
-        Assert.Equal(room, table.Footprint);
-
-        // Room it has already: nothing grows.
-        table.Clear(100);
-        Assert.Equal(room, table.Footprint);
-    }
-
-    [Fact]
-    public void ASqueezedTableTakesKeysPastItsGrowthPointWithoutGrowing()
-    {
-        // 110 keys, the most 277 slots hold four tenths full: squeezed, the table takes 56 more without a
-        // growth, its chains' few links aside, every key found again, and doubles at the next past six
-        // tenths.
-        Random random = new Random(47);
-        UInt128[] keys = new UInt128[167];
-        for (int i = 0; i < keys.Length; i++)
-        {
-            keys[i] = new UInt128((ulong)random.NextInt64(), (ulong)random.NextInt64());
-        }
-
-        WideKeyTable<UInt128> table = new WideKeyTable<UInt128>();
-        UInt128[] held = new UInt128[keys.Length];
-        Assert.Equal(110, Insert(ref table, keys[..110], held, 0));
-        long before = table.Footprint;
-        Assert.True(table.GrowthFor(56) > 0);
-        Assert.False(table.Squeeze(57));
-        Assert.True(table.Squeeze(56));
-        Assert.Equal(0, table.GrowthFor(56));
-        Assert.Equal(166, Insert(ref table, keys[..166], held, 110));
-        Assert.Equal(166, Insert(ref table, keys[..166], held, 166));
-        long squeezed = table.Footprint;
-        Assert.True(squeezed < before + (before / 4), $"{squeezed:N0} bytes, {before:N0} before");
-
-        Assert.Equal(167, Insert(ref table, keys, held, 166));
-        Assert.True(table.Footprint > 3 * before / 2, $"{table.Footprint:N0} bytes, {before:N0} before");
-        Assert.Equal(167, Insert(ref table, keys, held, 167));
-    }
-
-    [Fact]
-    public void KeysOfFirstRowsAllNewTakeHalfTheirRoomAndDoubleOnceUpToIt()
-    {
-        // 6 000 keys in an array of 8 192, then the room of 10 000 rows all new: the index takes it, the keys
-        // already hold half. Past 8 192 they grow to 10 000, not to 16 384, and every key is found again.
-        // The chains' few links aside, the footprint moves by those keys alone.
-        FixedKeys<UInt128> keys = new FixedKeys<UInt128>(new ColumnShape(new ColumnSym(Expr.Field("k"), VortexType.Uuid, null, null, -1, [])), sorted: false);
-        Random random = new Random(59);
-        UInt128[] values = new UInt128[10_000];
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = new UInt128((ulong)random.NextInt64(), (ulong)random.NextInt64());
-        }
-
-        for (int i = 0; i < 6_000; i++)
-        {
-            Assert.Equal(i, keys.Lookup(values[i]));
-        }
-
-        keys.ReserveAllNew(values.Length);
-        long reserved = keys.Footprint;
-        for (int i = 6_000; i < 8_192; i++)
-        {
-            Assert.Equal(i, keys.Lookup(values[i]));
-        }
-
-        Assert.InRange(keys.Footprint - reserved, 0, 4_096);
-        for (int i = 8_192; i < values.Length; i++)
-        {
-            Assert.Equal(i, keys.Lookup(values[i]));
-        }
-
-        Assert.InRange(keys.Footprint - reserved, (10_000L - 8_192) * 16, ((10_000L - 8_192) * 16) + 4_096);
-        for (int i = 0; i < values.Length; i++)
-        {
-            Assert.Equal(i, keys.Lookup(values[i]));
         }
     }
 
@@ -363,13 +266,12 @@ public sealed partial class WideKeyTableTests
     }
 
     [Theory]
-    [InlineData(1, false)]
-    [InlineData(4, false)]
-    [InlineData(14, true)]
-    public async Task AUuidKeyGroupsAsLinqDoes(int degree, bool core)
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(14)]
+    public async Task AUuidKeyGroupsAsLinqDoes(int degree)
     {
-        // 150 000 users, half drawn at random and half in a row, each met in both halves of the file:
-        // by two lanes at four; at fourteen through the core, its tables split small.
+        // 150 000 users, half drawn at random and half in a row, each met in both halves of the file, by two lanes at least.
         const int users = 150_000;
         Random random = new Random(41);
         Guid[] ids = new Guid[users];
@@ -398,16 +300,6 @@ public sealed partial class WideKeyTableTests
             await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = degree);
             await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
             Vorticity.Aggregation query = file.Scan<Visit>().GroupBy(r => r.User).Select(g => (g.Key, g.Count(), g.Sum(r => r.Value)));
-            if (core)
-            {
-                query.Plan.Core = true;
-                query.Plan.CoreLanes = 1;
-                query.Plan.CoreCapacity = 96;
-                query.Plan.CoreFloor = 16;
-                query.Plan.CoreTableGroups = 40;
-                query.Plan.CoreBatchEntries = 8;
-            }
-
             Dictionary<Guid, UserTotal> read = [];
             await foreach (UserTotal total in query.As<UserTotal>().ToRecordsAsync(Ct))
             {
@@ -419,12 +311,6 @@ public sealed partial class WideKeyTableTests
             foreach ((Guid user, UserTotal total) in expected)
             {
                 Assert.Equal(total, read[user]);
-            }
-
-            if (core)
-            {
-                CoreRun run = query.Plan.LastRun!.Core!;
-                Assert.True(run.Bursts > 0 && run.Splits > 0, run.ToString());
             }
         }
         finally
@@ -499,13 +385,13 @@ public sealed partial class WideKeyTableTests
     {
         // 300 000 UUIDs at random over 1.2M rows, under a share of what one lane holds: slots of a hash and
         // a group grow, are written to the scratch and read back as the tables of other keys are; nothing
-        // written at one lane under twice it, the peak within 6 % of the ceiling, nothing left after.
+        // written at one lane under twice it, the ceiling never passed, nothing left after.
         (string path, Dictionary<Guid, UserTotal> expected) = await SpilledUuids.Async;
         string scratch = TestScratch.Create("vorticity-wide-spill-");
         try
         {
             long result;
-            QueryMemoryBudget large = new QueryMemoryBudget(1L << 30);
+            QueryMemoryBudget large = Budgets.Of(1L << 30);
             await using (VortexSession alone = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = 1;
@@ -520,7 +406,7 @@ public sealed partial class WideKeyTableTests
                 result = large.PeakBytes;
             }
 
-            QueryMemoryBudget budget = new QueryMemoryBudget(result / 100 * percent);
+            QueryMemoryBudget budget = Budgets.Of(result / 100 * percent);
             await using VortexSession session = VortexSession.Create(options =>
             {
                 options.MaxDegreeOfParallelism = degree;
@@ -542,25 +428,17 @@ public sealed partial class WideKeyTableTests
                 Assert.Equal(total, read[user]);
             }
 
-            // A UUID is a key the core takes: under pressure the lanes turn to it, which spills on its own,
-            // or write their tables.
-            int runs = totals.Plan.LastRun!.SpilledRuns;
+            long written = totals.Plan.LastSpilledBytes;
             if (percent <= 50)
             {
-                Assert.True(runs > 0 || totals.Plan.LastRun.Core is not null, $"no run written and no core under {budget.CeilingBytes:N0} bytes of {result:N0}");
+                Assert.True(written > 0, $"no page written under {budget.CeilingBytes:N0} bytes of {result:N0}");
             }
             else if (degree == 1)
             {
-                Assert.Equal(0, runs);
+                Assert.Equal(0, written);
             }
 
-            // The lanes' tables keep within their budget; the core, under pressure, takes past it what a
-            // stack asks more, and gives everything back (CorePressureTests).
-            if (totals.Plan.LastRun.Core is null)
-            {
-                Assert.True(budget.PeakBytes <= budget.CeilingBytes, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
-            }
-
+            Assert.InRange(budget.PeakBytes, 1, budget.CeilingBytes);
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
         }

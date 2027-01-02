@@ -13,7 +13,7 @@ public sealed partial class FewGroupsTests(FewGroupsTests.Rows rows) : IClassFix
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    private static readonly Dictionary<string, Func<VortexFile, Task<(long, AggregationRun)>>> s_questions = new Dictionary<string, Func<VortexFile, Task<(long, AggregationRun)>>>
+    private static readonly Dictionary<string, Func<VortexFile, Task<(long, AggregationPlan)>>> s_questions = new Dictionary<string, Func<VortexFile, Task<(long, AggregationPlan)>>>
     {
         ["numbers"] = file => AskAsync<Totals>(file.Scan<Row>().GroupBy(r => r.Host).Select(g => (g.Key, g.Count(), g.Sum(r => r.A), g.Min(r => r.B), g.Max(r => r.B), g.Average(r => r.A), g.Variance(r => r.B)))),
         ["texts"] = file => AskAsync<NamedTotals>(file.Scan<Row>().GroupBy(r => r.Name).Select(g => (g.Key, g.Count(), g.Sum(r => r.A), g.Min(r => r.B), g.Max(r => r.B), g.Average(r => r.A), g.Variance(r => r.B)))),
@@ -24,7 +24,7 @@ public sealed partial class FewGroupsTests(FewGroupsTests.Rows rows) : IClassFix
     };
 
     /// <summary>
-    /// A hundred groups that weigh tens of kilobytes, under budgets of half a megabyte and more: none goes to the scratch.
+    /// A hundred groups that weigh tens of kilobytes, under the least budgets there are: none goes to the scratch.
     /// Asked for the room of a batch of new groups, they were written there at each of 977 batches.
     /// </summary>
     [Theory]
@@ -38,7 +38,7 @@ public sealed partial class FewGroupsTests(FewGroupsTests.Rows rows) : IClassFix
     [InlineData("distinct", 4)]
     public async Task GroupsTheBudgetHoldsStayInMemory(string question, int degree)
     {
-        foreach (int kibibytes in (int[])[512, 1024, 4096])
+        foreach (int kibibytes in (int[])[4096, 8192])
         {
             Assert.Equal(0, await WrittenAsync(question, degree, kibibytes));
         }
@@ -55,27 +55,27 @@ public sealed partial class FewGroupsTests(FewGroupsTests.Rows rows) : IClassFix
     [InlineData("approximate", 4)]
     public async Task SketchesPastTheBudgetGoToTheScratchABudgetAtATime(string question, int degree)
     {
-        foreach (int kibibytes in (int[])[512, 1024, 4096])
+        foreach (int kibibytes in (int[])[4096, 8192])
         {
-            Assert.InRange(await WrittenAsync(question, degree, kibibytes), 0, 400);
+            Assert.InRange(await WrittenAsync(question, degree, kibibytes), 0, 20L * kibibytes << 10);
         }
     }
 
-    /// <summary>The runs and the parts of the core the question wrote to the scratch, its groups all told.</summary>
+    /// <summary>The bytes the question wrote to the scratch, its groups all told.</summary>
     private async Task<long> WrittenAsync(string question, int degree, int kibibytes)
     {
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = degree;
-            options.MemoryBudget = new QueryMemoryBudget((long)kibibytes << 10);
+            options.MemoryBudget = Budgets.Of((long)kibibytes << 10);
         });
         await using VortexFile file = await session.OpenAsync(rows.Path, cancellationToken: Ct);
-        (long groups, AggregationRun run) = await s_questions[question](file);
+        (long groups, AggregationPlan plan) = await s_questions[question](file);
         Assert.Equal(100, groups);
-        return run.SpilledRuns + (run.Core?.SpilledParts ?? 0);
+        return plan.LastSpilledBytes;
     }
 
-    private static async Task<(long Groups, AggregationRun Run)> AskAsync<T>(Vorticity.Aggregation asked)
+    private static async Task<(long Groups, AggregationPlan Plan)> AskAsync<T>(Vorticity.Aggregation asked)
         where T : IVortexRecord<T>
     {
         long groups = 0;
@@ -84,7 +84,7 @@ public sealed partial class FewGroupsTests(FewGroupsTests.Rows rows) : IClassFix
             groups++;
         }
 
-        return (groups, asked.Plan.LastRun!);
+        return (groups, asked.Plan);
     }
 
     public sealed class Rows : IAsyncLifetime

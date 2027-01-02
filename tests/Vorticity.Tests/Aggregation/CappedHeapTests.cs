@@ -15,7 +15,7 @@ namespace Vorticity.Tests.Aggregation;
 /// end exact or fail with a <see cref="VortexMemoryException"/>, never with the runtime's
 /// <see cref="OutOfMemoryException"/>.
 /// </summary>
-[Collection(nameof(CorePressureCollection))]
+[Collection(nameof(MemoryPeaksCollection))]
 [Trait("Category", "RunsAlone")]
 public sealed partial class CappedHeapTests
 {

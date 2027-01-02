@@ -73,7 +73,7 @@ internal static class Waits
     /// (<see cref="VortexEventSource.UpkeepFailed"/>): what escapes it ends the process
     /// (<see cref="Environment.FailFast(string, Exception)"/>), as an exception on a thread of the pool did, with the dump
     /// the host writes on a crash. Left in a task nobody reads, an out-of-memory or a broken invariant would leave no trace,
-    /// and the state the work kept, such as the turn of a budget's reservations, held for good.
+    /// and the state the work kept held for good.
     /// </summary>
     /// <remarks>
     /// The one start that may go unawaited, since what starts it, a release or a cancellation, has nothing to wait in. It

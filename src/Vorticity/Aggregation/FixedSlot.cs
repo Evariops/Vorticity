@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -672,14 +673,20 @@ internal sealed class FixedSlot<TValue, TState, TOp, TResult> : RecordSlot<TStat
 }
 
 /// <summary>The distinct non-null values of each group, one set for every group of the partition.</summary>
-internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSlot
+internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>
     where TValue : unmanaged, IEquatable<TValue>
 {
     private readonly StorageKind _kind;
     private DistinctPairs<TValue> _pairs = new DistinctPairs<TValue>();
+    private ValuesCache<TValue> _values;
+
+    // The pairs of each group, counted as each goes in; or, for a group whose values are in a set, those of the shares of them
+    // that were counted then forgotten (PassDone), the set's own beside.
     private Block<long> _counts;
     private int _groups;
-    private ValuesCache<TValue> _values;
+
+    // Whether the counts are all that is left of the values.
+    private bool _counted;
     private MaskCache _rows;
     private CodeSet _distinct;
 
@@ -699,16 +706,14 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
     private DistinctValues<TValue>[] _spares = [];
     private int _spareCount;
 
-    // The values of the uniform column its first rows foretold (Foretell); 0 before.
-    private double _universe;
-
-    // The runs the set of a count over the whole scan went to when its budget held it no more, and the
-    // file they lie in, its lane's; null before the first.
-    private List<SpillRun>? _runs;
-    private SpillFile? _file;
+    // The top bits every value to come shares, those of a share of them counted alone.
+    private int _shared;
 
     // The account the pairs and the counts grow under, the query's memory's.
     private TableArrays _account = TableArrays.Uncounted;
+
+    // The pairs of the share being counted, of a slot that counts shares of groups' values (CountShares); null for any other.
+    private PairSet<TValue>? _share;
 
     internal FixedDistinctSlot(StorageKind kind) => _kind = kind;
 
@@ -723,6 +728,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
     internal override void Release()
     {
         _pairs.Release();
+        _share?.Release();
         _set?.Release();
         _bits?.Release();
         _bits = null;
@@ -750,11 +756,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         _distinct.Release();
     }
 
-    internal override void Ungrouped()
-    {
-        _set = new DistinctValues<TValue>();
-        _set.Govern(_account);
-    }
+    internal override void Ungrouped() => _set = NewSet();
 
     /// <summary>
     /// Each group's values in a set of its own rather than pairs: a value seen before is found at the
@@ -762,44 +764,6 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
     /// alone, where a pair took its group and its chain too.
     /// </summary>
     internal override void FewGroups() => _sets ??= [];
-
-    /// <summary>
-    /// The values a uniform column of <see cref="AggregationPartition.EstimatedValues"/> values makes
-    /// from <paramref name="expected"/> rows, reserved in the set: grown by doubling, it placed every value
-    /// again at each step, and took new memory each time, a fifth of the distinct users of a scan of 20M
-    /// visits at one lane, more than a quarter at fourteen. Values held as bits have their room already.
-    /// With a key, the form of the pairs (<see cref="DistinctPairs{TValue}.Foretell"/>).
-    /// </summary>
-    internal override void Foretell(long rows, long expected, long groups, QueryMemory? memory, int lanes, bool whole)
-    {
-        if (_set is not { } set || Pairs == 0)
-        {
-            _pairs.Foretell(rows, expected, groups, memory, lanes);
-            if (whole && _set is null && _sets is null)
-            {
-                _pairs.TryLay(rows, expected, groups, memory, lanes, _counts);
-            }
-
-            return;
-        }
-
-        double values = AggregationPartition.EstimatedValues(rows, Pairs);
-        _universe = values;
-        double foretold = double.IsPositiveInfinity(values) ? expected : values * -double.ExpM1(-expected / values);
-        long count = (long)Math.Min(foretold, expected);
-        if (_bits is not null || count < 2 * set.Count || count > int.MaxValue / 4)
-        {
-            return;
-        }
-
-        // Past what the budget grants every lane at once, the set grows by doubling.
-        if (memory is not null && !memory.CanGrow(DistinctValues<TValue>.FootprintOf((int)count) * lanes))
-        {
-            return;
-        }
-
-        set.Reserve((int)count);
-    }
 
     internal override void EnsureGroups(int groups)
     {
@@ -815,7 +779,78 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
 
         _pairs.EnsureGroups(groups);
         _groups = Math.Max(_groups, groups);
+        if (_pairs.TurnsToLay())
+        {
+            Lay();
+        }
     }
+
+    internal override bool IsLaid => _pairs.Laid is not null;
+
+    internal override void MayLay(Func<bool>? takes)
+    {
+        if (_set is null && _sets is null)
+        {
+            _pairs.MayLay(takes);
+        }
+    }
+
+    /// <summary>The pairs laid by part: each group is counted with the other lanes' from then on.</summary>
+    private void Lay()
+    {
+        _pairs.Lay(default);
+        _counts.AsSpan(0, _groups).Clear();
+    }
+
+    internal override void CutByPart()
+    {
+        // One group's values lie in the order of their hash as they are.
+        if (_set is null && !_counted && !IsLaid)
+        {
+            Lay();
+        }
+    }
+
+    internal override void CountShares(bool isOne) => _share = isOne ? null : new PairSet<TValue>(_account);
+
+    internal override void MergeShare(AggregateSlot other, ReadOnlySpan<int> map, HashShare share)
+    {
+        FixedDistinctSlot<TValue> source = (FixedDistinctSlot<TValue>)other;
+        if (_share is not { } pairs)
+        {
+            Span<TValue> some = stackalloc TValue[Gathering];
+            for (long at = 0; at >= 0;)
+            {
+                int count = source.CopyShare(0, share, ref at, some);
+                AddAll(some[..count]);
+            }
+
+            return;
+        }
+
+        (int from, int to) = LaidPairs<TValue>.PartsOf(share);
+        for (int part = from; part < to; part++)
+        {
+            // As many pairs as the largest lane laid, which may all be distinct.
+            LaidPairs<TValue> laid = source._pairs.Laid!;
+            pairs.Reserve(laid.CountOf(part));
+            LaidPairs<TValue>.Walk walk = laid.Of(part);
+            while (walk.Next(out ReadOnlySpan<PairEntry<TValue>> run))
+            {
+                pairs.Add(run, map);
+            }
+        }
+    }
+
+    internal override void DropShare()
+    {
+        _share?.Clear();
+        _set?.Clear();
+        _bits?.Clear();
+        _judged = 0;
+    }
+
+    internal override void BeginShare(HashShare share) => _pairs.Order(share);
 
     /// <summary>The set of <paramref name="group"/>'s values, made, or taken from those let go, the first time.</summary>
     private DistinctValues<TValue> SetOf(int group) => _sets![group] ?? NewSet(group);
@@ -827,14 +862,22 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         {
             set = _spares[--_spareCount];
             _spares[_spareCount] = null!;
+            set.Skip(_shared);
         }
         else
         {
-            set = new DistinctValues<TValue>();
-            set.Govern(_account);
+            set = NewSet();
         }
 
         _sets![group] = set;
+        return set;
+    }
+
+    private DistinctValues<TValue> NewSet()
+    {
+        DistinctValues<TValue> set = new DistinctValues<TValue>();
+        set.Govern(_account);
+        set.Skip(_shared);
         return set;
     }
 
@@ -973,17 +1016,17 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
             }
             else
             {
-                _counts[group] += AddAll(values);
+                AddAll(values);
             }
 
             return;
         }
 
-        _counts[group] += SetOf(group).AddMany(values);
+        _ = SetOf(group).AddMany(values);
     }
 
-    /// <summary>Adds <paramref name="values"/> to a slot of one group: as bits while they weigh less than the set would, to the set otherwise; those that were new.</summary>
-    private long AddAll(ReadOnlySpan<TValue> values)
+    /// <summary>Adds <paramref name="values"/> to a slot of one group: as bits while they weigh less than the set would, to the set otherwise.</summary>
+    private void AddAll(ReadOnlySpan<TValue> values)
     {
         DistinctValues<TValue> set = _set!;
         _read += values.Length;
@@ -992,11 +1035,12 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
             (long least, long most) = IntegerValues.Extremes(values);
             if (Covers(least, most))
             {
-                return _bits!.Add(0, values);
+                _ = _bits!.Add(0, values);
+                return;
             }
         }
 
-        return set.AddMany(values);
+        _ = set.AddMany(values);
     }
 
     /// <summary>
@@ -1045,8 +1089,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
     }
 
     /// <summary>
-    /// The values of a slot of one group held as bits made its set, taken past the query's budget where it does not hold
-    /// it: the lane then writes it to its scratch at the next batch.
+    /// The values of a slot of one group held as bits made its set.
     /// </summary>
     private void Unpack()
     {
@@ -1055,28 +1098,33 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
             return;
         }
 
+        // The room first: refused, the bits hold the values still.
+        _set!.Reserve((int)Math.Min(bits.Count, int.MaxValue / 4));
+        AddAll(bits);
         _bits = null;
+        bits.Release();
+    }
+
+    /// <summary>Adds the values <paramref name="bits"/> hold of one group to the set.</summary>
+    private void AddAll(DistinctBits bits)
+    {
         DistinctValues<TValue> set = _set!;
-        set.Reserve((int)Math.Min(bits.Count, int.MaxValue / 4), overdraw: true);
         long low = bits.Low;
         ReadOnlySpan<ulong> words = bits.Words;
         for (int w = 0; w < words.Length; w++)
         {
             for (ulong word = words[w]; word != 0; word &= word - 1)
             {
-                set.Add(IntegerValues.Of<TValue>(low + ((long)w << 6) + BitOperations.TrailingZeroCount(word)));
+                _ = set.Add(IntegerValues.Of<TValue>(low + ((long)w << 6) + BitOperations.TrailingZeroCount(word)));
             }
         }
-
-        bits.Release();
     }
 
     /// <summary>The set of a slot of one group let go, its slots given back, and a new one made.</summary>
     private void Renew()
     {
         _set!.Release();
-        _set = new DistinctValues<TValue>();
-        _set.Govern(_account);
+        _set = NewSet();
     }
 
     internal override void StepRows(in BatchInput input, ReadOnlySpan<int> groups)
@@ -1159,38 +1207,54 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         }
     }
 
+    internal override bool Grows => !_counted;
+
     internal override void MergeFrom(AggregateSlot other, ReadOnlySpan<int> from, ReadOnlySpan<int> into)
     {
-        // Every group of the other: its pairs in the order they lie, each to its group's target. Some
-        // of them, a part of a parallel merge: their chains alone.
+        // The values the groups hold already are not new to them: made again after it was refused room, a merge counts none twice.
         FixedDistinctSlot<TValue> source = (FixedDistinctSlot<TValue>)other;
-        bool whole = _sets is null && source._sets is null && from.Length == source._groups && Numbers.AreUpto(from);
-        if (_set is null && whole && _pairs.TryMergeLaid(source._pairs, into, numbers: default, _counts))
+        if (source._counted)
         {
+            for (int i = 0; i < from.Length; i++)
+            {
+                _counts[into[i]] += source._counts[from[i]];
+            }
+
             return;
         }
 
-        Settle();
-        source.Settle();
-        if (_set is not null)
+        if (_counted)
         {
-            if (source._bits is { Count: > 0 } theirs && (_bits is not null || _set.Count == 0))
+            // Of the groups alone: their values are counted a share at a time, by others.
+            return;
+        }
+
+        if (_share is { } share)
+        {
+            Span<TValue> some = stackalloc TValue[Gathering];
+            for (int i = 0; i < from.Length; i++)
             {
-                _read += source._read;
-                if (Covers(theirs.Least, theirs.Most))
+                for (long at = 0; at >= 0;)
                 {
-                    _counts[0] += _bits!.AddRow(theirs, 0, 0);
-                    return;
+                    int count = source.CopyShare(from[i], HashShare.All, ref at, some);
+                    share.Add(into[i], some[..count]);
                 }
             }
 
-            Unpack();
-            source.Unpack();
-            _counts[0] += _set.MergeAll(source._set!);
             return;
         }
 
-        if (whole)
+        if (_set is not null)
+        {
+            if (!from.IsEmpty)
+            {
+                MergeAll(source, from[0]);
+            }
+
+            return;
+        }
+
+        if (_sets is null && source._sets is null && source._set is null && from.Length == source._groups && Numbers.AreUpto(from))
         {
             _pairs.MergeAll(source._pairs, into, _counts);
             return;
@@ -1198,219 +1262,86 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
 
         for (int i = 0; i < from.Length; i++)
         {
-            _counts[into[i]] += MergeGroup(source, from[i], into[i]);
+            MergeGroup(source, from[i], into[i]);
         }
     }
 
-    /// <summary>
-    /// The values of group <paramref name="from"/> of <paramref name="source"/> added to group
-    /// <paramref name="into"/>, sets or pairs on either side; the values that were new. A set goes whole
-    /// to a group that holds none yet: a streaming group by's range followed into the one before it, let
-    /// go right after, whose sets would otherwise be built again value by value, every group of every
-    /// range but the first.
-    /// </summary>
-    private long MergeGroup(FixedDistinctSlot<TValue> source, int from, int into)
+    /// <summary>Adds the values of group <paramref name="from"/> of <paramref name="source"/> to those of a slot of one group.</summary>
+    private void MergeAll(FixedDistinctSlot<TValue> source, int from)
+    {
+        if (source._bits is { Count: > 0 } theirs && (_bits is not null || _set!.Count == 0))
+        {
+            _read += source._read;
+            if (Covers(theirs.Least, theirs.Most))
+            {
+                _ = _bits!.AddRow(theirs, 0, 0);
+                return;
+            }
+        }
+
+        if (source._bits is { } bits)
+        {
+            Unpack();
+            AddAll(bits);
+            return;
+        }
+
+        if (source._set is { } set)
+        {
+            Unpack();
+            _ = _set!.MergeAll(set);
+            return;
+        }
+
+        Span<TValue> some = stackalloc TValue[Gathering];
+        long at = 0;
+        while (at >= 0)
+        {
+            int count = source.CopyShare(from, HashShare.All, ref at, some);
+            AddAll(some[..count]);
+        }
+    }
+
+    /// <summary>Adds the values of group <paramref name="from"/> of <paramref name="source"/> to group <paramref name="into"/>.</summary>
+    private void MergeGroup(FixedDistinctSlot<TValue> source, int from, int into)
     {
         if (source._sets is { } sets)
         {
             if (from >= sets.Length || sets[from] is not { } values)
             {
-                return 0;
+                return;
             }
 
-            if (_sets is { } own && own[into] is null)
+            if (_sets is not null)
             {
-                sets[from] = null;
-                values.MoveTo(_account);
-                own[into] = values;
-                return values.Count;
+                _ = SetOf(into).MergeAll(values);
+                return;
             }
 
-            return _sets is not null ? SetOf(into).MergeAll(values) : values.AddTo(_pairs, into);
-        }
-
-        return _sets is not null ? source._pairs.AddTo(SetOf(into), from) : _pairs.MergeGroup(source._pairs, from, into);
-    }
-
-    internal override long Result(int group) => _pairs.Laid is null ? _counts[group] : throw PairedParts.Uncounted();
-
-    /// <inheritdoc/>
-    internal override void Settle() => _pairs.Settle(_counts);
-
-    /// <inheritdoc/>
-    public bool Laid => _pairs.Laid is not null;
-
-    /// <summary>The pairs held; none for a slot of sets by group, which merges in series, group by group, as a streaming group by's ranges follow one another.</summary>
-    public long Pairs => _set is { } set ? _bits?.Count ?? set.Count : (_sets is not null ? 0 : _pairs.Count);
-
-    public async Task MergeInPartsAsync(AggregateSlot[] slots, int[][] maps, int groups, int parts, Execution.Spread degree, QueryMemory? memory, CancellationToken cancellationToken)
-    {
-        if (_set is not null)
-        {
-            await MergeSetsInPartsAsync(slots, parts, degree, memory, cancellationToken).ConfigureAwait(false);
+            values.AddTo(_pairs, into, _counts);
             return;
         }
 
-        DistinctPairs<TValue>[] all = Array.ConvertAll(slots, static slot => ((FixedDistinctSlot<TValue>)slot)._pairs);
-        EnsureGroups(groups);
-        await PairedParts.CountAsync(all, null, 0, maps, groups, parts, degree, memory, _counts, cancellationToken).ConfigureAwait(false);
-        ReleasePairs(groups);
-    }
-
-    /// <summary>The pairs, counted: let go, their arrays given back, a table for <paramref name="groups"/> groups made.</summary>
-    private void ReleasePairs(int groups)
-    {
-        _pairs.Release();
-        _pairs = new DistinctPairs<TValue>();
-        _pairs.Govern(_account);
-        _pairs.EnsureGroups(groups);
-    }
-
-    /// <summary>
-    /// The values every lane's slot of one group holds as bits counted together, words a part, side by side; false, and the
-    /// bits made sets, when a lane holds a set, or when the lanes' values lie so far apart that the words between them
-    /// outnumber their own.
-    /// </summary>
-    private async Task<bool> MergeBitsAsync(AggregateSlot[] slots, int parts, Execution.Spread degree, CancellationToken cancellationToken)
-    {
-        FixedDistinctSlot<TValue>[] all = Array.ConvertAll(slots, static slot => (FixedDistinctSlot<TValue>)slot);
-        DistinctBits[] lanes = Array.ConvertAll(Array.FindAll(all, static lane => lane._bits is { Count: > 0 }), static lane => lane._bits!);
-        long least = long.MaxValue;
-        long most = long.MinValue;
-        long own = 0;
-        foreach (DistinctBits lane in lanes)
+        if (_sets is not null)
         {
-            least = Math.Min(least, lane.Least);
-            most = Math.Max(most, lane.Most);
-            own += lane.Stride;
-        }
-
-        long low = least & ~63L;
-        long words = lanes.Length == 0 ? 0 : ((most | 63) + 1 - low) >> 6;
-        if (words > 2 * own || Array.Exists(all, static lane => lane._bits is null && lane._set!.Count > 0))
-        {
-            await SideBySide.RunAsync(all.Length, p => all[p].Unpack(), degree, cancellationToken).ConfigureAwait(false);
-            return false;
-        }
-
-        long[] counts = new long[parts];
-        await SideBySide.RunAsync(
-            parts,
-            part =>
-            {
-                long first = words * part / parts;
-                Span<int> rows = stackalloc int[lanes.Length];
-                rows.Clear();
-                counts[part] = DistinctBits.CountOfAny(lanes, rows, low + (first << 6), (words * (part + 1) / parts) - first);
-            },
-            degree,
-            cancellationToken).ConfigureAwait(false);
-        long count = 0;
-        foreach (long part in counts)
-        {
-            count += part;
-        }
-
-        _counts[0] = count;
-        _bits?.Clear();
-        return true;
-    }
-
-    /// <summary>
-    /// The values of every lane's slot of one group made distinct by parts side by side, a part the
-    /// top bits of their hash: a run of homes, which a part's worker walks in every lane's slots, in
-    /// order, with nothing placed or cut before.
-    /// </summary>
-    private async Task MergeSetsInPartsAsync(AggregateSlot[] slots, int parts, Execution.Spread degree, QueryMemory? memory, CancellationToken cancellationToken)
-    {
-        if (await MergeBitsAsync(slots, parts, degree, cancellationToken).ConfigureAwait(false))
-        {
+            source._pairs.AddTo(SetOf(into), from);
             return;
         }
 
-        DistinctValues<TValue>[] all = new DistinctValues<TValue>[slots.Length];
-        bool zero = false;
-        long most = 0;
-        long sum = 0;
-        double universe = 0;
-        for (int p = 0; p < slots.Length; p++)
-        {
-            FixedDistinctSlot<TValue> lane = (FixedDistinctSlot<TValue>)slots[p];
-            all[p] = lane._set!;
-            zero |= all[p].HoldsZero;
-            most = Math.Max(most, all[p].Count);
-            sum += all[p].Count;
-            universe = Math.Max(universe, lane._universe);
-        }
-
-        // A part's table reserves its share of the values every lane's make together: a uniform
-        // column's, each value in a lane by chance, K (1 - Π (1 - c / K)) of the K the lanes' first rows
-        // foretold, all of them when none repeated; with none foretold, the lane that holds the most.
-        // Grown by doubling from that lane's share, the parts' tables took a seventh of the cycles of
-        // the distinct users of a scan of 20M visits at fourteen lanes.
-        double union = most;
-        if (double.IsPositiveInfinity(universe))
-        {
-            union = sum;
-        }
-        else if (universe > 0)
-        {
-            double none = 0;
-            foreach (DistinctValues<TValue> lane in all)
-            {
-                none += Math.Log(Math.Max(0, 1 - (lane.Count / universe)));
-            }
-
-            union = Math.Clamp(-universe * double.ExpM1(none), most, sum);
-        }
-
-        int bits = BitOperations.Log2((uint)parts);
-        int share = (int)Math.Min(union / parts, int.MaxValue / 4);
-        long[] counts = new long[parts];
-
-        // Each part's table made empty, governed, then given its share: made at its share, its first slots were the
-        // table's own, outside the account that would have given them back.
-        await PairedParts.InTurnAsync(
-            parts,
-            bytesOf: null,
-            (part, account) =>
-            {
-                DistinctValues<TValue> distinct = new DistinctValues<TValue>(skip: bits);
-                distinct.Govern(account);
-                try
-                {
-                    distinct.Reserve(share);
-                    foreach (DistinctValues<TValue> lane in all)
-                    {
-                        distinct.AddPart(lane, part, bits);
-                    }
-
-                    counts[part] = distinct.Count;
-                }
-                finally
-                {
-                    distinct.Release();
-                }
-            },
-            degree,
-            memory,
-            cancellationToken).ConfigureAwait(false);
-
-        // The value of zero bits, which no slot holds, once.
-        long count = zero ? 1 : 0;
-        foreach (long part in counts)
-        {
-            count += part;
-        }
-
-        _counts[0] = count;
-        Renew();
+        _pairs.MergeGroup(source._pairs, from, into, _counts);
     }
 
-    /// <summary>A count by group, in pairs; a streaming group by's sets by group never spill, its groups few.</summary>
-    internal override bool SpillsStates => _set is null && _sets is null;
+    internal override long Result(int group) => _counts[group] + Live(group);
 
-    /// <summary>The pairs forgotten in place, no spare arrays kept beside them as a streaming group by's keep does.</summary>
+    /// <summary>The values of a group its set holds, beside those counted.</summary>
+    private long Live(int group) =>
+        _set is { } set ? _bits?.Count ?? set.Count
+        : _sets is { } sets ? sets[group]?.Count ?? 0
+        : 0;
+
+    internal override bool SpillsStates => true;
+
+    /// <summary>The values forgotten in place: the blocks serve those to come.</summary>
     internal override void Clear()
     {
         if (_set is not null || _sets is not null)
@@ -1424,328 +1355,139 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
         _groups = 0;
     }
 
-    /// <summary>The counts of the groups, and their pairs, a new pair a row at most.</summary>
-    internal override long GrowthFor(int more) =>
-        _set is not null || _sets is not null ? 0 : TableGrowth.Of(_groups, more, _counts.Length, _counts.Length, sizeof(long)) + _pairs.GrowthFor(more, more);
-
-    /// <summary>
-    /// The counts of the new groups, and every pair of the other's: a group held here meets values of its
-    /// own there, and its pairs may all be new where its group is not.
-    /// </summary>
-    internal override long GrowthFor(AggregateSlot from, int groups)
+    /// <summary>Each group's values, their number first; or its count, once that is all there is.</summary>
+    internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer)
     {
-        FixedDistinctSlot<TValue> source = (FixedDistinctSlot<TValue>)from;
-        if (_sets is { } sets)
-        {
-            return source._sets is { } theirs ? Growth(sets, theirs) : 0;
-        }
-
-        if (_set is not null)
-        {
-            return 0;
-        }
-
-        long counts = TableGrowth.Of(_groups, groups, _counts.Length, _counts.Length, sizeof(long));
-        if (Laid && source.Laid)
-        {
-            // The slabs change hands.
-            return counts;
-        }
-
-        (long least, long most) = IntegerValues.Are<TValue>() ? source._pairs.Extremes() : (long.MaxValue, long.MinValue);
-        return counts + _pairs.GrowthFor(groups, (int)Math.Min(source.Pairs, int.MaxValue), least, most);
-    }
-
-    /// <summary>
-    /// What <paramref name="sets"/> take at most to be merged with <paramref name="theirs"/>, whichever groups the two share: a
-    /// set takes one of theirs at most, and one of a new group changes hands (<see cref="MergeGroup"/>). A stream's side with
-    /// the fewest sets holds its open groups alone.
-    /// </summary>
-    private static long Growth(DistinctValues<TValue>?[] sets, DistinctValues<TValue>?[] theirs)
-    {
-        long byOwn = 0;
-        foreach (DistinctValues<TValue>? set in sets)
-        {
-            long most = 0;
-            foreach (DistinctValues<TValue>? other in set is null ? [] : theirs)
-            {
-                most = other is null ? most : Math.Max(most, set!.GrowthFor(other));
-            }
-
-            byOwn += most;
-        }
-
-        long byTheirs = 0;
-        foreach (DistinctValues<TValue>? other in theirs)
-        {
-            long most = 0;
-            foreach (DistinctValues<TValue>? set in other is null ? [] : sets)
-            {
-                most = set is null ? most : Math.Max(most, set.GrowthFor(other!));
-            }
-
-            byTheirs += most;
-        }
-
-        return Math.Min(byOwn, byTheirs);
-    }
-
-    /// <summary>Each group's values, their number first.</summary>
-    internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer) => WriteStates(groups, buffer, PairPass.All, long.MaxValue);
-
-    internal override long PairBytes(int group) => _counts[group] * Unsafe.SizeOf<TValue>();
-
-    internal override void WriteStates(ReadOnlySpan<int> groups, SpillBuffer buffer, PairPass share, long most)
-    {
-        _pairs.Order();
         foreach (int group in groups)
         {
-            int at = buffer.Length;
-            buffer.Write(0);
-            PairPass of = PairBytes(group) > most ? share : PairPass.All;
-            if (of.Whole && share.Pass > 0)
+            if (_counted)
             {
+                buffer.Write(_counts[group]);
                 continue;
             }
 
-            buffer.Patch(at, _pairs.WriteGroup(group, buffer, of));
+            long at = 0;
+            WriteSome(group, buffer, HashShare.All, int.MaxValue, ref at);
         }
     }
+
+    internal override void WriteSome(int group, SpillBuffer buffer, HashShare share, int most, ref long cursor)
+    {
+        int head = buffer.Length;
+        buffer.Write(0);
+        int written = 0;
+        Span<TValue> some = stackalloc TValue[Gathering];
+        while (cursor >= 0 && (long)written * Unsafe.SizeOf<TValue>() < most)
+        {
+            int count = CopyShare(group, share, ref cursor, some);
+            MemoryMarshal.AsBytes(some[..count]).CopyTo(buffer.Take(count * Unsafe.SizeOf<TValue>()));
+            written += count;
+        }
+
+        buffer.Patch(head, written);
+    }
+
+    /// <summary>
+    /// Copies into <paramref name="into"/>, 64 values long at least, those of <paramref name="group"/> that
+    /// <paramref name="share"/> holds from where <paramref name="at"/> left them, 0 to begin and -1 once the last is copied.
+    /// </summary>
+    private int CopyShare(int group, HashShare share, ref long at, Span<TValue> into)
+    {
+        if (_bits is { } bits)
+        {
+            return bits.CopyShare(group, share, ref at, into);
+        }
+
+        if ((_set ?? _sets?[group]) is { } set)
+        {
+            return set.CopyShare(share, ref at, into);
+        }
+
+        if (_sets is null)
+        {
+            return _pairs.CopyShare(group, share, ref at, into);
+        }
+
+        at = -1;
+        return 0;
+    }
+
+    internal override long PairBytes(int group) => Result(group) * Unsafe.SizeOf<TValue>();
+
+    internal override long ValuesOf(int group) => Result(group);
 
     internal override void ReadStates(ref SpillReader reader, int count)
     {
         EnsureGroups(count);
+        scoped Span<TValue> some = stackalloc TValue[Gathering];
         for (int group = 0; group < count; group++)
         {
-            int values = reader.Read<int>();
-            for (int v = 0; v < values; v++)
+            if (_counted)
             {
-                Add(group, reader.Read<TValue>());
+                _counts[group] = reader.Read<long>();
+                continue;
+            }
+
+            for (int left = reader.Read<int>(); left > 0;)
+            {
+                int read = Math.Min(left, some.Length);
+                reader.Bytes(read * Unsafe.SizeOf<TValue>()).CopyTo(MemoryMarshal.AsBytes(some));
+                AddMany(group, some[..read]);
+                left -= read;
             }
         }
     }
 
-    internal override bool CountsPairs => _set is null && _sets is null;
+    internal override bool CountsPairs => !_counted;
 
-    internal override void ReadStates(ref SpillReader reader, int count, PairPass pass)
+    internal override void ShareFrom(int bits)
     {
-        if (pass.Whole)
-        {
-            ReadStates(ref reader, count);
-            return;
-        }
-
-        EnsureGroups(count);
-        for (int group = 0; group < count; group++)
-        {
-            int values = reader.Read<int>();
-            for (int v = 0; v < values; v++)
-            {
-                TValue value = reader.Read<TValue>();
-                if (pass.Keeps(PairPass.Of(value)))
-                {
-                    Add(group, value);
-                }
-            }
-        }
+        _shared = bits;
+        _set?.Skip(bits);
     }
 
     internal override void PassDone(bool last)
     {
-        if (last)
+        if (_counted)
         {
-            ReleasePairs(_groups);
             return;
         }
 
-        _pairs.Clear();
-    }
-
-    internal override bool SpillsAlone => _set is not null;
-
-    internal override bool Spilled => _runs is not null;
-
-    internal override long GrowthAhead(int rows) => _bits is null ? _set?.GrowthFor(rows) ?? 0 : 0;
-
-    /// <summary>
-    /// The slot's values written to the lane's file: the set's as a run, then the set let go, its slots given back, and a
-    /// new one started; those held as bits as one run after the other, through a set of a part of them that weighs no
-    /// more than the bits, as whole in one they would weigh many times what the budget refused.
-    /// </summary>
-    internal override async ValueTask SpillAsync(SpillScope scope, SpillBuffer buffer, CancellationToken cancellationToken)
-    {
-        if (_bits is not { } bits)
+        _share?.CountInto(_counts);
+        for (int group = 0; group < _groups; group++)
         {
-            await SpillAsync(_set!, scope, buffer, cancellationToken).ConfigureAwait(false);
-            Renew();
-            _judged = 0;
-            return;
+            _counts[group] += Live(group);
+            _sets?[group]?.Clear();
         }
 
-        // As many values as take half the bits' bytes at least: two hundred and fifty-six runs at most.
-        _bits = null;
-        int values = (int)Math.Clamp(bits.Footprint / (4 * Unsafe.SizeOf<TValue>()), LeastRun, int.MaxValue / 4);
-        DistinctValues<TValue> set = _set!;
-        set.Reserve((int)Math.Min(values, bits.Count), overdraw: true);
-        for (int w = 0; w < bits.Words.Length; w++)
-        {
-            for (ulong word = bits.Words[w]; word != 0; word &= word - 1)
-            {
-                if (set.Count == values)
-                {
-                    await SpillAsync(set, scope, buffer, cancellationToken).ConfigureAwait(false);
-                    set.Clear();
-                }
-
-                set.Add(IntegerValues.Of<TValue>(bits.Low + ((long)w << 6) + BitOperations.TrailingZeroCount(word)));
-            }
-        }
-
-        await SpillAsync(set, scope, buffer, cancellationToken).ConfigureAwait(false);
-        bits.Release();
-        Renew();
+        _set?.Clear();
+        _bits?.Clear();
         _judged = 0;
-    }
-
-    /// <summary>The least values of a run written from bits.</summary>
-    private const int LeastRun = 4_096;
-
-    /// <summary>
-    /// The values of <paramref name="set"/> written to the lane's file as a run, section after section, a section the values
-    /// whose hash has its top byte, walked in the order the set's slots hold them; no run for no value.
-    /// </summary>
-    private async ValueTask SpillAsync(DistinctValues<TValue> set, SpillScope scope, SpillBuffer buffer, CancellationToken cancellationToken)
-    {
-        if (set.Count == 0)
+        _pairs.Clear();
+        _pairs.EnsureGroups(_groups);
+        if (!last)
         {
             return;
         }
 
-        SpillFile file = _file ??= scope.NewFile();
-        Block<long> starts = Blocks.Rent<long>(SpillRun.Sections + 1);
-        Block<int> counts = Blocks.RentCleared<int>(SpillRun.Sections);
-        try
+        _counted = true;
+        _share?.Release();
+        _share = null;
+        _pairs.Release();
+        _set?.Release();
+        _bits?.Release();
+        _set = null;
+        _bits = null;
+        foreach (DistinctValues<TValue>? set in _sets ?? [])
         {
-            buffer.Clear();
-            for (int section = 0; section < SpillRun.Sections; section++)
-            {
-                starts[section] = file.Length + buffer.Length;
-                int at = -1;
-                while (at != DistinctValues<TValue>.PartDone)
-                {
-                    if (buffer.Full)
-                    {
-                        await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
-                        buffer.Clear();
-                    }
-
-                    int copied = set.CopyPart(section, SpillRun.SectionBits, ref at, MemoryMarshal.Cast<byte, TValue>(buffer.Room));
-                    buffer.Advance(copied * Unsafe.SizeOf<TValue>());
-                    counts[section] += copied;
-                }
-            }
-
-            starts[SpillRun.Sections] = file.Length + buffer.Length;
-            if (buffer.Length > 0)
-            {
-                await file.AppendAsync(buffer.Written, cancellationToken).ConfigureAwait(false);
-                buffer.Clear();
-            }
-
-            SpillRun run = new SpillRun(file, starts.AsSpan(0, SpillRun.Sections + 1), counts.AsSpan(0, SpillRun.Sections)) { Zero = set.HoldsZero };
-            (_runs ??= []).Add(run);
-            scope.Ran(run.Bytes);
-        }
-        finally
-        {
-            Blocks.Return(starts);
-            Blocks.Return(counts);
-        }
-    }
-
-    /// <summary>
-    /// The values every lane's runs hold, made distinct part by part (<see cref="ValueRuns"/>): the lanes' sets written as
-    /// runs too first, which gives their memory to the parts.
-    /// </summary>
-    internal override async Task MergeSpilledAsync(AggregateSlot[] lanes, SpillScope scope, Execution.Spread spread, QueryMemory memory, CancellationToken cancellationToken)
-    {
-        List<SpillRun> runs = [];
-        bool zero = false;
-        SpillBuffer page = SpillBuffer.Writing(memory);
-        try
-        {
-            foreach (AggregateSlot slot in lanes)
-            {
-                FixedDistinctSlot<TValue> lane = (FixedDistinctSlot<TValue>)slot;
-                await lane.SpillAsync(scope, page, cancellationToken).ConfigureAwait(false);
-
-                // What the lane reserved ahead to write its values goes back with them: it folds no more, and a few lanes'
-                // would outweigh a small budget before the first part asks for its own.
-                lane._account.GiveBackAhead();
-                foreach (SpillRun run in lane._runs ?? [])
-                {
-                    runs.Add(run);
-                    zero |= run.Zero;
-                }
-            }
-        }
-        finally
-        {
-            page.Release();
+            set?.Release();
         }
 
-        // The value of zero bits, which no section holds, once.
-        long count = await ValueRuns.CountAsync(
-            runs,
-            static (values, _) => DistinctValues<TValue>.FootprintOf((int)Math.Min(values, int.MaxValue / 4)),
-            (account, span, least, most) => new Read(account, span, memory.CanGrow(DistinctValues<TValue>.FootprintOf(most)) ? most : least),
-            spread,
-            memory,
-            cancellationToken).ConfigureAwait(false) + (zero ? 1 : 0);
-        foreach (AggregateSlot slot in lanes)
-        {
-            FixedDistinctSlot<TValue> lane = (FixedDistinctSlot<TValue>)slot;
-            lane._runs = null;
-            lane._counts[0] = 0;
-        }
-
-        _counts[0] = count;
-    }
-
-    /// <summary>The values of a stretch of hashes read back (<see cref="ValueRuns"/>), whose homes skip the bits the stretch shares.</summary>
-    private sealed class Read : ReadValues
-    {
-        private readonly DistinctValues<TValue> _values;
-
-        internal Read(TableArrays account, HashSpan span, int capacity)
-        {
-            _values = new DistinctValues<TValue>(skip: span.Shared);
-            _values.Govern(account);
-            _values.Reserve(capacity);
-        }
-
-        internal override long Count => _values.Count;
-
-        internal override int Add(ReadOnlySpan<byte> bytes, HashSpan span, bool others)
-        {
-            ReadOnlySpan<TValue> values = MemoryMarshal.Cast<byte, TValue>(bytes);
-            if (others)
-            {
-                _values.AddOf(values, span);
-            }
-            else
-            {
-                _ = _values.AddMany(values);
-            }
-
-            return values.Length * Unsafe.SizeOf<TValue>();
-        }
-
-        internal override void Release() => _values.Release();
+        _sets = null;
     }
 
     /// <summary>The (group, value) pairs, or the values of a slot of one group, or each group's set and those let go, and the counts.</summary>
-    internal override long Footprint => (_bits?.Footprint ?? 0) + (_set?.Footprint ?? (_sets is { } sets ? SetBytes(sets) : _pairs.Footprint)) + ((long)_counts.Length * sizeof(long));
+    internal override long Footprint => (_bits?.Footprint ?? 0) + (_share?.Footprint ?? 0) + (_set?.Footprint ?? (_sets is { } sets ? SetBytes(sets) : _pairs.Footprint)) + ((long)_counts.Length * sizeof(long));
 
     /// <summary>The bytes of the sets of <paramref name="sets"/> and of those let go, at their capacity.</summary>
     private long SetBytes(DistinctValues<TValue>?[] sets)
@@ -1791,7 +1533,7 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
                 }
             }
         }
-        else
+        else if (!_counted)
         {
             _pairs.Keep(groups);
         }
@@ -1853,11 +1595,15 @@ internal sealed class FixedDistinctSlot<TValue> : AggregateSlot<long>, IPairedSl
     {
         if (_set is not null)
         {
-            _counts[group] += AddAll(new ReadOnlySpan<TValue>(in value));
+            AddAll(new ReadOnlySpan<TValue>(in value));
         }
-        else if (_sets is not null ? SetOf(group).Add(value) : _pairs.Add(group, value))
+        else if (_sets is not null)
         {
-            _counts[group]++;
+            _ = SetOf(group).Add(value);
+        }
+        else
+        {
+            _pairs.AddMany(group, new ReadOnlySpan<TValue>(in value), _counts);
         }
     }
 }

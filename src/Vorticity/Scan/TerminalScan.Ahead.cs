@@ -2,12 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
-using Vorticity.Aggregating;
 using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Execution;
 using Vorticity.IO;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Serialization.Schemas;
 
 namespace Vorticity.Scanning;
@@ -23,9 +23,9 @@ internal sealed partial class TerminalScan
     /// A lane reads a split, waits for it, decodes it, then reads the next: a count of one lane had one read in flight
     /// whatever the source, and waited a round trip a chunk. Before its first split and at each one done, the lanes start the
     /// reads of the splits that come in reach, one of them walking for all: a split whose segments are all held or on their
-    /// way starts none. As many reads are held, past the splits done, as a pass's lanes keep in flight together, their bytes
-    /// reserved while the terminal runs (<see cref="ReadAheadPool.Reserve"/>): reads, not splits, eight splits of 8 192 rows
-    /// lying in one chunk of 65 536, which the first of them reads.
+    /// way starts none. As many reads are held, past the splits done, as a pass's lanes keep in flight together, or
+    /// as a share of the memory holds (<see cref="ReadAheadPool.Within"/>): reads, not splits, eight splits of 8 192 rows lying
+    /// in one chunk of 65 536, which the first of them reads.
     /// </para>
     /// <para>
     /// A count needs every split, and all in reach go at once. A terminal that may stop at any split, an any at its first row
@@ -34,20 +34,19 @@ internal sealed partial class TerminalScan
     /// </para>
     /// <para>
     /// A read ahead that fails is no failure of the terminal: the lanes then read what they lack themselves, and meet it
-    /// again if it lasts.
+    /// again if it lasts. One the memory has no room for halves how many are held from then on.
     /// </para>
     /// </remarks>
     private sealed class ReadsAhead : IDisposable
     {
         private readonly TerminalScan _scan;
-        private readonly ScanSegments _held;
+        private readonly Decodes _decodes;
         private readonly Block<RowRange> _splits;
         private readonly int _count;
-        private readonly int _most;
+        private int _most;
         private readonly bool _grows;
         private readonly BlockMask? _live;
         private readonly Indexes.VariantKeyReads? _keys;
-        private readonly QueryMemory.Reservation _reserved;
         private readonly CancellationTokenSource _ended;
 
         // One mark a split a lane has begun, whose segments the lane asks for itself.
@@ -65,46 +64,40 @@ internal sealed partial class TerminalScan
         private readonly Queue<int> _started = new Queue<int>();
 
         private ReadsAhead(
-            TerminalScan scan, ScanSegments held, Block<RowRange> splits, int count, int most, bool grows, BlockMask? live, Indexes.VariantKeyReads? keys,
-            QueryMemory.Reservation reserved, Block<int> begun, CancellationToken cancellationToken)
+            TerminalScan scan, Decodes decodes, Block<RowRange> splits, int count, int most, bool grows, BlockMask? live, Indexes.VariantKeyReads? keys,
+            Block<int> begun, CancellationToken cancellationToken)
         {
             _scan = scan;
-            _held = held;
+            _decodes = decodes;
             _splits = splits;
             _count = count;
             _most = most;
             _grows = grows;
             _live = live;
             _keys = keys;
-            _reserved = reserved;
             _begun = begun;
             _ended = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         }
 
         /// <summary>
-        /// Starts reading the first <paramref name="count"/> of <paramref name="splits"/>, cut by <paramref name="plan"/>, in
-        /// their order, into <paramref name="held"/>, a few more at each one done when it <paramref name="grows"/>; null over a
-        /// source that makes no round trip, when the first split asks for all the others do, or when the memory grants no two.
+        /// Starts reading the first <paramref name="count"/> of <paramref name="splits"/>, in their order, into the segments
+        /// <paramref name="decodes"/> holds, a few more at each one done when it <paramref name="grows"/>; null over a source
+        /// that makes no round trip, when the first split asks for all the others do, or when the memory holds no two.
         /// </summary>
         internal static async ValueTask<ReadsAhead?> StartAsync(
-            TerminalScan scan, ScanSegments held, SplitPlan plan, Block<RowRange> splits, int count, bool grows, BlockMask? live,
+            TerminalScan scan, Decodes decodes, Block<RowRange> splits, int count, bool grows, BlockMask? live,
             Indexes.VariantKeyReads? keys, CancellationToken cancellationToken)
         {
-            if (count < 2 || scan._file.Source.CostsNoRoundTrip || scan.LargestReadAhead(plan, splits, count, live, keys) is not (> 0 and var largest))
+            if (count < 2 || scan._file.Source.CostsNoRoundTrip
+                || scan.LargestReadAhead(decodes.Plan, splits, count, live, keys) is not (> 0 and var largest)
+                || ReadAheadPool.Within(decodes.Room.Work.Limit, largest, count) is not (> 0 and int most))
             {
                 return null;
             }
 
-            Block<int> begun = Blocks.Rent<int>(scan.Account, count);
+            Block<int> begun = Blocks.Rent<int>(count);
             begun.Clear();
-            QueryMemory.Reservation reserved = ReadAheadPool.Reserve(null, scan._file.Session, largest, count, out int most);
-            if (most == 0)
-            {
-                Blocks.Return(scan.Account, begun);
-                return null;
-            }
-
-            ReadsAhead ahead = new ReadsAhead(scan, held, splits, count, most, grows, live, keys, reserved, begun, cancellationToken);
+            ReadsAhead ahead = new ReadsAhead(scan, decodes, splits, count, most, grows, live, keys, begun, cancellationToken);
             try
             {
                 await ahead.WalkAsync().ConfigureAwait(false);
@@ -128,7 +121,10 @@ internal sealed partial class TerminalScan
             return WalkAsync();
         }
 
-        /// <summary>Calls off the reads of <paramref name="ahead"/>, null for none, once no lane runs, and waits for them.</summary>
+        /// <summary>
+        /// Calls off the reads of <paramref name="ahead"/>, null for none, once no lane but the caller's runs, and waits for them:
+        /// none starts after.
+        /// </summary>
         internal static async ValueTask EndAsync(ReadsAhead? ahead)
         {
             if (ahead is null)
@@ -156,17 +152,16 @@ internal sealed partial class TerminalScan
             }
 
             _ended.Dispose();
-            Blocks.Return(_scan.Account, _begun);
-            _reserved.Dispose();
+            Blocks.Return(_begun);
         }
 
         /// <summary>
-        /// Whether the next split is in reach once <paramref name="done"/> are done: fewer reads held past them than were
-        /// reserved, and no further than a terminal that may stop goes. The walking lane's to ask.
+        /// Whether the next split is in reach once <paramref name="done"/> are done: fewer reads held past them than may be, and
+        /// no further than a terminal that may stop goes; none once someone lacks room. The walking lane's to ask.
         /// </summary>
         private bool InReach(int done)
         {
-            if (_next >= _count || (_grows && _next >= (done == 0 ? 0L : (long)done + ReadAheadPool.Reached(int.MaxValue, done - 1))))
+            if (_next >= _count || _decodes.IsNarrow || _ended.IsCancellationRequested || (_grows && _next >= (done == 0 ? 0L : (long)done + ReadAheadPool.Reached(int.MaxValue, done - 1))))
             {
                 return false;
             }
@@ -176,7 +171,7 @@ internal sealed partial class TerminalScan
                 _started.Dequeue();
             }
 
-            return _started.Count < _most;
+            return _started.Count < Volatile.Read(ref _most);
         }
 
         /// <summary>
@@ -207,7 +202,7 @@ internal sealed partial class TerminalScan
                         long batch = Lane.FirstBatch(_next);
                         _scan.Register(read.Requests, _splits[_next]);
                         VortexFile.FillFromTail(_scan._file.Segments, read.Requests);
-                        _held.Claim(read.Requests, batch, null, default, default, out long claimed);
+                        _decodes.Held.Claim(read.Requests, batch, null, default, default, out long claimed);
                         if (claimed == 0)
                         {
                             read.Requests.Release();
@@ -240,7 +235,7 @@ internal sealed partial class TerminalScan
                 }
             }
 
-            Read made = new Read(_scan.Account);
+            Read made = new Read(_decodes.Room.Ahead);
             _reads.Add(made);
             _scan.Describe(made.Requests, _live, _keys);
             return made;
@@ -251,12 +246,18 @@ internal sealed partial class TerminalScan
         {
             try
             {
-                await _held.ReadOwnAsync(read.Requests, batch, _scan._file.Segments, read.Own, _scan._metrics, _ended.Token).ConfigureAwait(false);
+                await _decodes.Held.ReadOwnAsync(read.Requests, batch, _scan._file.Segments, read.Own, _scan._metrics, _ended.Token).ConfigureAwait(false);
+            }
+            catch (VortexMemoryException refused) when (refused.Asked > 0)
+            {
+                // The lanes that wait for what it claimed read it in the room they have, and fewer are read ahead of them.
+                _decodes.Held.Withdraw(batch);
+                Volatile.Write(ref _most, Volatile.Read(ref _most) / 2);
             }
             catch (Exception failure)
             {
                 // The lanes that wait for what it claimed read it themselves.
-                _held.Abandon(batch);
+                _decodes.Held.Abandon(batch);
                 if (!_ended.IsCancellationRequested)
                 {
                     VortexTelemetry.LetGo(failure, "scan.read_ahead");
@@ -304,7 +305,7 @@ internal sealed partial class TerminalScan
     /// </remarks>
     private long LargestReadAhead(SplitPlan plan, Block<RowRange> splits, int count, BlockMask? live, Indexes.VariantKeyReads? keys)
     {
-        using LentContext lent = new LentContext(Rent(live));
+        using LentContext lent = new LentContext(Rent(live, MemoryAccount.Kept));
         SegmentRequestSet requests = lent.Context.Segments;
         (requests.VariantKeys, requests.ZoneKeys, requests.Granules) = (keys, null, null);
         long largest = Largest(requests, plan, splits, count);

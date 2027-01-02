@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Execution;
+using Vorticity.Paging;
 using Vorticity.RowEncoding;
 using Vorticity.Scanning;
 using Vorticity.Writing;
@@ -100,10 +101,18 @@ internal sealed class KeyOrderedMerge : IMergedRuns
     }
 
     /// <summary>
-    /// Whom the windows of the merge's runs are counted for: the question's account, or a budget's for a job, the merge
-    /// giving them back as it ends.
+    /// What the windows of the merge's runs are counted in, which refuses none: the merge gives them back as it ends.
     /// </summary>
     internal required Vorticity.Buffers.MemoryAccount Account { get; init; }
+
+    /// <summary>The work of the question or the job the merge is a part of; null for a merge of neither.</summary>
+    internal Work? Work { get; init; }
+
+    /// <summary>What the merge's caller gives back when an input lacks room for its next batch (<see cref="BatchHandover.MakeRoom"/>); null for nothing.</summary>
+    internal Func<int, ValueTask<bool>>? MakeRoom { get; init; }
+
+    /// <summary>Whether an input takes the room for its next batch whether there is any or not (<see cref="BatchHandover.GoesPast"/>).</summary>
+    internal bool GoesPast { get; init; }
 
     /// <summary>
     /// Where an input is opened from: a compaction's copies in its scratch (<see cref="JobMemory.RentAsync"/>); null for the
@@ -242,23 +251,15 @@ internal sealed class KeyOrderedMerge : IMergedRuns
             MergeObject next = _objects.Current;
             await NextObjectAsync().ConfigureAwait(false);
 
-            // Inputs done still wait for their windows, which a writer reads: the caller has its writers let go of them when
-            // the input to open does not hold beside them, and they go first.
-            if (_ending.Count > 0 && LetGo is { } letGo)
-            {
-                await letGo(next.Entry).ConfigureAwait(false);
-                await GiveBackCopiedAsync().ConfigureAwait(false);
-            }
-
             try
             {
                 await OpenAsync(next).ConfigureAwait(false);
             }
-            catch (ReserveExhaustedException stop)
+            catch (VortexMemoryException)
             {
                 // The object that would not hold beside the inputs open: its rows lie at or past its bound, which says
                 // whether the merge ends on a whole key (Stopped).
-                stop.Opening = next.Bound;
+                _opening = next.Bound;
                 throw;
             }
         }
@@ -335,8 +336,11 @@ internal sealed class KeyOrderedMerge : IMergedRuns
     // The input that is taking its next batch, in a step: null outside one.
     private MergeInput? _advancing;
 
+    // The bound of the object that could not be opened for want of room; null for none.
+    private ReadOnlyMemory<byte>? _opening;
+
     /// <inheritdoc/>
-    public StopVerdict Stopped(ReserveExhaustedException stop, KeyTest below)
+    public StopVerdict Stopped(KeyTest below)
     {
         if (_disposed)
         {
@@ -345,7 +349,7 @@ internal sealed class KeyOrderedMerge : IMergedRuns
 
         // An object being opened holds its rows at or past its bound, which may be a leading part of a key: one at or
         // below the last key given says nothing of its first row.
-        if (stop.Opening is { } bound)
+        if (_opening is { } bound)
         {
             return !below(bound.Span)
                 ? StopVerdict.Not("the object being opened may hold the key the last run ended on")
@@ -738,21 +742,6 @@ internal sealed class KeyOrderedMerge : IMergedRuns
     }
 
     /// <summary>
-    /// What the merge calls before it opens the object of an entry while inputs it is done with still wait for their
-    /// windows to come back, runs noted on them not copied yet: the caller, which drives the writers, has them copy the
-    /// runs they keep when the object would not hold beside those inputs, and the merge gives the windows back and lets
-    /// the inputs go before it opens the object. Null for a merge whose caller does not drive the writers, a slice merged
-    /// ahead.
-    /// </summary>
-    /// <remarks>
-    /// Objects that follow one another along the keys, a level's or those one merge wrote, are open one at a time, and a
-    /// job counts them so (<see cref="DatasetCompactor.Peak"/>). An input done went only once the writers had copied its
-    /// last runs, a few blocks later, and the next one opened beside it meanwhile: two objects of a run held at once what
-    /// the job counted one to hold.
-    /// </remarks>
-    internal Func<ObjectEntry, ValueTask>? LetGo { get; init; }
-
-    /// <summary>
     /// The input holding the smallest key, and how many of its rows go before any other's: none when the next object to open
     /// may hold a key at or below it, which is then opened first (<see cref="MayHoldNext"/>).
     /// </summary>
@@ -944,7 +933,7 @@ internal sealed class KeyOrderedMerge : IMergedRuns
             Object = entry.Key;
             Rank = rank;
             FirstRow = firstRow;
-            Handover = merge.Ledger is null ? null : new BatchHandover(Prepare) { Ahead = merge.Ahead };
+            Handover = merge.Ledger is null ? null : new BatchHandover(Prepare) { Ahead = merge.Ahead, MakeRoom = merge.MakeRoom, GoesPast = merge.GoesPast };
         }
 
         /// <summary>What its scan hands its batches over through, under a ledger; null otherwise.</summary>

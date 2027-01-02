@@ -57,7 +57,10 @@ public sealed partial class DatasetGranuleReadsTests
                 List<Row> read = await dataset.Scan<Row>().Where(r => r.Sequence.In(sought)).ToRecordsAsync(Ct).ToListAsync(Ct);
                 long both = store.BytesRead;
                 store.Reset();
-                Assert.Equal(sought.Length, await dataset.Scan<Row>().Where(r => r.Sequence.In(sought) & (r.Sequence >= 0)).Select(r => r.Sequence).ToValuesAsync(Ct).CountAsync(Ct));
+
+                // The same rows by another filter, which finds none of the pages the first left: the object's summary does not prove
+                // that no sequence is zero.
+                Assert.Equal(sought.Length, await dataset.Scan<Row>().Where(r => r.Sequence.In(sought) & (r.Sequence > 0)).Select(r => r.Sequence).ToValuesAsync(Ct).CountAsync(Ct));
                 long first = store.BytesRead;
                 Console.WriteLine($"TWO PASSES {sought.Length}: {both} bytes, the first pass alone {first}");
                 Assert.Equal(rows.Where(r => asked.Contains(r.Sequence)), read.OrderBy(static r => r.Sequence));

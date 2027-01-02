@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 
 namespace Vorticity.Aggregating;
 
@@ -52,12 +53,6 @@ internal struct WideKeyTable<TValue>
     /// </summary>
     private const int MostFull = 4;
 
-    /// <summary>
-    /// The tenths of its slots a table its budget cannot double holds at most: six, as a table whose slots
-    /// hold their keys. A key past its home slot costs its row the search; a spill costs far more.
-    /// </summary>
-    private const int MostFullPressed = 6;
-
     private const int WidthShift = 3;
 
     // The slots, from the first word of a line of 64 bytes of their store, as KeyTable lays them.
@@ -72,15 +67,13 @@ internal struct WideKeyTable<TValue>
     private int _count;
     private int _growAt;
 
-    // Whether the table grows at six tenths, its budget unable to double it (Squeeze), until it grows.
-    private bool _squeezed;
     private readonly TableArrays? _account;
 
     public WideKeyTable()
     {
     }
 
-    /// <summary>A table that rents its blocks under a query's account and gives them back as it grows: a sub-table of the core.</summary>
+    /// <summary>A table that rents its blocks under a query's account and gives them back as it grows.</summary>
     internal WideKeyTable(TableArrays account)
         : this() => _account = account;
 
@@ -104,59 +97,6 @@ internal struct WideKeyTable<TValue>
     internal readonly long Footprint =>
         ((long)_store.Length * sizeof(ulong)) + ((long)_chains.Length * sizeof(int)) + ((long)_overflow.Length * Unsafe.SizeOf<Entry>());
 
-    /// <summary>The bytes of a table reserved for <paramref name="keys"/> keys: its slots four tenths full, and their chains' heads.</summary>
-    internal static long BytesFor(int keys)
-    {
-        long slots = ((10L * keys) / MostFull) + 1;
-        return ((slots + (GroupRecords.Line / sizeof(ulong))) * sizeof(ulong)) + (((slots >> WidthShift) + 1) * sizeof(int));
-    }
-
-    /// <summary>
-    /// The bytes the table would take more were <paramref name="more"/> new keys to come: past four tenths
-    /// full it doubles, its store and its chains twice what they hold. Its chains may make it grow sooner,
-    /// unless it is squeezed (<see cref="Squeeze"/>).
-    /// </summary>
-    internal readonly long GrowthFor(int more)
-    {
-        long fills = _overflowed > 0 && !_squeezed ? Math.Min(_growAt, 3L * _length / 10) : _growAt;
-        if (_count + (long)more <= fills)
-        {
-            return 0;
-        }
-
-        long bytes = Math.Max(2 * Footprint, (long)FirstSlots * Unsafe.SizeOf<Slot>());
-        for (long fill = Math.Max(1, MostFull * (long)_length / 10) * 2; _count + (long)more > fill; fill *= 2)
-        {
-            bytes *= 2;
-        }
-
-        return bytes;
-    }
-
-    /// <summary>
-    /// Room for <paramref name="more"/> new keys without growing, the table filling up to six tenths
-    /// (<see cref="MostFullPressed"/>) and its chains no longer making it grow until it does: for a table
-    /// the budget cannot double. Whether it has that room; squeezed or not, it holds every key it held.
-    /// </summary>
-    /// <remarks>
-    /// The lanes that retire merge into one table sized for the groups their first rows foretold
-    /// (<see cref="LaneRetirement"/>). Over 50 000 short texts, the shared table sat at its four tenths, a
-    /// lane brought it a few hundred keys and a thousand for its sketch's error, and the doubling that
-    /// asked for did not fit: the shared table went to the scratch, five times over 14 lanes under four
-    /// times what one holds, where the same lanes over bytes wrote nothing.
-    /// </remarks>
-    internal bool Squeeze(int more)
-    {
-        long most = MostFullPressed * (long)_length / 10;
-        if (_length == 0 || _count + (long)more > most)
-        {
-            return false;
-        }
-
-        _growAt = (int)Math.Max(_growAt, most);
-        _squeezed = true;
-        return true;
-    }
 
     /// <summary>
     /// The group of <paramref name="key"/>, the groups' keys in <paramref name="keys"/>; when the key is new,
@@ -355,33 +295,48 @@ internal struct WideKeyTable<TValue>
         }
     }
 
-    /// <summary>
-    /// Forgets every key, keeping the slots and the seed, with room for <paramref name="room"/> keys: a
-    /// table about to take as many keys as it held, beside those kept, doubles now, empty, rather than in
-    /// the middle of its next batch with every key placed again.
-    /// </summary>
-    /// <remarks>
-    /// A streaming key keeps its open groups at each batch closed (<see cref="FixedKeys{TValue}.Carry"/>):
-    /// a day's few names, then the next batch's. Batches of 164 names, five kept, passed the growth point
-    /// of 277 slots in the second batch, past the first read: an allocation once the stream was warm.
-    /// </remarks>
-    internal void Clear(int room)
+    /// <summary>Forgets every key, in the blocks it holds: a table cleared to take some of them back (<see cref="Put"/>).</summary>
+    internal void Clear()
     {
         _store.Clear();
         _chains.Clear();
         _overflowed = 0;
         _count = 0;
-        _growAt = (int)(MostFull * (long)_length / 10);
-        _squeezed = false;
-        if (_length > 0 && room > _growAt)
+    }
+
+    /// <summary>
+    /// Puts back <paramref name="key"/>, one of those a table held before it was cleared, as group <paramref name="group"/>: in
+    /// the room they had, which some of them never outgrow.
+    /// </summary>
+    internal void Put(TValue key, int group)
+    {
+        Place(HashOf(key, _seed), group + 1);
+        _count++;
+    }
+
+    /// <summary>Makes room for <paramref name="keys"/> keys, if there is memory for it now; the table grows later otherwise, as they come.</summary>
+    internal void TryReserve(int keys)
+    {
+        if (_length > 0 && keys > _growAt)
         {
             int length = _length;
-            while ((int)(MostFull * (long)length / 10) < room)
+            while ((int)(MostFull * (long)length / 10) < keys)
             {
                 length = KeyTable<TValue>.PrimeAtLeast(GroupKeys.Doubled(length));
             }
 
-            Resize(length);
+            // The slots and the chains' heads; the links, of the few keys whose line is full, may still be refused.
+            if (Arrays.TryAhead(Blocks.BytesFor<Slot>(length) + Blocks.BytesFor<int>((length >> WidthShift) + 1)))
+            {
+                try
+                {
+                    Resize(length);
+                }
+                catch (NoRoomException)
+                {
+                    Arrays.AsksNothing();
+                }
+            }
         }
     }
 
@@ -400,7 +355,6 @@ internal struct WideKeyTable<TValue>
         _overflowed = 0;
         _count = 0;
         _growAt = 0;
-        _squeezed = false;
     }
 
     /// <summary>A key whose home is taken: the rest of the home's line, then the line's chain.</summary>
@@ -463,8 +417,8 @@ internal struct WideKeyTable<TValue>
         }
 
         // A new key past a full line: the table grows if it is full, or if its chains hold one key in
-        // eight while it is past three tenths full and not squeezed, or takes a seed if the chain is long.
-        if (_count >= _growAt || (!_squeezed && 8L * _overflowed > _count && 10L * _count > 3L * slots.Length))
+        // eight while it is past three tenths full, or takes a seed if the chain is long.
+        if (_count >= _growAt || (8L * _overflowed > _count && 10L * _count > 3L * slots.Length))
         {
             Resize(KeyTable<TValue>.PrimeAtLeast(GroupKeys.Doubled(slots.Length)));
             return Search(key, hash, next, keys);
@@ -482,31 +436,8 @@ internal struct WideKeyTable<TValue>
         return next;
     }
 
-    /// <summary>
-    /// The table under <paramref name="seed"/>: every key hashed again from the groups' keys, then placed
-    /// again. Internal for the tests, which force a seed.
-    /// </summary>
-    internal void Reseed(ulong seed, ReadOnlySpan<TValue> keys)
-    {
-        _seed = seed;
-        Span<Slot> slots = Slots;
-        for (int i = 0; i < slots.Length; i++)
-        {
-            ref Slot slot = ref slots[i];
-            if (slot.Group != 0)
-            {
-                slot.Hash = HashOf(keys[slot.Group - 1], seed);
-            }
-        }
-
-        for (int i = 0; i < _overflowed; i++)
-        {
-            ref Entry entry = ref _overflow[i];
-            entry.Hash = HashOf(keys[entry.Group - 1], seed);
-        }
-
-        Resize(Math.Max(_length, FirstSlots));
-    }
+    /// <summary>Hashes every key again under <paramref name="seed"/>, which has the hash of a word on none of them known. Refused room, the table is as it was.</summary>
+    internal void Reseed(ulong seed, ReadOnlySpan<TValue> keys) => Resize(Math.Max(_length, FirstSlots), seed, keys);
 
     /// <summary>
     /// The 32 bits a key is homed by and its slot keeps: as <see cref="KeyTable{TValue}"/> homes a key wider
@@ -539,48 +470,82 @@ internal struct WideKeyTable<TValue>
         return (uint)(folded ^ (folded >> 32));
     }
 
-    /// <summary>Places every slot again in <paramref name="length"/> slots, a prime, by the hash each keeps.</summary>
-    private void Resize(int length)
-    {
-        Block<ulong> oldStore = _store;
-        Span<Slot> old = Slots;
-        Block<int> chains = _chains;
-        Block<Entry> overflow = _overflow;
-        int overflowed = _overflowed;
+    /// <summary>The slots at <paramref name="length"/>, a prime, every key placed again by the hash it keeps. Refused room, the table is as it was.</summary>
+    private void Resize(int length) => Resize(length, _seed, default);
 
+    /// <summary><see cref="Resize(int)"/>, each key hashed again under <paramref name="seed"/> when their <paramref name="keys"/> are given.</summary>
+    private void Resize(int length, ulong seed, ReadOnlySpan<TValue> keys)
+    {
+        WideKeyTable<TValue> before = this;
+        bool moved = false;
+        try
+        {
+            Move(length, seed, keys, in before);
+            moved = true;
+        }
+        finally
+        {
+            if (moved)
+            {
+                // Links placed again in a block of their own; with none, the one there was, which the next chains fill.
+                before.GiveBut(in this, before._overflowed == 0);
+            }
+            else
+            {
+                before._overflow = before._overflowed == 0 ? _overflow : before._overflow;
+                GiveBut(in before, before._overflowed == 0);
+                this = before;
+            }
+        }
+    }
+
+    /// <summary>Gives back the blocks that are not <paramref name="other"/>'s; the links' as well, unless <paramref name="shared"/>.</summary>
+    private readonly void GiveBut(in WideKeyTable<TValue> other, bool shared)
+    {
+        TableArrays arrays = Arrays;
+        if (!_store.SameBytes(other._store))
+        {
+            arrays.Return(_store);
+        }
+
+        if (!_chains.SameBytes(other._chains))
+        {
+            arrays.Return(_chains);
+        }
+
+        if (!shared && !_overflow.SameBytes(other._overflow))
+        {
+            arrays.Return(_overflow);
+        }
+    }
+
+    private void Move(int length, ulong seed, ReadOnlySpan<TValue> keys, in WideKeyTable<TValue> from)
+    {
         // The store a line longer than the slots, which start at its first line.
         _store = NewArray<ulong>(checked(length + (GroupRecords.Line / sizeof(ulong)) - 1));
         _base = KeyTable<TValue>.LineStart(_store);
         _length = length;
         _chains = NewArray<int>((length >> WidthShift) + 1);
+        if (from._overflowed > 0)
+        {
+            _overflow = NewArray<Entry>(from._overflowed);
+        }
 
-        // Links to place again in an array of their own; none, the array kept, which the next chains
-        // reuse: a cleared table's, else a doubling empty grew it again past the first read.
-        bool kept = overflowed == 0;
-        _overflow = kept ? overflow : NewArray<Entry>(overflowed);
         _overflowed = 0;
         _multiplier = (ulong.MaxValue / (uint)length) + 1;
         _growAt = (int)(MostFull * (long)length / 10);
-        _squeezed = false;
-        foreach (Slot slot in old)
+        _seed = seed;
+        foreach (Slot slot in from.Slots)
         {
             if (slot.Group != 0)
             {
-                Place(slot.Hash, slot.Group);
+                Place(keys.IsEmpty ? slot.Hash : HashOf(keys[slot.Group - 1], seed), slot.Group);
             }
         }
 
-        for (int i = 0; i < overflowed; i++)
+        foreach (Entry link in from._overflow.AsSpan(0, from._overflowed))
         {
-            Place(overflow[i].Hash, overflow[i].Group);
-        }
-
-        TableArrays arrays = Arrays;
-        arrays.Return(oldStore);
-        arrays.Return(chains);
-        if (!kept)
-        {
-            arrays.Return(overflow);
+            Place(keys.IsEmpty ? link.Hash : HashOf(keys[link.Group - 1], seed), link.Group);
         }
     }
 

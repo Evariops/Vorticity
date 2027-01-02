@@ -85,14 +85,16 @@ public sealed partial class LevelZeroMemoTests
     }
 
     /// <summary>
-    /// A budget too small for a copy: the memory asked before one is made, as large as the object, is refused, so each
-    /// question parses the object as it lies, no copy made, and answers alike.
+    /// No room for a copy, half of the memory being held for good: what is asked for before one is made, as large as the
+    /// object, is refused, so each question parses the object as it lies, no copy made, and answers alike.
     /// </summary>
     [Fact]
     public async Task ACopyTheBudgetRefusesIsNeverMade()
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
-        await using VortexSession session = VortexSession.Create(static options => options.MemoryBudget = new QueryMemoryBudget(1_024));
+        QueryMemoryBudget budget = Budgets.Of(4L << 20);
+        await using VortexSession session = VortexSession.Create(options => options.MemoryBudget = budget);
+        using IDisposable pressure = Budgets.Press(budget, 2L << 20);
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Doc.Schema, new DatasetOptions { Layout = new DatasetLayout { SortKey = [LayoutValue.Column(nameof(Doc.Id))] }, Session = session }, Ct);
         List<Doc> rows = await AppendAsync(dataset);
 

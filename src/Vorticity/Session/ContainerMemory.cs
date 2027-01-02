@@ -25,7 +25,7 @@ namespace Vorticity;
 /// </remarks>
 /// <remarks>
 /// Read once when the process's budget is made, then again by its slow timer (<see cref="QueryMemoryBudget"/>), never on
-/// a thread that reserves: a read of three small files costs microseconds, which a reservation for each block a scan
+/// a thread that takes memory: a read of three small files costs microseconds, which counting each block a scan
 /// reads would pay.
 /// </remarks>
 /// <param name="Limit">The container's limit in bytes.</param>
@@ -49,8 +49,8 @@ internal sealed record ContainerMemory(long Limit, long WorkingSet)
             return null;
         }
 
-        string? cgroups = ReadText("/proc/self/cgroup");
-        return Read(V2, CgroupPath(cgroups, v2: true)) ?? Read(V1, CgroupPath(cgroups, v2: false));
+        string? cgroups = Cgroup.ReadText(Cgroup.OfProcess);
+        return Read(V2, Cgroup.PathOf(cgroups, controller: null)) ?? Read(V1, Cgroup.PathOf(cgroups, "memory"));
     }
 
     /// <summary>
@@ -65,21 +65,13 @@ internal sealed record ContainerMemory(long Limit, long WorkingSet)
         {
             long? limit = null;
             string? bound = null;
-            string directory = Path.Join(files.Root, path.TrimStart('/'));
-            while (true)
+            foreach (string directory in Cgroup.Upwards(files.Root, path))
             {
-                if (ReadText(Path.Join(directory, files.Limit)) is { } text && Bytes(text) is long found && (limit is null || found < limit))
+                if (Cgroup.ReadText(Path.Join(directory, files.Limit)) is { } text && Bytes(text) is long found && (limit is null || found < limit))
                 {
                     limit = found;
                     bound = directory;
                 }
-
-                if (directory.Length <= files.Root.Length || Path.GetDirectoryName(directory) is not { } parent || parent.Length < files.Root.Length)
-                {
-                    break;
-                }
-
-                directory = parent;
             }
 
             if (limit is not long held || bound is null)
@@ -87,58 +79,8 @@ internal sealed record ContainerMemory(long Limit, long WorkingSet)
                 return null;
             }
 
-            long usage = (ReadText(Path.Join(bound, files.Usage)) is { } used ? Bytes(used) : null) ?? 0;
-            return new ContainerMemory(held, WorkingSetOf(usage, ReadText(Path.Join(bound, files.Stat)) ?? string.Empty, files));
-        }
-        catch (IOException)
-        {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// The process's cgroup in <paramref name="cgroups"/>, its <c>/proc/self/cgroup</c>: the unified hierarchy's
-    /// (<c>0::/path</c>) for v2, the memory controller's for v1; the root when the file says none, as in a namespace of
-    /// cgroups, whose root is the container's own.
-    /// </summary>
-    internal static string CgroupPath(string? cgroups, bool v2)
-    {
-        foreach (ReadOnlySpan<char> line in (cgroups ?? string.Empty).AsSpan().EnumerateLines())
-        {
-            int first = line.IndexOf(':');
-            int second = first < 0 ? -1 : line[(first + 1)..].IndexOf(':');
-            if (second < 0)
-            {
-                continue;
-            }
-
-            ReadOnlySpan<char> controllers = line.Slice(first + 1, second);
-            ReadOnlySpan<char> path = line[(first + second + 2)..];
-            bool memory = false;
-            foreach (Range controller in controllers.Split(','))
-            {
-                memory |= controllers[controller].SequenceEqual("memory");
-            }
-
-            if (v2 ? line[..first].SequenceEqual("0") && controllers.IsEmpty : memory)
-            {
-                return path.ToString();
-            }
-        }
-
-        return "/";
-    }
-
-    /// <summary>The text of a file of the kernel's; null when it is not there or not readable.</summary>
-    private static string? ReadText(string path)
-    {
-        try
-        {
-            return System.IO.File.ReadAllText(path);
+            long usage = (Cgroup.ReadText(Path.Join(bound, files.Usage)) is { } used ? Bytes(used) : null) ?? 0;
+            return new ContainerMemory(held, WorkingSetOf(usage, Cgroup.ReadText(Path.Join(bound, files.Stat)) ?? string.Empty, files));
         }
         catch (IOException)
         {

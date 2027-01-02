@@ -195,6 +195,12 @@ internal sealed class ScanContext : IDisposable
     /// <exception cref="InvalidOperationException">The context was built detached from a file.</exception>
     public VortexFile File => _file ?? ThrowDetached();
 
+    /// <summary>
+    /// The cache that keeps the texts decompressed of the file's segments (<see cref="VortexFile.Texts"/>), for an arena that can
+    /// hold what it is lent; null when there is none.
+    /// </summary>
+    internal SegmentCache? Texts => _file?.Texts is { } texts && Canonical.Holds ? texts : null;
+
     /// <summary>Read-time policy for this scan.</summary>
     public VortexReadOptions Options { get; private set; }
 
@@ -600,68 +606,20 @@ internal sealed class ScanContext : IDisposable
     }
 
     /// <summary>
-    /// What the scan's consumer reserves its memory in before the scan takes it (<see cref="MemoryReserve"/>), a
-    /// compaction's input; null for a scan that reserves nothing. Behind the pushed holder, as <see cref="TakenVariants"/>.
+    /// Gives back the blocks the context keeps from one batch to the next, once that batch is reset: those of its arena, of the
+    /// blobs it remembers parsed and of its slices, which the next batch takes anew. What its lane does before it waits for
+    /// memory, holding nothing.
     /// </summary>
-    internal MemoryReserve? Reserve
+    internal void LetKeptGo()
     {
-        get => _pushed?.Reserve;
-        set
+        _batchCanonical.Reset();
+        if (_memory is { } memory)
         {
-            if (value is not null || _pushed is not null)
-            {
-                (_pushed ??= new Pushed()).Reserve = value;
-            }
+            memory.Blobs?.Forget();
+            memory.Slice?.Reset();
+            memory.Slicing = false;
+            memory.SliceBuilding = null;
         }
-    }
-
-    /// <summary>
-    /// Reserves <paramref name="bytes"/> for what the decode under way is about to hold past its batch, a child it decodes
-    /// whole, at the size its header says: nothing for a scan that reserves nothing. Never waits: a reserve that does not
-    /// hold them stops the decode, which the split's loop runs again once they are reserved
-    /// (<see cref="VortexMemoryException.ShortOfRoom"/>), before a byte of the child was decoded.
-    /// </summary>
-    /// <exception cref="VortexMemoryException">The reserve does not hold them now.</exception>
-    internal void RaiseFor(long bytes)
-    {
-        if (bytes <= 0 || _pushed is not { Reserve: { } reserve } pushed)
-        {
-            return;
-        }
-
-        if (!reserve.TryRaise(bytes))
-        {
-            VortexMemoryException refused = Account.Refused(bytes);
-            refused.ShortOfRoom = bytes;
-            throw refused;
-        }
-
-        pushed.Raised += bytes;
-    }
-
-    /// <summary>
-    /// The bytes of the blocks the context's batch holds, those its batch before left idle for the next among them
-    /// (<see cref="ResetBatch"/> keeps them): what a batch decoded here does not take anew.
-    /// </summary>
-    internal long BatchBlocksHeld => _batchCanonical.HeldBytes(out _);
-
-    /// <summary>
-    /// Gives the pool back the blocks the context kept of its batch before, once that batch is reset: what a job short of
-    /// room has its inputs' idle lanes do, a batch decoded here renting them anew.
-    /// </summary>
-    internal void LetBatchBlocksGo() => _batchCanonical.Reset();
-
-    /// <summary>What the split under way reserved through the context and has not closed (<see cref="RaiseFor"/>), taken to close it: 0 after.</summary>
-    internal long TakeRaised()
-    {
-        if (_pushed is not { Raised: > 0 } pushed)
-        {
-            return 0;
-        }
-
-        long raised = pushed.Raised;
-        pushed.Raised = 0;
-        return raised;
     }
 
     /// <summary>
@@ -959,8 +917,6 @@ internal sealed class ScanContext : IDisposable
         internal bool InChunk;
         internal Types.Variants.TakenVariants? Taken;
         internal Types.Variants.VariantTake? TakeNext;
-        internal MemoryReserve? Reserve;
-        internal long Raised;
     }
 
     private Pushed? _pushed;
@@ -2126,14 +2082,6 @@ internal sealed class ScanContext : IDisposable
         FewRowsOfChunks = false;
         TakenVariants = null;
         TakeNext = null;
-        if (_pushed is { Reserve: { } reserve } reserving)
-        {
-            // What a split given up reserved and never closed goes back with the context.
-            reserve.Close(reserving.Raised);
-            reserving.Raised = 0;
-            reserving.Reserve = null;
-        }
-
         Along?.Clear();
         ForgetNodeTables();
         if (_memory is { } memory)
@@ -2169,7 +2117,7 @@ internal sealed class ScanContext : IDisposable
     }
 
     /// <summary>
-    /// Releases the batch's segments and the blocks the canonical arena rented, and closes what a split given up reserved:
+    /// Releases the batch's segments and the blocks the canonical arena rented:
     /// what <see cref="Recycle"/> gives back, for a context disposed without going back to the pool.
     /// </summary>
     public void Dispose()
@@ -2187,13 +2135,6 @@ internal sealed class ScanContext : IDisposable
         if (_ownsRetained)
         {
             _retained?.Dispose();
-        }
-
-        if (_pushed is { Reserve: { } reserve } reserving)
-        {
-            reserve.Close(reserving.Raised);
-            reserving.Raised = 0;
-            reserving.Reserve = null;
         }
 
         Segments.Dispose();

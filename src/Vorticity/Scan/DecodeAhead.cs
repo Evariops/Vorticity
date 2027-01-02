@@ -26,10 +26,7 @@ internal sealed class DecodeAhead(int most, Func<long, bool> admits)
     // The decoded bytes of the windows taken and not given back, as their scans counted them when they took them.
     private long _bytes;
 
-    /// <summary>
-    /// The decoded bytes of the windows taken and not given back yet, as their scans counted them: what the job's memory
-    /// tells from what its inputs must hold (<c>JobMemory.AheadHeld</c>).
-    /// </summary>
+    /// <summary>The decoded bytes of the windows taken and not given back yet, as their scans counted them.</summary>
     internal long Bytes => Math.Max(0, Atomic.Read(ref _bytes));
 
     /// <summary>The windows one input may take past its own, the most the pool holds.</summary>

@@ -128,7 +128,7 @@ The grain of the partition sets the largest job: its duration, its memory, and w
 
 ## Memory
 
-A job holds what the session's jobs' budget gives it (`VortexSessionOptions.JobMemoryBudget`). It prices an open input at 128 KiB at least, plus three times what its batch weighs decoded, and its writer at the rows the job writes at most. A merge of 3,305 small objects reserves about 500 MB. A partition whose level 0 does not fit the budget at once is merged by size class first, a pass at a time. Give a maintenance process a budget a few times the largest partition's level 0 in open inputs.
+A job holds what the session's jobs' budget gives it (`VortexSessionOptions.JobMemoryBudget`). A plan counts an open input at 128 KiB at least, plus three times what its batch weighs decoded, and the job's writer at the rows the job writes at most, to choose a job that has every chance to hold. A merge of 3,305 small objects is counted at about 500 MB. A partition whose level 0 does not fit the budget at once is merged by size class first, a pass at a time. Give a maintenance process a budget a few times the largest partition's level 0 in open inputs.
 
 An append holds what its rows weigh in the writer's columns, which grow by doubling. Measured with the backlog bench (`--micro backlog --build-only`), metric records whose every append spans 20 000 series, the process holding its own rows too:
 

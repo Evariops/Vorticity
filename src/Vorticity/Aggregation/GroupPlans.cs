@@ -24,7 +24,6 @@ internal static class GroupPlans
         (GroupOrdering order, long? kept) = Ordering(query, streaming);
         ScanSpec spec = query.Host.Spec();
         int degree = source.Session.DegreeOf(spec.Options.DegreeOfParallelism);
-        (int capacity, int alpha) = streaming < 0 ? Core(plan, source, facts, degree) : (0, 0);
         return new GroupPlan(
             components.MoveToImmutable(),
             streaming >= 0 ? streaming : null,
@@ -35,9 +34,6 @@ internal static class GroupPlans
             kept,
             plan.Chosen.Length,
             degree,
-            capacity > 0,
-            capacity,
-            alpha,
             most);
     }
 
@@ -110,17 +106,4 @@ internal static class GroupPlans
     }
 
     private static long Saturated(long skip, long take) => take == long.MaxValue || skip > long.MaxValue - take ? long.MaxValue : skip + take;
-
-    /// <summary>The capacity of a lane's cache and α, when the plan has the core hold the groups at <paramref name="degree"/>; none otherwise.</summary>
-    private static (int Capacity, int Alpha) Core(AggregationPlan plan, ScanSource source, KeyFacts facts, int degree)
-    {
-        if (plan.CoreLanes is null && !GroupCore.Fits(degree, QueryMemoryBudget.Of(source.Session).LeastCeiling))
-        {
-            return (0, 0);
-        }
-
-        AggregateSlot?[] settled = new AggregateSlot?[plan.Aggregates.Length];
-        (ColumnShape[] columns, int[] inputs) = AggregationEngine.Columns(plan, settled);
-        return GroupCore.Of(plan, settled, columns, inputs, source, facts, sorted: false, top: null, degree) is { } core ? (core.Capacity, core.Alpha) : (0, 0);
-    }
 }

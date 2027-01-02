@@ -181,12 +181,12 @@ The memory the library holds is on the same meter as gauges, read when a listene
 | gauge | what it says |
 |---|---|
 | `vortex.memory.limit` | the limit the process is held to, the collector's, the container's or the one the host set ([threads.md](threads.md#the-memory-limit)), less a margin |
-| `vortex.memory.ceiling` | what the reservations of questions and jobs may reach now: the limit, less the rest of the process |
-| `vortex.memory.reserved` | what the questions and the jobs reserved, every budget's together |
+| `vortex.memory.ceiling` | what the questions and the jobs may hold now: the limit, less the rest of the process |
+| `vortex.memory.reserved` | what the questions and the jobs hold, every budget's together |
 | `vortex.memory.rented` | the bytes of the blocks in use |
 | `vortex.memory.retained`, tagged by `holder` | the bytes kept for the next operations: the pool's (`pool`), its blocks and what its slabs hold free between their pieces, the segment caches' (`segments`), the dataset handles' caches (`datasets`) |
 | `vortex.memory.rest` | the rest of the process, past what its work holds and what its pool keeps for it, as the library measures it |
-| `vortex.memory.rest.part`, tagged by `part` | the parts of the rest: what lives in the heap past the work and the pool (`live`), what the heap grew by since the last full collection that the library did not allocate (`uncertain`), the free space between the arrays of the pinned heap, which none does (`pinned_free`), what the work let go and no collection took yet (`pending`), and what the container uses past the process's heap, or the machine outside one, its other programs included (`container`). And, no part of the rest, what the collector keeps committed and free, which the next blocks take (`reclaimable`) |
+| `vortex.memory.rest.part`, tagged by `part` | the parts of the rest: what lives in the heap past the work and the pool (`live`), what the heap grew by since the last full collection that the library did not allocate (`uncertain`), the free space between the arrays of the pinned heap, which none does (`pinned_free`), what the library's slabs hold free, room for its pinned blocks and for no other array (`slabs_free`), what the work let go and no collection took yet (`pending`), and what the container uses past the process's heap, or the machine outside one, its other programs included (`container`). And, no part of the rest, what the collector keeps committed and free, which the next blocks take (`reclaimable`) |
 | `vortex.memory.pinned` | the pinned memory the library holds: its slabs, which its blocks are cut from, and its blocks past the pool's classes |
 | `vortex.dataset.handles` | the dataset handles open |
 | `vortex.dataset.retired_held` | the open objects and pages the commits of the dataset handles replaced that a read of an earlier version still keeps: a count that only grows is a read that never ended, an enumerator of a scan or a cursor never disposed ([datasets.md](datasets.md#watch-out)) |
@@ -197,11 +197,11 @@ Three counters go with them, counted since the process started:
 |---|---|
 | `vortex.memory.slabs_made` | the slabs the library took from the collector, whose rate says how often it asks the pinned heap for memory |
 | `vortex.memory.collections_asked` | the full collections the library asked for: to give its work room, or to hand back the heap of a process at rest |
-| `vortex.memory.refusals` | the reservations refused to the work, a query failed or a job's step given way |
+| `vortex.memory.refusals` | the times a work asked for more at once than its memory will ever have: a query failed, or one that went on with less |
 
 `VortexDiagnostics.GetMemoryReport()` returns the same numbers at one instant, for a log line or a health page, with no listener. A handle's caches count from the moment it opens and leave the count when it is disposed. Each number is read on its own, so two of them can disagree by what moved between the reads.
 
-A ceiling that falls while nothing is reserved is the rest growing, and its parts say which. A `container` that grows alone, outside a container, is another program taking the machine's memory. A `pinned_free` that grows with the process's age is free space the pinned heap keeps between arrays that live: the library's are slabs that fill their regions, so it comes from the host's own pinned arrays, or from a collector that spreads them over many heaps ([threads.md](threads.md#the-garbage-collector)).
+A ceiling that falls while the work holds nothing is the rest growing, and its parts say which. A `container` that grows alone, outside a container, is another program taking the machine's memory. A `pinned_free` that grows with the process's age is free space the pinned heap keeps between arrays that live: the library's are slabs that fill their regions, so it comes from the host's own pinned arrays, or from a collector that spreads them over many heaps ([threads.md](threads.md#the-garbage-collector)).
 
 ## The activities
 
@@ -283,7 +283,7 @@ scan 2: 100000 rows in 5 batches, 6 requests, 194096 bytes, 14 blocks decoded, 1
 `ScanMetrics` is a `readonly record struct` with seven `long`s (`Rows`, `Batches`, `Requests`,
 `BytesRequested`, `BlocksDecoded`, `BlocksPruned` and `CacheHits`) plus `Grouping`, which a group by
 fills with a `GroupMetrics`: the groups found and the most held at once, the peak memory, the
-lanes, what was spilled and the time to the first batch. `Grouping` is null for a scan without a
+lanes, what was written to disk and the time to the first batch. `Grouping` is null for a scan without a
 group by.
 
 `Requests` counts the segments the scan asked for, each once, including those the cache then served.

@@ -22,7 +22,8 @@ public sealed class StoreTransportOptions
     /// <summary>
     /// How long an attempt waits for the first byte of its answer once its request is sent, the end of
     /// its body included, 15 seconds by default, before it is abandoned and, when the request may be
-    /// sent again, retried.
+    /// sent again, retried. The first attempt of a read is abandoned sooner, two seconds at the least,
+    /// once the service's answers say how long they take.
     /// </summary>
     public TimeSpan FirstByteTimeout { get; init; } = TimeSpan.FromSeconds(15);
 

@@ -232,34 +232,6 @@ public sealed class BlockWriteTests
         return stream.ToArray();
     }
 
-    /// <summary>
-    /// The rows written on four lanes by a writer whose work admits no block in flight past the one that must go (its write
-    /// advance refused): each block goes through once the one before landed, and the file is the bytes of one lane.
-    /// </summary>
-    [Fact]
-    public async Task AWriterAdmittedNoBlockAheadWritesTheBytesOfOneLane()
-    {
-        (DType schema, CanonicalArena arena, int root) = Build();
-        (byte[] alone, _) = await WriteAsync(schema, arena, root, Rows, degree: 1);
-        int heldBack = 0;
-        (byte[] held, int onLine) = await WriteAsync(
-            schema, arena, root, Rows, degree: 4, Options with { Room = new NothingAhead() }, writer => heldBack = writer.FlightsHeldBack);
-        Assert.True(onLine > 0, "no block went through the line");
-        Assert.True(heldBack > 0, "no block was held back");
-        Assert.True(alone.AsSpan().SequenceEqual(held), $"{held.Length} bytes against {alone.Length}");
-    }
-
-    /// <summary>
-    /// A work that admits nothing of its writer past what must go and does not hold what the writer holds: every block
-    /// goes through alone, every chunk in emission ends before the next leaves, and no arena keeps its blocks.
-    /// </summary>
-    private sealed class NothingAhead : Vorticity.Writing.WriteRoom
-    {
-        internal override bool Admits(long bytes) => false;
-
-        internal override bool Holds => false;
-    }
-
     /// <summary>The file of <paramref name="root"/>'s rows written in calls of <paramref name="calls"/> rows at <paramref name="degree"/>, and the blocks that went through its line.</summary>
     private static async Task<(byte[] File, int OnLine)> WriteAsync(
         DType schema, CanonicalArena arena, int root, int calls, int degree, VortexWriteOptions? options = null, Action<VortexFileWriter>? seen = null)

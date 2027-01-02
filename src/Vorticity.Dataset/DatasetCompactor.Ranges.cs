@@ -9,6 +9,7 @@ using Vorticity.Aggregating;
 using Vorticity.Buffers;
 using Vorticity.Indexes;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.RowEncoding;
 using Vorticity.Writing;
 
@@ -47,9 +48,9 @@ internal static partial class DatasetCompactor
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The count chooses a job; it does not keep one within its memory. Each input reserves what it holds as it reads it
-    /// in its file (<see cref="JobMemory.OpenInput"/>), and a job whose inputs hold more than they were counted at waits,
-    /// gives back what it started ahead, and at worst ends at a key and commits what it merged. An object that says
+    /// The count chooses a job; it does not keep one within its memory. A job whose inputs hold more than they were counted
+    /// at gives back what it started ahead, waits, and at worst ends at a key and commits what it merged
+    /// (<see cref="JobMemory"/>). An object that says
     /// nothing was counted at three times its open chunks, a guess the first job of a handle was given up for: 14 MiB
     /// counted an input of log records that held 90 to 150 (2026-11-21).
     /// </para>
@@ -258,9 +259,9 @@ internal static partial class DatasetCompactor
     /// past its columns (<see cref="JobShares.WriterPerGathered"/>), within the writer's share.
     /// </summary>
     /// <remarks>
-    /// A writer's share bounds what its columns gather, not what it holds. It reserves the copies whose size it counted
-    /// and waits for what it has in the air before it starts more (<see cref="JobMemory"/>), gives back the blocks its
-    /// arenas keep while the job does not hold it, and reserves the leaves of a shredded chunk it lays out at once, which
+    /// A writer's share bounds what its columns gather, not what it holds. It has the copies whose size it counted lent, and
+    /// waits for what it has in the air before it starts more (<see cref="Paging.WriterMemory"/>), gives back the blocks its
+    /// arenas keep while anyone lacks memory, and has the leaves of a shredded chunk it lays out at once lent, which
     /// brought a consolidation's writer under 2 GiB at degree 14 from 357 MiB to 267 to 285 of a share of 269. A writer
     /// that gathers to its ceiling was counted, until then, at what the writer of the handle's last job had held when
     /// that was more: a measure of one job counted for the next, the last of them (2026-11-22).
@@ -400,11 +401,10 @@ internal static partial class DatasetCompactor
         InputBatchRows(1, BatchesHeld * RowBytesOf(dataset), JobBudget(dataset) / dataset.Session.Degree);
 
     /// <summary>
-    /// The bytes of the jobs' memory budget of the handle's session: what the jobs may hold together, which a job's blocks
-    /// never pass (<see cref="JobMemory"/>).
+    /// The bytes of the jobs' memory budget of the handle's session: what the jobs may hold together (<see cref="JobMemory"/>).
     /// </summary>
     internal static long JobBudget(VortexDataset dataset) =>
-        QueryMemoryBudget.JobsOf(dataset.Session).GrantedBytes;
+        QueryMemoryBudget.JobsOf(dataset.Session).LeastCeiling;
 
     /// <summary>
     /// The share of the retention window, one in this many, a job or a piece of a consolidation commits within at the bytes
@@ -440,7 +440,7 @@ internal static partial class DatasetCompactor
         }
 
         string scratch = ScratchDirectories.Of(dataset.Session.Options.ScratchDirectory);
-        return GroupCore.Free(scratch) is long free ? free - (free / 10) : long.MaxValue;
+        return DiskSpace.Free(scratch) is long free ? free - (free / 10) : long.MaxValue;
     }
 
 

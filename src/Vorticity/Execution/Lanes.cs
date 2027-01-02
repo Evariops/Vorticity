@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Paging;
 
 namespace Vorticity.Execution;
 
@@ -17,8 +18,13 @@ namespace Vorticity.Execution;
 /// lanes are free when the work starts, which is a hint and not a hold.
 /// </para>
 /// <para>
-/// The exception is <see cref="RunOnAsync"/>, for a caller that decides with the lane in hand whether the work goes beside
-/// it or stays on its own flow: the lane it took goes with the work, and is held while the pool runs it.
+/// Work cut in items takes one more helper as a lane goes free, between two of its items, until they are all taken: on those
+/// free as it started alone, the end of one question ran on a lane while the others that had held them were done.
+/// </para>
+/// <para>
+/// A helper that comes so, and <see cref="RunOnAsync"/>, for a caller that decides with the lane in hand whether the work goes
+/// beside it or stays on its own flow, are the exceptions: the lane taken goes with the work, and is held while the pool runs
+/// it.
 /// </para>
 /// <para>
 /// A helper runs under its caller's execution context: what a method captures as it awaits, and restores as it goes on,
@@ -92,29 +98,24 @@ internal static class Lanes
     /// </summary>
     /// <remarks>
     /// Completed at once, with no async state, when the caller runs every item itself: no item or one, a degree of one, or
-    /// no lane of <paramref name="lanes"/> free.
+    /// no lane of <paramref name="lanes"/> free all the while.
     /// </remarks>
     internal static ValueTask ForAsync(LaneBudget lanes, int count, int most, Action<int> body, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (count <= 0)
+        for (int item = 0; item < count; item++)
         {
-            return default;
-        }
-
-        int helpers = Math.Min(Math.Min(most, count) - 1, lanes.Lanes - lanes.Held);
-        if (helpers <= 0)
-        {
-            for (int item = 0; item < count; item++)
+            // The caller's flow alone until a lane is free to share what is left with.
+            if (most > 1 && count - item > 1 && lanes.HasFree)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                body(item);
+                return ForkAsync(new Fork(lanes, item, count, Math.Min(most, count - item) - 1, body, cancellationToken));
             }
 
-            return default;
+            cancellationToken.ThrowIfCancellationRequested();
+            body(item);
         }
 
-        return ForkAsync(lanes, new Fork(count, helpers, body, cancellationToken));
+        return default;
     }
 
     /// <summary>
@@ -124,9 +125,11 @@ internal static class Lanes
     /// </summary>
     /// <remarks>
     /// The body is the token's to watch: it gets a token cancelled by the caller's and by the first failure. Completed with
-    /// the body's own task when there is one item, and with no helper when the caller runs them all.
+    /// the body's own task when there is one item, and with no helper when the caller runs them all: a degree of one, or no
+    /// lane free all the while.
     /// </remarks>
-    internal static ValueTask ForAsync(LaneBudget lanes, int count, int workers, Func<int, CancellationToken, ValueTask> body, CancellationToken cancellationToken)
+    internal static ValueTask ForAsync(
+        LaneBudget lanes, int count, int workers, Func<int, CancellationToken, ValueTask> body, CancellationToken cancellationToken, Work? memory = null)
     {
         if (count <= 0)
         {
@@ -139,75 +142,57 @@ internal static class Lanes
         }
 
         workers = Math.Min(workers, count);
-        return workers <= 1 || lanes.Held >= lanes.Lanes
-            ? InTurnAsync(count, body, cancellationToken)
-            : SideBySideAsync(lanes, count, workers, body, cancellationToken);
+        return workers <= 1 ? InTurnAsync(count, body, cancellationToken) : SideBySideAsync(lanes, count, workers, body, cancellationToken, memory);
     }
 
     /// <summary>
-    /// Runs <paramref name="workers"/> workers, the first on the caller's flow and each other a helper on a lane of
-    /// <paramref name="lanes"/> it takes as it starts (<see cref="Start"/>), and waits for all; the first failure cancels
+    /// Runs <paramref name="workers"/> workers at most, the first on the caller's flow and each other a helper on a lane of
+    /// <paramref name="lanes"/>: as many as are free now, and one more as another goes free (<see cref="GrowingLanes.Grow"/>),
+    /// which a worker asks for between two of its pieces. Waits for all; the first failure cancels
     /// <paramref name="failed"/>, which the workers watch, and is thrown once every worker ended.
     /// </summary>
     /// <remarks>
-    /// The workers share their work, so that one left without a lane leaves its share to the others. The failure thrown is
+    /// The workers share their work, so that one that never came leaves its share to the others. The failure thrown is
     /// the one that caused the others: a worker's fault rather than the cancellation that <paramref name="failed"/> made
     /// every other worker meet, wherever the faulted one lies among them. A cancellation is thrown only when nothing else
     /// failed.
     /// </remarks>
-    /// <param name="lanes">The lanes the helpers take, or null for helpers that wait on requests beside the degree (<see cref="Waits"/>).</param>
-    /// <param name="workers">The workers, the caller's included.</param>
-    /// <param name="worker">A worker's work, given its number.</param>
+    /// <param name="lanes">The lanes the helpers take, or null for helpers that wait on requests beside the degree (<see cref="Waits"/>), which all start at once.</param>
+    /// <param name="workers">The workers at most, the caller's included.</param>
+    /// <param name="worker">A worker's work, given its number and what it asks for one more worker, null when each has started.</param>
+    /// <param name="more">Whether a piece is left that no worker took.</param>
     /// <param name="failed">What the first failure cancels, which the workers watch.</param>
-    internal static async ValueTask RunAsync(LaneBudget? lanes, int workers, Func<int, ValueTask> worker, CancellationTokenSource failed)
+    /// <param name="memory">The work whose memory each worker takes a part of (<see cref="GrowingLanes"/>); null for workers that take little.</param>
+    internal static async ValueTask RunAsync(LaneBudget? lanes, int workers, Func<int, GrowingLanes?, ValueTask> worker, Func<bool> more, CancellationTokenSource failed, Work? memory = null)
     {
-        Task[] others = Start(lanes, workers - 1, w => GuardedAsync(worker, w, failed));
-        Exception? chosen = null;
-        try
+        if (lanes is null)
         {
-            await worker(0).ConfigureAwait(false);
-        }
-        catch (Exception error)
-        {
-            chosen = error;
-            await failed.CancelAsync().ConfigureAwait(false);
-        }
-
-        if (others.Length == 0)
-        {
-            if (chosen is not null)
+            Task[] each = new Task[workers];
+            for (int w = 1; w < workers; w++)
             {
-                ExceptionDispatchInfo.Throw(chosen);
+                each[w] = BesideAsync(w);
             }
 
+            each[0] = GuardedAsync(worker, 0, null, failed);
+            await each[0].ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await HeldLane.AwaitAsync(new ValueTask(Task.WhenAll(each))).ConfigureAwait(false);
             return;
         }
 
-        // Each worker's own failure is read from its task below. The caller's share is done: its lane goes to others meanwhile.
-        Task ended = Task.WhenAll(others);
-        using (HeldLane.While(ended))
-        {
-            await ended.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        }
+        GrowingLanes? growing = null;
+        using GrowingLanes crew = growing = new GrowingLanes(lanes, workers, number => GuardedAsync(worker, number, growing, failed), more, memory);
+        _ = crew.Enter();
+        await crew.BeginAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
-        foreach (Task other in others)
-        {
-            if (other.Exception is { } faults)
-            {
-                foreach (Exception fault in faults.InnerExceptions)
-                {
-                    chosen = Cause(chosen, fault);
-                }
-            }
-        }
+        // The caller's share is done: its lane goes to others meanwhile. A fault is thrown before any cancellation.
+        await HeldLane.AwaitAsync(new ValueTask(crew.EndedAsync())).ConfigureAwait(false);
 
-        if (chosen is not null)
+        async Task BesideAsync(int number)
         {
-            ExceptionDispatchInfo.Throw(chosen);
+            await LeaveFromTask();
+            HeldLane.MakeCurrent(null);
+            await GuardedAsync(worker, number, null, failed).ConfigureAwait(false);
         }
-
-        // Only cancellations, which leave a task no exception of its own: awaited again, the first throws.
-        await Task.WhenAll(others).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -217,12 +202,11 @@ internal static class Lanes
     /// </summary>
     /// <remarks>
     /// The workers share their work: a helper that finds no lane free as it starts ends at once, its share left to the
-    /// caller and to the others. With no <paramref name="lanes"/>, for work that waits on requests beside the degree, every
-    /// helper wanted starts, and none takes a lane.
+    /// caller and to the others.
     /// </remarks>
-    internal static Task[] Start(LaneBudget? lanes, int wanted, Func<int, ValueTask> worker)
+    internal static Task[] Start(LaneBudget lanes, int wanted, Func<int, ValueTask> worker)
     {
-        int starting = lanes is null ? wanted : Math.Min(wanted, lanes.Lanes - lanes.Held);
+        int starting = Math.Min(wanted, lanes.Lanes - lanes.Held);
         if (starting <= 0)
         {
             return [];
@@ -343,27 +327,17 @@ internal static class Lanes
     /// <summary>Takes a lane of <paramref name="lanes"/> if one is free now: whether one was, its entry in <paramref name="entered"/>.</summary>
     internal static bool TryTake(LaneBudget lanes, out long entered) => lanes.TryEnter(out entered);
 
-    /// <summary>
-    /// Of the failure kept so far and <paramref name="next"/>, the one to throw: the first that is no cancellation, since a
-    /// worker's fault cancels the others, which then meet a cancellation that says nothing of what went wrong.
-    /// </summary>
-    private static Exception Cause(Exception? kept, Exception next) =>
-        kept is null || (kept is OperationCanceledException && next is not OperationCanceledException) ? next : kept;
-
     [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
-    private static async ValueTask ForkAsync(LaneBudget lanes, Fork fork)
+    private static async ValueTask ForkAsync(Fork fork)
     {
-        for (int h = 0; h < fork.Helpers; h++)
-        {
-            fork.Started(h, HelpAsync(lanes, fork));
-        }
-
+        fork.Begin();
         fork.Work();
         using (HeldLane.While(fork.Ended))
         {
-            for (int h = 0; h < fork.Helpers; h++)
+            // Only one that runs starts another: past the last that ended, none is to come.
+            for (int h = 0; fork.TryHelper(h, out ValueTask helper); h++)
             {
-                await fork.HelperAsync(h).ConfigureAwait(false);
+                await helper.ConfigureAwait(false);
             }
         }
 
@@ -390,6 +364,21 @@ internal static class Lanes
         }
     }
 
+    /// <summary>A helper of <paramref name="fork"/> that came as a lane went free, which was taken for it at <paramref name="entered"/>.</summary>
+    [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
+    private static async ValueTask HelpOnAsync(LaneBudget lanes, long entered, Fork fork)
+    {
+        try
+        {
+            await Leave();
+            fork.Work(new HeldLane(lanes, entered));
+        }
+        finally
+        {
+            lanes.Exit(entered);
+        }
+    }
+
     /// <summary>Items <c>[0, count)</c> of <paramref name="body"/>, one after the other on the caller's flow.</summary>
     internal static async ValueTask InTurnAsync(int count, Func<int, CancellationToken, ValueTask> body, CancellationToken cancellationToken)
     {
@@ -401,12 +390,13 @@ internal static class Lanes
     }
 
     /// <summary>
-    /// Items <c>[0, count)</c> of <paramref name="body"/> on the caller and <paramref name="workers"/> − 1 helpers beside it,
-    /// each on a lane of <paramref name="lanes"/> it takes as it starts, or on none without lanes; the first failure cancels
-    /// the others and is thrown.
+    /// Items <c>[0, count)</c> of <paramref name="body"/> on the caller and <paramref name="workers"/> − 1 helpers beside it at
+    /// most, each on a lane of <paramref name="lanes"/>, or on none without lanes; the first failure cancels the others and is
+    /// thrown.
     /// </summary>
     [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder))]
-    internal static async ValueTask SideBySideAsync(LaneBudget? lanes, int count, int workers, Func<int, CancellationToken, ValueTask> body, CancellationToken cancellationToken)
+    internal static async ValueTask SideBySideAsync(
+        LaneBudget? lanes, int count, int workers, Func<int, CancellationToken, ValueTask> body, CancellationToken cancellationToken, Work? memory = null)
     {
         int next = -1;
         using CancellationTokenSource failed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -414,30 +404,26 @@ internal static class Lanes
         await RunAsync(
             lanes,
             workers,
-            async worker =>
+            async (worker, crew) =>
             {
                 // A helper leaves its share to the others where other work waits for its lane, or more are held than there are.
                 int item;
                 while (!(worker > 0 && HeldLane.Current is { MustStandAside: true }) && (item = Interlocked.Increment(ref next)) < count)
                 {
                     token.ThrowIfCancellationRequested();
+                    crew?.Grow();
                     await body(item, token).ConfigureAwait(false);
                 }
             },
-            failed).ConfigureAwait(false);
+            () => Volatile.Read(ref next) + 1 < count,
+            failed,
+            memory).ConfigureAwait(false);
     }
 
     /// <summary>A helper of <see cref="Start"/>: its worker, on a lane it takes as it starts, or nothing when none is free.</summary>
-    private static async Task StartedAsync(LaneBudget? lanes, int number, Func<int, ValueTask> worker)
+    private static async Task StartedAsync(LaneBudget lanes, int number, Func<int, ValueTask> worker)
     {
         await LeaveFromTask();
-        if (lanes is null)
-        {
-            HeldLane.MakeCurrent(null);
-            await worker(number).ConfigureAwait(false);
-            return;
-        }
-
         if (!lanes.TryEnter(out long entered))
         {
             return;
@@ -455,11 +441,11 @@ internal static class Lanes
         }
     }
 
-    private static async ValueTask GuardedAsync(Func<int, ValueTask> worker, int number, CancellationTokenSource failed)
+    private static async Task GuardedAsync(Func<int, GrowingLanes?, ValueTask> worker, int number, GrowingLanes? more, CancellationTokenSource failed)
     {
         try
         {
-            await worker(number).ConfigureAwait(false);
+            await worker(number, more).ConfigureAwait(false);
         }
         catch
         {
@@ -468,27 +454,75 @@ internal static class Lanes
         }
     }
 
-    /// <summary>The items of one <see cref="ForAsync(LaneBudget, int, int, Action{int}, CancellationToken)"/>, which its caller and its helpers claim one at a time.</summary>
-    private sealed class Fork(int count, int helpers, Action<int> body, CancellationToken cancellationToken)
+    /// <summary>The items [<paramref name="first"/>, <paramref name="count"/>) of one <see cref="ForAsync(LaneBudget, int, int, Action{int}, CancellationToken)"/>, which its caller and its helpers claim one at a time.</summary>
+    private sealed class Fork(LaneBudget lanes, int first, int count, int helpers, Action<int> body, CancellationToken cancellationToken)
     {
+        private readonly Lock _gate = new Lock();
         private readonly ValueTask[] _helpers = new ValueTask[helpers];
-        private int _next = -1;
+        private int _started;
+        private int _next = first - 1;
         private Exception? _error;
-
-        /// <summary>The helpers started.</summary>
-        internal int Helpers => _helpers.Length;
 
         /// <summary>Whether every item is claimed: a helper the pool runs that late takes no lane.</summary>
         internal bool Exhausted => Volatile.Read(ref _next) >= count - 1;
 
-        /// <summary>Keeps helper <paramref name="number"/>'s task, which the caller awaits once it ran every item left.</summary>
-        internal void Started(int number, ValueTask helper) => _helpers[number] = helper;
+        /// <summary>Whether every helper started ended.</summary>
+        internal bool Ended
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return Array.TrueForAll(_helpers, static helper => helper.IsCompleted);
+                }
+            }
+        }
 
-        /// <summary>Helper <paramref name="number"/>'s task.</summary>
-        internal ValueTask HelperAsync(int number) => _helpers[number];
+        /// <summary>As many helpers start as lanes are free now.</summary>
+        internal void Begin()
+        {
+            lock (_gate)
+            {
+                for (int free = lanes.Lanes - lanes.Held; free > 0 && _started < _helpers.Length; free--)
+                {
+                    Keep(HelpAsync(lanes, this));
+                }
+            }
+        }
 
-        /// <summary>Whether every helper ended.</summary>
-        internal bool Ended => Array.TrueForAll(_helpers, static helper => helper.IsCompleted);
+        /// <summary>The task of helper <paramref name="number"/>, for the caller to await once; false past the last started.</summary>
+        internal bool TryHelper(int number, out ValueTask helper)
+        {
+            lock (_gate)
+            {
+                helper = number < _started ? _helpers[number] : default;
+                return number < _started;
+            }
+        }
+
+        /// <summary>Under the gate: the task of a helper started, for the caller to await (<see cref="TryHelper"/>).</summary>
+        private void Keep(ValueTask helper)
+        {
+            _helpers[_started] = helper;
+            Volatile.Write(ref _started, _started + 1);
+        }
+
+        /// <summary>One more helper on a lane free now, taken for it, while an item is left.</summary>
+        private void Grow()
+        {
+            if (Volatile.Read(ref _started) >= _helpers.Length || !lanes.HasFree || Exhausted)
+            {
+                return;
+            }
+
+            lock (_gate)
+            {
+                if (_started < _helpers.Length && lanes.TryEnter(out long entered))
+                {
+                    Keep(HelpOnAsync(lanes, entered, this));
+                }
+            }
+        }
 
         /// <summary>
         /// Runs the items left, one claim at a time, until none is, or, on a helper's <paramref name="lane"/>, until other work
@@ -505,6 +539,7 @@ internal static class Lanes
                     return;
                 }
 
+                Grow();
                 try
                 {
                     body(item);

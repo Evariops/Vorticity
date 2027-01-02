@@ -459,6 +459,8 @@ A column whose values hold 2 048 rows each on average, of 8 192 values at most, 
 
 Both are decided once the object is written, from its rows and its values, but the writer of an object whose rows it knows settles them as soon as they are certain: a compaction knows the rows of its inputs, and an append that sorts its rows by a key or a partition knows them too. Values only grow and the rows are bounded, so a column past the bound's rows over 256 values builds no more sketches, and one past them over 2 048 builds no more registers, the end of the object keeping neither. Without that bound a column built registers for up to 8 192 values, 16 MiB a wide column, in blocks that double. A consolidation of 3 305 small objects into one of 13 234 rows held 1.3 GB of registers for its 39 pairs of a column and a wide column, all dropped at its end, and peaked at 1.9 GB. Its writer now builds none, and the job peaks at 590 MB.
 
+Every column of few values has a sketch of every number for each of its values, so what they weigh grows as the columns times the numbers, whatever the rows. Three limits hold them. The counts of a column carry the first 64 number columns of the schema. The counts of an object take a quarter of its data at most, and the sketches with the registers as much, a mebibyte whatever its data: the lightest columns keep theirs first, and a question of another reads the rows. And they are counted in the writer's memory: a column the memory has no room for builds no more sketches, and past 128 columns no more counts. A table of 60 columns, 77 MB of data in 800 000 rows, was written with 437 MB of them, by a job that held 4 GB.
+
 ### 4.10.1 `vorticity.path.counts.v1`: the paths of a list, by emitter
 
 An object a dataset's job writes keeps, for each list column its handle declares (`DatasetOptions.ListPaths`), the
@@ -727,6 +729,21 @@ bytes and folded to ASCII lower case when its options say so, in the format of t
 the same words are what the predicate requires of a value before the index may rule its block out. A
 rare word, one line in 40 000 of 120 000 log lines, read 1 block of 18 with the postings, where a search
 of the column decoded all 18 *(measured, `DatasetTokenPostingsTests`)*.
+
+A filter also asks for pieces of words: `Contains("adlock")`, or `Contains("cache dead")`, whose first word ends
+there and whose second begins there. The index lists its words in order, so a piece is looked for among them, and the
+blocks left are those of the words that hold it. A piece that begins its word is a range of the list; any other is
+looked for in all of it, a megabyte of words at a time on the scan's lanes, and the lists of blocks are read for the
+segments that hold one alone. Three rules keep that from costing more than it saves:
+
+- a piece of fewer than three bytes is not looked for: some word of nearly every block holds it;
+- a run whose blocks others left fewer than one in eight of is not gone over;
+- the search ends as soon as each piece may be in every block left.
+
+A word cut to its first 64 bytes may hold any piece, but where it begins. On two million log lines, each with an
+identifier of its own, the case that makes the longest list, a piece found in five lines took 48 ms on one core, and 121
+without the index; on sixteen, 10 and 11. A piece of a frequent word costs the search besides the scan: 19 ms on
+sixteen cores, and 12 without the index.
 
 An append adds the kind's runs and never reads old ones back to merge them. A run keeps only the bits
 of its hashes its own pairs need, which a larger run cannot extend, so the runs are listed as they

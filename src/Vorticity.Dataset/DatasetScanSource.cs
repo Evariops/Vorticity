@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Vorticity.Expressions;
 using Vorticity.Keys;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 
 namespace Vorticity.Dataset;
@@ -264,7 +265,7 @@ internal sealed partial class DatasetScanSource
         System.Func<PositionedObject, ObjectLease, CancellationToken, ValueTask<Scanning.FirstReads?>>? first = null)
     {
         if (planned.Count < 2 || Volatile.Read(ref _opener) is not null
-            || ObjectOpener.Start(_dataset, _version, pass.Memory, metrics, cancellationToken, first) is not { } opener)
+            || ObjectOpener.Start(_dataset, _version, pass.Work, metrics, cancellationToken, first) is not { } opener)
         {
             return null;
         }
@@ -530,19 +531,20 @@ internal sealed partial class DatasetScanSource
 
     public IAsyncEnumerable<RecordBatch> BatchesAsync(ScanSpec spec, ScanCounters metrics) =>
         spec.MatchesNothing ? System.Linq.AsyncEnumerable.Empty<RecordBatch>()
-        : spec.Memory is null ? QuestionAsync(spec, metrics)
+        : spec.Work is null ? QuestionAsync(spec, metrics)
         : Builder(spec, metrics).ExecuteAsync();
 
     /// <summary>
-    /// The batches of a scan that is a question of its own: its objects' scans and their reads ahead under one memory, made
-    /// as it starts and given back as it ends, where each object's scan held an account and each read ahead a memory.
+    /// The batches of a scan that is a question of its own: its objects' scans and their reads ahead in one work, begun as it
+    /// starts and ended as it ends.
     /// </summary>
     private async IAsyncEnumerable<RecordBatch> QuestionAsync(
         ScanSpec spec, ScanCounters metrics, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        using Aggregating.QueryMemory.Lease lease = Aggregating.QueryMemory.For(spec, Session);
-        await foreach (RecordBatch batch in Builder(spec.Under(lease.Memory), metrics).ExecuteAsync(cancellationToken).ConfigureAwait(false))
+        using WorkOwner owner = new WorkOwner(QueryMemoryBudget.Start(Session));
+        await foreach (RecordBatch batch in Builder(spec.Under(owner.Work), metrics).ExecuteAsync(cancellationToken).ConfigureAwait(false))
         {
+            using Work.Visit away = owner.Work.AtCaller();
             yield return batch;
         }
     }
@@ -1118,7 +1120,7 @@ internal sealed partial class DatasetScanSource
     {
         DatasetScanBuilder builder = new DatasetScanBuilder(_dataset, _version)
             .WithVariantKeys(spec.VariantKeys).WithZoneKeys(spec.ZoneKeys).WithReadAhead(spec.ReadAhead).WithShape(spec.Query?.Shape).OfQuestion(this)
-            .OfMemory(spec.Memory, spec.Account);
+            .OfWork(spec.Work);
         if (spec.Projection is { } mask)
         {
             builder.Project(in mask);

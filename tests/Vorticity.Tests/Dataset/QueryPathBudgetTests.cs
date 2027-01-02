@@ -105,18 +105,26 @@ public sealed partial class QueryPathBudgetTests : IClassFixture<QueryPathBudget
     /// where this machine measured 80,272 three times out of three: eight lanes on the runner's four cores share their pools
     /// otherwise than on thirty-two.
     /// </para>
+    /// <para>
+    /// Eight questions raised on 2026-12-31 to 2 % above what they measured, 1 to 5 KB more each: what every question now takes
+    /// its memory by, a work, a state and a room for each of its lanes, where a budget was asked at each batch.
+    /// </para>
+    /// <para>
+    /// The unaligned window at eight lanes raised the same day to 84,538 bytes, 2 % above what it measured: its filter's
+    /// predicates are keyed one by one, for the pages of the objects a window covers to outlive its bounds.
+    /// </para>
     /// </summary>
     private static readonly Dictionary<string, Budget> Ceilings = new(StringComparer.Ordinal)
     {
-        ["count by service"] = new(4, 169512, 0, 0, 38516),
-        ["count by service, at eight lanes"] = new(4, 169512, 0, 0, 61510),
-        ["count by service and hour"] = new(4, 169512, 0, 0, 44740),
-        ["by minute, the last hour, under a predicate"] = new(1, 42106, 0, 0, 48446),
-        ["an unaligned window"] = new(3, 127406, 0, 0, 52461),
-        ["an unaligned window, at eight lanes"] = new(3, 127406, 0, 0, 82506),
-        ["every row but one id"] = new(4, 169512, 0, 0, 53220),
-        ["measures by region and hour"] = new(4, 169512, 0, 0, 51950),
-        ["count by route, a shredded path"] = new(4, 169512, 0, 0, 49028),
+        ["count by service"] = new(4, 169512, 0, 0, 44162),
+        ["count by service, at eight lanes"] = new(4, 169512, 0, 0, 66806),
+        ["count by service and hour"] = new(4, 169512, 0, 0, 48993),
+        ["by minute, the last hour, under a predicate"] = new(1, 42106, 0, 0, 52860),
+        ["an unaligned window"] = new(3, 127406, 0, 0, 58899),
+        ["an unaligned window, at eight lanes"] = new(3, 127406, 0, 0, 84538),
+        ["every row but one id"] = new(4, 169512, 0, 0, 56834),
+        ["measures by region and hour"] = new(4, 169512, 0, 0, 55276),
+        ["count by route, a shredded path"] = new(4, 169512, 0, 0, 54142),
         ["the rows of one id"] = new(4, 169512, 0, 0, 83768),
     };
 

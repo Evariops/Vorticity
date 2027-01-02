@@ -157,6 +157,11 @@ the room or no scan read it of late. Give the session one to bound what it keeps
 keep nothing. When every read is a request to a remote service, the cache is what spares a question
 asked again its round trips.
 
+What a repeated question on a text spends next is the decompression. With `KeepDecompressedText` on the
+session, the same cache keeps the texts zstd compressed as they come out of it, from the second time one
+is read, for a mapped file as well: over 20 million rows, on one core, a count of the URLs that contain a
+word goes from 358 ms to 113. The cache then holds several times the bytes these texts take in the file.
+
 ## Watch out
 
 * A source handed to `OpenAsync` belongs to the file. Keep the bytes of a `MemorySegmentSource`

@@ -2,6 +2,7 @@ using System;
 using System.Globalization;
 using System.Text;
 using Vorticity.Arrays;
+using Vorticity.Buffers;
 using Vorticity.Expressions;
 using Vorticity.Types;
 using Vorticity.Writing;
@@ -70,8 +71,8 @@ public static partial class RowEncoder
         VortexSessionOptions options = VortexSession.Default.Options;
         DType dtype = VortexTypes.ToDType(TKey.Schema, new DTypeArena());
         // Given back in the finally below whatever happens: the process's account.
-        StructStore store = (StructStore)ColumnStores.Create(dtype, QueryMemoryBudget.Process.Account, options.Extensions);
-        CanonicalArena arena = new CanonicalArena(8, QueryMemoryBudget.Process.Account);
+        StructStore store = (StructStore)ColumnStores.Create(dtype, MemoryAccount.Kept, options.Extensions);
+        CanonicalArena arena = new CanonicalArena(8, MemoryAccount.Kept);
         try
         {
             ColumnsBuilder<TKey> builder = new ColumnsBuilder<TKey>(store, WriteBinding.Map(typeof(TKey), TKey.Schema, store.Type.FieldArray), null);

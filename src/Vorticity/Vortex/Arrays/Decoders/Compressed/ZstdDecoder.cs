@@ -232,32 +232,6 @@ internal sealed class ZstdDecoder : ArrayDecoder
         return Rows(context, in node, dtype, length, start, count, metadata, frames, firstValue, 0, 0);
     }
 
-    /// <summary>
-    /// The bytes the frames of <paramref name="node"/> say they hold decompressed, read in its metadata without a frame
-    /// decompressed: what a decode of the whole node writes of its values' bytes, which a scan that reserves its memory
-    /// reserves before it decodes them (<see cref="ArrayDecodeContext.StatedBytes"/>). 0 when the metadata names more
-    /// frames than the node holds buffers, which the decode refuses.
-    /// </summary>
-    internal static long StatedBytes(in ArrayNode node)
-    {
-        Span<ZstdFrameMetadata> stack = stackalloc ZstdFrameMetadata[16];
-        using Scratch<ZstdFrameMetadata> scratch = new Scratch<ZstdFrameMetadata>(node.BufferCount, stack);
-        ZstdMetadata metadata = ZstdMetadata.Read(node.Metadata, scratch.Span);
-        if (metadata.FrameCount > scratch.Span.Length)
-        {
-            return 0;
-        }
-
-        long bytes = 0;
-        foreach (ZstdFrameMetadata frame in scratch.Span[..metadata.FrameCount])
-        {
-            // A size past what any decode would take is the decode's to refuse.
-            bytes += (long)Math.Min(frame.UncompressedSize, int.MaxValue);
-        }
-
-        return bytes;
-    }
-
     /// <summary>The node's metadata, read into <paramref name="table"/> and checked against its children, dtype and buffers.</summary>
     private static ZstdMetadata Read(in ArrayNode node, DType dtype, Span<ZstdFrameMetadata> table)
     {
@@ -311,9 +285,9 @@ internal sealed class ZstdDecoder : ArrayDecoder
         // The UTF-8 shortcut is decided frame by frame, inside the decompression loop, rather than
         // by one sweep of the finished heap; `Decompress` says why the two are the same predicate.
         bool scanAscii = dtype.Kind == DTypeKind.Utf8;
-        VortexBuffer values = Decompress(
-            context, in node, metadata, frames, firstFrame, usedFrames, hasDictionary, total, byteWidth,
-            scanAscii, out bool allAscii);
+        VortexBuffer values = isPrimitive || total == 0 || context.Scan.Texts is not { } texts || node.Arena.SegmentAt < 0
+            ? Decompress(context, in node, metadata, frames, firstFrame, usedFrames, hasDictionary, total, byteWidth, scanAscii, out bool allAscii)
+            : Text(context, texts, in node, metadata, frames, firstFrame, usedFrames, hasDictionary, total, scanAscii, out allAscii);
         int decompressed = values.Length;
         values = StepOver(values, skipped, isPrimitive, byteWidth);
 
@@ -509,6 +483,75 @@ internal sealed class ZstdDecoder : ArrayDecoder
     }
 
     /// <summary>
+    /// <see cref="Decompress"/> for a file whose texts <paramref name="texts"/> keeps: the text as it was decompressed before,
+    /// viewed where the cache holds it, or one it keeps from now on when it was decompressed before and not kept.
+    /// </summary>
+    private static VortexBuffer Text(
+        ArrayDecodeContext context,
+        SegmentCache texts,
+        in ArrayNode node,
+        ZstdMetadata metadata,
+        ReadOnlySpan<ZstdFrameMetadata> frames,
+        int firstFrame,
+        int usedFrames,
+        bool hasDictionary,
+        int total,
+        bool scanAscii,
+        out bool allAscii)
+    {
+        object source = context.Scan.File.TextSource;
+        SegmentCache.Place place = new SegmentCache.Place(node.Arena.SegmentAt, total, node.Index, firstFrame, usedFrames);
+        if (total <= context.Options.MaxDecompressedBytes)
+        {
+            if (texts.TryGetText(source, in place, out SegmentOwner kept, out allAscii))
+            {
+                context.ChargeBatch(total);
+                context.Canonical.TryHold(kept);
+                return kept.Buffer;
+            }
+
+            if (texts.IsAgain(source, in place))
+            {
+                return Kept(context, texts, source, in place, in node, metadata, frames, hasDictionary, scanAscii, out allAscii);
+            }
+        }
+
+        return Decompress(context, in node, metadata, frames, firstFrame, usedFrames, hasDictionary, total, byteWidth: 1, scanAscii, out allAscii);
+    }
+
+    /// <summary>The text of <paramref name="place"/> decompressed in a block of <paramref name="texts"/>, which the arena holds too.</summary>
+    private static VortexBuffer Kept(
+        ArrayDecodeContext context,
+        SegmentCache texts,
+        object source,
+        in SegmentCache.Place place,
+        in ArrayNode node,
+        ZstdMetadata metadata,
+        ReadOnlySpan<ZstdFrameMetadata> frames,
+        bool hasDictionary,
+        bool scanAscii,
+        out bool allAscii)
+    {
+        context.ChargeBatch(place.Length);
+        BlockOwner text = BlockOwner.Lasting(place.Length, VortexLimits.MaxAlignment);
+        bool isHeld = false;
+        try
+        {
+            DecompressInto(text.WritableSpan, in node, metadata, frames, place.Frame, place.Frames, hasDictionary, scanAscii, out allAscii);
+            texts.AddText(source, in place, text, allAscii);
+            isHeld = context.Canonical.TryHold(text);
+            return text.Buffer;
+        }
+        finally
+        {
+            if (!isHeld)
+            {
+                text.Release();
+            }
+        }
+    }
+
+    /// <summary>
     /// Decompresses <paramref name="usedFrames"/> frames from <paramref name="firstFrame"/>, in
     /// order, into one allocation.
     /// </summary>
@@ -540,11 +583,28 @@ internal sealed class ZstdDecoder : ArrayDecoder
         VortexBuffer output = CanonicalSupport.AllocateUninitialized(
             context, total, byteWidth, out Span<byte> destination);
         allAscii = scanAscii;
-        if (total == 0)
+        if (total > 0)
         {
-            return output;
+            DecompressInto(destination, in node, metadata, frames, firstFrame, usedFrames, hasDictionary, scanAscii, out allAscii);
         }
 
+        return output;
+    }
+
+    /// <summary>The frames of <see cref="Decompress"/> into <paramref name="destination"/>, all of it and no more.</summary>
+    private static void DecompressInto(
+        Span<byte> destination,
+        in ArrayNode node,
+        ZstdMetadata metadata,
+        ReadOnlySpan<ZstdFrameMetadata> frames,
+        int firstFrame,
+        int usedFrames,
+        bool hasDictionary,
+        bool scanAscii,
+        out bool allAscii)
+    {
+        allAscii = scanAscii;
+        int total = destination.Length;
         int firstBuffer = (hasDictionary ? 1 : 0) + firstFrame;
         ReadOnlySpan<byte> dictionary = default;
         if (hasDictionary)
@@ -612,8 +672,6 @@ internal sealed class ZstdDecoder : ArrayDecoder
             CompressedThrow.Format(
                 $"{Id} frames decompressed to {written} bytes; their metadata declared {total}.");
         }
-
-        return output;
     }
 
     /// <summary>

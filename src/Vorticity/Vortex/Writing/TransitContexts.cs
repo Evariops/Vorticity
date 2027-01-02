@@ -13,7 +13,7 @@ namespace Vorticity.Writing;
 /// otherwise hold every dtype it ever copied. The bound is what a few writers at once hold -- two
 /// for the transit, one for the small batches, one per column with a chunk target of its own -- and
 /// a context past it is disposed. The registry of kept memory disposes those no writer took since its
-/// last turn, and every one when a reservation needs the room.
+/// last turn, and every one when the work needs the room.
 /// </remarks>
 internal static class TransitContexts
 {

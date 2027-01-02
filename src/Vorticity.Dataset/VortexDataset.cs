@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Vorticity.Execution;
 using Vorticity.Expressions;
 using Vorticity.IO;
+using Vorticity.Paging;
 using Vorticity.RowEncoding;
 using Vorticity.Scanning;
 using Vorticity.Types;
@@ -345,9 +346,8 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
     /// (<see cref="JobCommitted"/>); 0 before any.
     /// </summary>
     /// <remarks>
-    /// What is left of the narrowing a job refused a block went through, for the one part of a job that does not reserve
-    /// what it takes yet, its writer: a bound it gathers within, searched by halves, never a price. A job's inputs
-    /// reserve, and are narrowed by nothing.
+    /// For the one part of a job that cannot stop in the middle of what it does, its writer: a bound it gathers within,
+    /// searched by halves, never a price. A job's inputs wait for their memory, and are narrowed by nothing.
     /// </remarks>
     internal int JobGatherHalvings => Volatile.Read(ref _jobGatherHalvings);
 
@@ -391,7 +391,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
     /// <summary>
     /// What the scan of the object <paramref name="key"/> held open besides its batches in a job of the handle that ended
-    /// short of room, reserved as the job read it in the object's file and taken, when that is more than the handle
+    /// short of room, as the job read it in the object's file, when that is more than the handle
     /// counted it at; 0 for none. A plan counts the object at that when it is more than its entry says
     /// (<see cref="DatasetCompactor.OpenBytes"/>).
     /// </summary>
@@ -1212,8 +1212,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         DatasetSchema schema, bool inKeyOrder = false, long rowBound = 0, bool contents = false, bool synopses = false,
         IReadOnlyDictionary<string, Types.Variants.VariantShredding>? shredded = null, IReadOnlyDictionary<string, int>? variantChunks = null,
         IReadOnlyDictionary<string, Indexes.VariantDirectory>? directories = null, long byteBound = -1, PartitionPostings? postings = null,
-        bool countsPaths = false, QueryMemoryBudget? budget = null, Writing.WriteRoom? room = null,
-        MemoryReserve? reserve = null)
+        bool countsPaths = false, WriterMemory? memory = null)
     {
         RequireConditionalCreation(_store);
         DateTimeOffset started = _options.TimeProvider.GetUtcNow();
@@ -1221,8 +1220,10 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         Guid identity = Guid.NewGuid();
         string key = CommitKey.ForData(identity.ToString("N", CultureInfo.InvariantCulture));
 
-        // A job's object holds its blocks under the job's writer's budget, which never passes the jobs' (JobMemory).
-        PendingObject pending = new PendingObject(_store, key, budget ?? QueryMemoryBudget.JobsOf(_options.Session), _options.StreamedObjectBytes, byteBound);
+        // A job's object holds its blocks in the job's work (JobMemory), another in one of its own: the bytes that wait for
+        // their commit in a room, its writer's blocks in another, which goes back first.
+        WriterMemory held = memory?.Part() ?? new WriterMemory(_options.Session);
+        PendingObject pending = new PendingObject(_store, key, held, _options.StreamedObjectBytes, byteBound);
         ObjectSegmentSink sink = new ObjectSegmentSink(pending, _options.MaxObjectBytes);
 
         VortexWriteOptions write = _options.Write.WithIdentity(identity) with
@@ -1259,12 +1260,11 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
 
             // A job's writer gathers its columns within its share of the jobs' budget, writing a chunk early past it; the job
             // after one refused at its narrowest within less (GatherCeiling).
-            GatheredBytesCeiling = budget is null ? 0 : DatasetCompactor.GatherCeiling(this),
+            GatheredBytesCeiling = memory is null ? 0 : DatasetCompactor.GatherCeiling(this),
 
             // And takes its merge's runs a block at a time, which its ingest then spreads over its lanes, as many blocks in
             // flight as the job's memory admits.
-            StagedRows = budget is null ? 0 : Math.Max(_options.Write.BlockRows, 1),
-            Room = room,
+            StagedRows = memory is null ? 0 : Math.Max(_options.Write.BlockRows, 1),
         };
 
         // The variant columns a job shreds, each in long chunks of its own; an append shreds the declared paths when its
@@ -1335,11 +1335,7 @@ public sealed class VortexDataset : IAsyncDisposable, Buffers.IHeldMemory
         write = write with { HashedUnitBytes = HashedUnitBytes };
 
         // The session's degree and its lanes, which every writer of the session shares.
-        // A job's writer takes first from what it reserved on the job's flow (JobMemory.WriterReserve).
-        Buffers.WorkAccount? account = budget is null ? null
-            : reserve is null ? new Buffers.WorkAccount(budget, "writer")
-            : new Buffers.ReservingAccount(budget, "writer", reserve);
-        return new ObjectOutput(this, identity, key, sink.Pending, VortexFileWriter.Create(sink, schema.DType, write, _options.Session, account), started, generation);
+        return new ObjectOutput(this, identity, key, sink.Pending, VortexFileWriter.Create(sink, schema.DType, write, _options.Session, held.Part()), started, generation);
     }
 
     /// <summary>

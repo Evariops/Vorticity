@@ -232,7 +232,8 @@ public sealed class ReadContractTests
         Assert.True(groups.Metrics.Batches > 0, "the groups were answered without reading a batch");
         Assert.Equal(0, groups.Metrics.BlocksDecoded);
 
-        Scan<Reading> sum = file.Scan<Reading>();
+        // Read, though the file's statistics state it.
+        Scan<Reading> sum = file.Scan<Reading>().With(new ScanOptions { UseStatistics = false });
         long expected = 0;
         for (int row = 0; row < ContractFile.Rows; row++)
         {

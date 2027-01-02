@@ -43,6 +43,24 @@ Those operators run on the client, over rows that are already materialised. Ever
 of `ToRecordsAsync` is pushed into the scan, nothing to the right of it is, and the code shows where
 the line falls.
 
+## The first rows of each value
+
+`TakeBy` keeps a few rows of each value of a key, in the scan's order. The three hottest readings of each city:
+
+```csharp
+await foreach (Reading r in file.Scan<Reading>()
+    .OrderByDescending(r => r.Celsius)
+    .TakeBy(3, r => r.City)
+    .ToRecordsAsync(ct))
+{
+    Console.WriteLine($"{r.City}: {r.Celsius} on day {r.Day}");
+}
+```
+
+Without an order, the first rows of a value are those the file holds first. A key of several columns is a
+tuple, `r => (r.City, r.Day)`. The result is a scan like any other, so `Where`, `GroupBy` or `CountAsync` go on
+from the rows kept. The scan reads the key and the order alone, then the other columns at the rows it keeps.
+
 ## What it costs
 
 Measured on the demonstration file, a million rows, warmed up, the best of five passes:

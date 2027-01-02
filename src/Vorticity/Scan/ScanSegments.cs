@@ -118,7 +118,7 @@ internal sealed class ScanSegments : IDisposable
     /// <summary>
     /// <see cref="Claim(SegmentRequestSet, long, SegmentWaiter?, ReadOnlySpan{SegmentSpec}, ReadOnlySpan{long})"/>, which
     /// says in <paramref name="claimed"/> the bytes of the segments this call claimed for the batch, its own and those it
-    /// reads along: what the batch is about to read, as the file's footer says it, for a scan that reserves a read's
+    /// reads along: what the batch is about to read, as the file's footer says it, for a scan that asks for a read's
     /// bytes before it makes it.
     /// </summary>
     internal bool Claim(
@@ -477,6 +477,32 @@ internal sealed class ScanSegments : IDisposable
                 Truncate(kept);
             }
         }
+    }
+
+    /// <summary>
+    /// Lets go of the segments batches past <paramref name="batch"/> read first, for want of room: whoever still asks for one
+    /// reads it again, and a batch that holds one keeps its own reference. False when none was held.
+    /// </summary>
+    internal bool Forget(long batch)
+    {
+        bool any = false;
+        using (Enter())
+        {
+            for (int i = 0; i < _count; i++)
+            {
+                ref Entry entry = ref Entries[i];
+                if (entry.Owner is { } owner && entry.Claimant > batch)
+                {
+                    owner.Release();
+                    entry.Owner = null;
+                    entry.View = default;
+                    entry.Dead = true;
+                    any = true;
+                }
+            }
+        }
+
+        return any;
     }
 
     /// <summary>

@@ -37,7 +37,7 @@ namespace Vorticity.Buffers;
 /// The process's pool keeps every block given back, with no count or budget of its own: it never keeps more than
 /// was rented at once, and the registry of kept memory (<see cref="HeldMemory"/>) takes back what it keeps above its
 /// floor. It lets go of the blocks that sat parked since it was last asked, after each collection of the oldest
-/// generation and at each turn of the registry's slow timer; everything above its floor when a reservation needs the
+/// generation and at each turn of the registry's slow timer; everything above its floor when the work needs the
 /// room or the machine's memory load is high. A pool made with a count per class keeps that count, and never goes
 /// below it unless trimmed.
 /// </para>
@@ -209,7 +209,7 @@ internal sealed class BlockPool : IHeldMemory
         // its slabs, and the job lost the object it was writing (2026-11-21).
         if (length <= MaxPooledLength && RentKept(length, capacity) is { } kept)
         {
-            if (!account.TryTake(capacity, reserved: 0, kept: true))
+            if (!account.TryTake(capacity))
             {
                 // Told as rented and given back, for what watches the blocks; counted nowhere, the release parks it again.
                 Watch?.Rented(kept);
@@ -233,14 +233,23 @@ internal sealed class BlockPool : IHeldMemory
         bool reused;
         try
         {
-            owner = RentCore(length, alignment, out reused);
+            try
+            {
+                owner = RentCore(length, alignment, out reused);
+            }
+            catch (OutOfMemoryException)
+            {
+                // What the process keeps for its next work goes first, which the collector could not take.
+                QueryMemoryBudget.Process.MakeRoom();
+                owner = RentCore(length, alignment, out reused);
+            }
         }
         catch (OutOfMemoryException)
         {
-            // The heap held to its limit had no room for the block, the pool's own memory given back first: a refusal the
-            // work recovers from, as its budget's, rather than the collector's exception, which ends a host.
+            // The heap held to its limit has no room for the block even then: a refusal the work recovers from, as its
+            // budget's, rather than the collector's exception, which ends a host.
             account.Give(capacity);
-            throw account.Refused(capacity);
+            throw account.HeapRefused(capacity);
         }
         catch
         {

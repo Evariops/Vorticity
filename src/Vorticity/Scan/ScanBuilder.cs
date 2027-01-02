@@ -8,6 +8,7 @@ using Vorticity.Columns;
 using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Types;
 
 namespace Vorticity.Scanning;
@@ -121,27 +122,22 @@ internal sealed class ScanBuilder
 
     /// <summary>
     /// Has this scan of rows read ahead, over a source whose read is a round trip, as many of its splits as a pass's lanes
-    /// keep in flight together (<see cref="AggregationEngine.TotalAhead"/>), whatever its own lanes, which decode no more of
-    /// them at once than they would: reserved in <paramref name="question"/>'s memory as a pass reserves them, or in one of
-    /// its own for a scan asked of no question, half as many at a time while they would take more than a quarter of what the
-    /// budget has left, the rest being for the operators the rows go to, and none below two, the scan then reading what it
-    /// decodes. A scan whose splits all lie in the same chunks has none to read ahead, and the small objects of a dataset read
-    /// side by side would each reserve several. The reservation, held while the scan reads; the default when it reads none ahead.
+    /// keep in flight together, or as a quarter of its memory holds (<see cref="ReadAheadPool.Within"/>), whatever its own
+    /// lanes, which decode no more of them at once than they would. A scan whose splits all lie in the same chunks has none to
+    /// read ahead.
     /// </summary>
-    internal QueryMemory.Reservation ReserveReadsAhead(QueryMemory? question)
+    internal ScanBuilder WithReadsAhead()
     {
-        if (_file.Source.CostsNoRoundTrip || LargestSplitBytes(ahead: true) is not (> 0 and var split))
+        if (!_file.Source.CostsNoRoundTrip && LargestSplitBytes(ahead: true) is > 0 and var split)
         {
-            return default;
+            long limit = _work?.Limit ?? QueryMemoryBudget.Of(_file.Session).LeastCeiling;
+            if (ReadAheadPool.Within(limit, split, AggregationEngine.ReadAheadMost) is > 0 and var ahead)
+            {
+                WithReadAhead(ReadAheadPool.ForRows(ahead));
+            }
         }
 
-        QueryMemory.Reservation reserved = ReadAheadPool.Reserve(question, _file.Session, split, AggregationEngine.ReadAheadMost, out int ahead);
-        if (ahead > 0)
-        {
-            WithReadAhead(ReadAheadPool.ForRows(ahead));
-        }
-
-        return reserved;
+        return this;
     }
 
     /// <summary>Lets the decoders deliver dictionary and run-end columns in their encoded form.</summary>
@@ -205,16 +201,16 @@ internal sealed class ScanBuilder
     private ZoneKeyReads.Request? _zoneKeys;
 
     /// <summary>
-    /// Counts the scan's blocks, its reads' and its batches', for <paramref name="account"/>: the question the scan serves.
-    /// Null, the scan counts under an account of its own, under its session's memory budget, closed when it ends.
+    /// Takes the scan's memory, its reads' and its batches', in <paramref name="work"/>, that of the question the scan serves.
+    /// Null, the scan begins a work of its own under its session's budget, which ends with it.
     /// </summary>
-    internal ScanBuilder WithAccount(Buffers.MemoryAccount? account)
+    internal ScanBuilder WithWork(Work? work)
     {
-        _account = account;
+        _work = work;
         return this;
     }
 
-    private Buffers.MemoryAccount? _account;
+    private Work? _work;
 
     /// <summary>
     /// Reads a part of a chunk by its granules alone (spec C, 2), where <paramref name="geometry"/> knows the chunk's tree
@@ -822,7 +818,7 @@ internal sealed class ScanBuilder
         batches = new BatchAsyncEnumerable(
             _file, tree, read, keep, plan, _degree, _filter, _take, _metrics, _reverse && _orderPath is null, _question)
         {
-            Account = _account,
+            Work = _work,
             Prefetch = _prefetch,
             ConsumerHoldsLane = _consumerLane,
             Handover = _handover,
@@ -842,7 +838,7 @@ internal sealed class ScanBuilder
                 batches, _filter, _orderPath, _orderComposite, _descending, _prune, _indexes, (int)cap, nulls)
             {
                 Excluded = excluded,
-                InRowOrder = excluded is null ? (left, live, held) => InRowOrderAsync(tree, left, read, keep, live, held) : null,
+                InRowOrder = excluded is null ? (left, live, held, work) => InRowOrderAsync(tree, left, read, keep, live, held, work) : null,
             };
         }
 
@@ -1010,12 +1006,15 @@ internal sealed class ScanBuilder
         (RowRange rows, _, long cap) = Frame(tree);
         SplitPlan plan = SplitPlan.Compute(tree, rows, read.RootMask, cap, _windowRows);
         FieldMask mask = read.RootMask;
-        return SegmentsAhead.Serves(tree, in mask, plan, granules: false)
-            ? new SegmentsAhead(_file, tree, in mask, plan, ranges, lanes, places, live, take: null, forRows: false, pool, cancellationToken)
-            {
-                Account = _account ?? QueryMemoryBudget.Of(_file.Session).Account,
-            }
-            : null;
+        if (!SegmentsAhead.Serves(tree, in mask, plan, granules: false))
+        {
+            return null;
+        }
+
+        SegmentsAhead reads = new SegmentsAhead(
+            _file, tree, in mask, plan, ranges, lanes, places, live, take: null, forRows: false, pool, cancellationToken);
+        reads.Under(_work);
+        return reads;
     }
 
     /// <summary>
@@ -1058,7 +1057,7 @@ internal sealed class ScanBuilder
 
         Compute.ZonePruningPlan.PruningPlan pruning = _filter is not null && _prune
             ? await Compute.ZonePruningPlan
-                .PlanAsync(_file, tree, _filter, cancellationToken, steps: null, metrics: null, _indexes, proofs: terminal && extreme is null, question: _question)
+                .PlanAsync(_file, tree, _filter, cancellationToken, steps: null, metrics: null, _indexes, proofs: terminal && extreme is null, question: _question, degree: _degree)
                 .ConfigureAwait(false)
             : default;
         if (extreme is not null && (_tiers & TerminalTiers.ZoneBounds) != 0)
@@ -1277,7 +1276,7 @@ internal sealed class ScanBuilder
         List<PruningStep> steps = [];
         Compute.ZonePruningPlan.PruningPlan pruning = analyze && _filter is not null && _prune
             ? await Compute.ZonePruningPlan
-                .PlanAsync(_file, tree, _filter, cancellationToken, steps, metrics: null, _indexes, Scope(tree, rows, natural), proofs: true)
+                .PlanAsync(_file, tree, _filter, cancellationToken, steps, metrics: null, _indexes, Scope(tree, rows, natural), proofs: true, degree: _degree)
                 .ConfigureAwait(false)
             : default;
         Compute.BlockMask? live = pruning.Live;
@@ -1853,10 +1852,10 @@ internal sealed class ScanBuilder
             counts[c] = new Types.Variants.EdgeCounts();
         }
 
-        using CensusMemory memory = new CensusMemory(question.Memory);
+        using CensusMemory memory = new CensusMemory(question.Work);
         try
         {
-            await foreach (PartRows part in PartRowsAsync(verdicts, judge, columns, keys, question.Memory, cancellationToken).ConfigureAwait(false))
+            await foreach (PartRows part in PartRowsAsync(verdicts, judge, columns, keys, question.Work, cancellationToken).ConfigureAwait(false))
             {
                 RecordBatch batch = part.Batch;
                 long heldKeys = 0;
@@ -1879,7 +1878,7 @@ internal sealed class ScanBuilder
                     heldKeys += kept[c].HeldKeys + others[c].HeldKeys + counts[c].Count;
                 }
 
-                if (!await memory.TryHoldAsync(heldKeys, cancellationToken).ConfigureAwait(false))
+                if (!memory.TryHold(heldKeys))
                 {
                     // Each path counted once for the rows kept and the others, which a directory's entries are set against whole.
                     Sum();
@@ -1965,11 +1964,11 @@ internal sealed class ScanBuilder
     /// not left out by <paramref name="judge"/>; a row of a group not kept in part, which a split wider than a group brings,
     /// neither. A shredded variant column is read as its shredding holds it, of its keys those <paramref name="keys"/> names
     /// alone, when the filter reads no variant column, which it evaluates put back. The groups are the live blocks of one scan,
-    /// which reads each chunk once and, over a store whose read is a round trip, reads ahead under <paramref name="memory"/>:
+    /// which reads each chunk once and, over a store whose read is a round trip, reads ahead, in the memory of <paramref name="work"/>:
     /// a scan a run of groups asked for a chunk eight runs lie in eight times, one round trip after the other.
     /// </summary>
     private async IAsyncEnumerable<PartRows> PartRowsAsync(
-        Types.Variants.GroupVerdicts verdicts, KeptRows judge, List<FieldExpr> columns, Types.Variants.ApartKeys keys, QueryMemory? memory,
+        Types.Variants.GroupVerdicts verdicts, KeptRows judge, List<FieldExpr> columns, Types.Variants.ApartKeys keys, Work? work,
         [System.Runtime.CompilerServices.EnumeratorCancellation] System.Threading.CancellationToken cancellationToken)
     {
         bool apart = columns.Count > 0 && (_filterPaths ?? []).TrueForAll(path => !ReadsVariant(path));
@@ -2016,7 +2015,7 @@ internal sealed class ScanBuilder
             ScanProjection.IncludeField(_file.DType, path, fields, nameof(columns));
         }
 
-        using QueryMemory.Reservation ahead = read.ReserveReadsAhead(memory);
+        read.WithWork(work).WithReadsAhead();
         await foreach (RecordBatch batch in (apart ? read.ApartAsync(keys, ApartVariants.Presence) : read.ExecuteAsync()).WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             int count = batch.RowCount;
@@ -2226,8 +2225,7 @@ internal sealed class ScanBuilder
         return new TerminalScan(
             _file, tree, _filter, rows, wholeFile, cap, read, _take, _prune, _tiers, _metrics, _indexes, excluded, keys, _granules, _degree)
         {
-            // Under its session's budget, as a scan counts: a session that sets its own held its terminals to the process's.
-            Account = _account ?? QueryMemoryBudget.Of(_file.Session).Account,
+            Work = _work,
         };
     }
 
@@ -2296,22 +2294,22 @@ internal sealed class ScanBuilder
             : ScanAsync(reverse: false);
 
         FilteredBatches ScanAsync(bool reverse) => new FilteredBatches(
-            new BatchAsyncEnumerable(_file, tree, read, keep, plan, _degree, filter, null, _metrics, reverse) { Account = _account },
+            new BatchAsyncEnumerable(_file, tree, read, keep, plan, _degree, filter, null, _metrics, reverse) { Work = _work },
             filter, _prune, _indexes, rows);
     }
 
     /// <summary>
     /// The rows of <paramref name="rows"/> a key-ordered scan reads of a column whose rows lie in its order, those of the
     /// blocks <paramref name="live"/> holds: a scan of them in file order, or from the last when the order descends, that
-    /// goes on from what the walk before it left <paramref name="held"/>.
+    /// goes on from what the walk before it left <paramref name="held"/>, in its <paramref name="work"/>.
     /// </summary>
-    private IAsyncEnumerable<RecordBatch> InRowOrderAsync(LayoutTree tree, RowRange rows, ScanProjection read, ScanProjection keep, BlockMask? live, ScanSegments held)
+    private IAsyncEnumerable<RecordBatch> InRowOrderAsync(LayoutTree tree, RowRange rows, ScanProjection read, ScanProjection keep, BlockMask? live, ScanSegments held, Work work)
     {
         long natural = Math.Min(SplitPlan.NaturalBatchRows(tree), int.MaxValue);
         SplitPlan plan = SplitPlan.Compute(tree, rows, read.RootMask, Capped(_filter is null ? WindowBatch(natural) : natural), _windowRows);
         BatchAsyncEnumerable batches = new BatchAsyncEnumerable(_file, tree, read, keep, plan, _degree, _filter, null, _metrics, _descending)
         {
-            Account = _account,
+            Work = work,
             Prefetch = _prefetch,
             ConsumerHoldsLane = _consumerLane,
             GoesOnFrom = held,

@@ -55,13 +55,20 @@ internal static class Slabs
     // slabs and the newest come back empty first.
     private static readonly List<Slab> s_slabs = [];
 
+    // Those of what a cache keeps, apart: a slab goes once all its pieces are back, and one small segment kept for an hour held
+    // 32 MiB of the work's. The oldest first too.
+    private static readonly List<Slab> s_lasting = [];
+
     private static long s_heldBytes;
     private static long s_pieceBytes;
 
     /// <summary>The bytes of the slabs alive: what the blocks cut from them hold, and what they hold free between them.</summary>
     internal static long HeldBytes => Atomic.Read(ref s_heldBytes);
 
-    /// <summary>The bytes of the pieces cut from the slabs and not given back: the blocks they are.</summary>
+    /// <summary>
+    /// The bytes of the pieces cut from the slabs and not given back: the blocks they are. The slabs of what is kept count whole
+    /// (<see cref="TryTakeLasting"/>), since the work's next blocks take nothing of what they hold free.
+    /// </summary>
     internal static long PieceBytes => Atomic.Read(ref s_pieceBytes);
 
     /// <summary>
@@ -129,10 +136,10 @@ internal static class Slabs
                 return (held, array, offset, false);
             }
 
-            // A new slab holds more than the piece rented from it, which its account reserved: its free part is counted here,
+            // A new slab holds more than the piece rented from it, which its account counts: its free part is counted here,
             // under the gate that makes slabs one at a time, and only when the process's budget has room for it. Counted after
             // the slab was made and outside the gate, eight workers that each made a slab of 64 MiB for a block of 32 passed
-            // their reservations together, and the heap held to 1 GiB ran out (2026-11-29, vortex-queries --micro churn).
+            // their budgets together, and the heap held to 1 GiB ran out (2026-11-29, vortex-queries --micro churn).
             int span = SpanFor(bytes);
             if (!QueryMemoryBudget.SlabRoom(span, bytes))
             {
@@ -154,6 +161,59 @@ internal static class Slabs
             Atomic.Add(ref s_pieceBytes, bytes);
             ProcessHeap.Allocated(made.Bytes);
             return (made, made.Array, made.Base + (made.TryTake(order) << PageShift), true);
+        }
+    }
+
+    /// <summary>
+    /// A piece of <paramref name="bytes"/> (<see cref="Cuts"/>) for what is kept past the work that read it, as
+    /// <see cref="TryTake"/> gives it: of slabs that hold nothing else, so that it keeps none of the work's from going.
+    /// </summary>
+    internal static (Slab Slab, byte[] Array, int Offset)? TryTakeLasting(int bytes)
+    {
+        int order = BitOperations.Log2((uint)bytes) - PageShift;
+        lock (Gate)
+        {
+            foreach (Slab slab in s_lasting)
+            {
+                if (slab.Holds(order))
+                {
+                    return (slab, slab.Array, slab.Base + (slab.TryTake(order) << PageShift));
+                }
+            }
+
+            int span = SpanFor(bytes);
+            if (!QueryMemoryBudget.SlabRoom(span, bytes))
+            {
+                return null;
+            }
+
+            Slab made;
+            try
+            {
+                made = new Slab(span) { Lasts = true };
+            }
+            catch (OutOfMemoryException)
+            {
+                return null;
+            }
+
+            s_lasting.Add(made);
+            Atomic.Add(ref s_heldBytes, made.Bytes);
+            Atomic.Add(ref s_pieceBytes, made.Bytes);
+            ProcessHeap.Allocated(made.Bytes);
+            return (made, made.Array, made.Base + (made.TryTake(order) << PageShift));
+        }
+    }
+
+    /// <summary>The slabs of what is kept (<see cref="TryTakeLasting"/>).</summary>
+    internal static int Lasting
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return s_lasting.Count;
+            }
         }
     }
 
@@ -204,13 +264,18 @@ internal static class Slabs
         bool empty;
         lock (Gate)
         {
-            Atomic.Add(ref s_pieceBytes, -bytes);
+            if (!slab.Lasts)
+            {
+                Atomic.Add(ref s_pieceBytes, -bytes);
+            }
+
             slab.Give((offset - slab.Base) >> PageShift, BitOperations.Log2((uint)bytes) - PageShift);
             empty = slab.IsEmpty;
             if (empty)
             {
-                s_slabs.Remove(slab);
+                (slab.Lasts ? s_lasting : s_slabs).Remove(slab);
                 Atomic.Add(ref s_heldBytes, -slab.Bytes);
+                Atomic.Add(ref s_pieceBytes, slab.Lasts ? -slab.Bytes : 0);
                 ProcessHeap.LetGo(slab.Bytes);
             }
         }
@@ -293,6 +358,9 @@ internal static class Slabs
 
         /// <summary>Where the slab's span starts in its array: the first byte aligned to 64.</summary>
         internal int Base { get; }
+
+        /// <summary>Whether its pieces are of what a cache keeps, and no block of the work is cut from it (<see cref="TryTakeLasting"/>).</summary>
+        internal bool Lasts { get; init; }
 
         /// <summary>Whether every piece came back.</summary>
         internal bool IsEmpty => _taken == _past;

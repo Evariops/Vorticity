@@ -64,7 +64,7 @@ public sealed class CountedMemoryTests(MemoryWallTests.Files files) : IClassFixt
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = 1;
-            options.MemoryBudget = new QueryMemoryBudget(BudgetMebibytes << 20);
+            options.MemoryBudget = Budgets.Of(BudgetMebibytes << 20);
         });
         await using VortexFile file = await session.OpenAsync(files.ManyPath, cancellationToken: Ct);
         _ = HeldMemory.GiveBack(long.MaxValue);

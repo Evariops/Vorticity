@@ -150,15 +150,8 @@ public sealed partial class Scan<TRecord>
     internal async ValueTask<T> ScalarAsync<T>(Sym<T> aggregate, CancellationToken cancellationToken)
     {
         ResultNode<T> node = AggregationPlan.Result(aggregate);
-        AggregationOutcome outcome = await Host.RunAsync(new AggregationPlan([node], []), cancellationToken).ConfigureAwait(false);
-        try
-        {
-            return node.Bind(outcome)(0);
-        }
-        finally
-        {
-            outcome.Delivered();
-        }
+        using AggregationAnswer answer = await Host.RunAsync(new AggregationPlan([node], []), cancellationToken).ConfigureAwait(false);
+        return node.Bind(answer.Outcome)(0);
     }
 
     /// <summary>The scan as the aggregation engine sees it.</summary>

@@ -354,6 +354,13 @@ slows a put rather than failing it: the body is written in slices of 256 KiB, ea
 deadline back. An attempt abandoned before its body ends is cancelled, which closes its connection
 rather than draining it.
 
+The first attempt of a read, which sends no body, waits less once sixteen reads were answered: the mean of
+their first bytes and four times its mean deviation, as TCP waits for an acknowledgement ([RFC
+6298](https://www.rfc-editor.org/rfc/rfc6298)), two seconds at the least (`Http/FirstByteWait.cs`). A request
+lost on a bad connection is then sent again at once, where it held a whole question back for fifteen seconds.
+The attempts that follow have the whole deadline, and their answers count: a service that slows down as a
+whole is waited for longer a few reads later. The retry spends the budget as any other.
+
 | outcome | what the client does |
 |---|---|
 | 500, 502, 503, 504, 429, a connection refused or reset, a deadline missed | retried with exponential backoff and full jitter, from 50 ms to 20 s, honouring `Retry-After`, while the store's retry budget allows |
@@ -846,7 +853,7 @@ process to run beside the application, the companion weighed in §10.6.
 threshold, the bytes are held and sent in one put at completion, with their checksum in a header.
 Past it, the upload starts a multipart upload, sends each part as it fills and lets the pipe's
 backpressure slow the writer when the link is the bottleneck. The parts in flight, four by default,
-are held in buffers reserved through the memory governor. Completion sends the last part and
+are held in buffers counted in the memory of whoever writes. Completion sends the last part and
 completes the upload with the whole object's checksum. A writer that is abandoned cancels the
 upload at once, its parts in flight included, and aborts it under a deadline of its own, 30 seconds,
 so that a caller who gave up is not held by the abort, and an upload the abort could not reach is
@@ -1227,7 +1234,7 @@ it, and an option turns it on once it does.
 |---|---|---|
 | S3 is sent XXH3-128 in one request | CRC-64/NVME on every put | the byte order of `x-amz-checksum-xxhash128` is to check against the service first, as [the checksums](#113-checksums) ask |
 | `x-ms-content-crc64` as Azure's reference shows it | low byte first, as Azure's SDK sends it | to check against the service |
-| the parts in flight reserved through the memory governor | bounded by `PartsInFlight`, and a conditional put held whole by `MaxHeldBytes` | the governor's reservation of upload buffers comes in a change of its own |
+| the parts in flight counted in the memory of whoever writes | bounded by `PartsInFlight`, and a conditional put held whole by `MaxHeldBytes` | a store knows no work: counting its upload buffers comes in a change of its own |
 | a dataset sends its data object's parts as it writes | the object goes up at the commit, from the dataset's buffer | the dataset holds the object until then anyway, and the gain of an early start is to measure against a service |
 | a completion answered 409 starts a new upload | it does when the content can be sent again, held in memory or spooled, and throws for a stream sent as it was read | a stream is read once |
 | Cloud Storage takes a conditional put up to 5 TiB | from bytes in memory or spooled on disk, and from a stream held in memory up to `MaxHeldBytes` | the service takes no precondition on the parts of an upload |

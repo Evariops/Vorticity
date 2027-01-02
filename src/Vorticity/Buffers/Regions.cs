@@ -51,6 +51,13 @@ internal static class Regions
     /// <summary>The bytes of a large region of the collector's heaps: 32 MiB unless its heap is small for its number of heaps.</summary>
     internal static int LargeBytes { get; } = ReadLargeBytes();
 
+    /// <summary>
+    /// What the collector may commit past what is in use, before it collects of itself: what it lets the process allocate between two
+    /// collections of the youngest objects, on every heap, and a basic region an age of them and one more. It sets the first by the
+    /// processor's cache as it starts, 16 MiB here and 128 there, and a limit set later does not lower it.
+    /// </summary>
+    internal static long WorkingBytes { get; } = ReadWorkingBytes();
+
     /// <summary>The bytes of a pinned array alone in a region of <paramref name="span"/> bytes, a multiple of <see cref="LargeBytes"/>: the region filled but for a page.</summary>
     internal static int ArrayBytes(long span) => checked((int)(span - Environment.SystemPageSize - FitBytes));
 
@@ -82,6 +89,13 @@ internal static class Regions
 
         long large = basic * LargeFactor;
         return BitOperations.IsPow2(large) && large is >= 1 << 20 and <= 1 << 30 ? (int)large : DefaultLargeBytes;
+    }
+
+    private static long ReadWorkingBytes()
+    {
+        IReadOnlyDictionary<string, object> settings = GC.GetConfigurationVariables();
+        long heaps = Math.Max(1, Number(settings, "HeapCount"));
+        return heaps * (Math.Max(0, Number(settings, "GCGen0MaxBudget")) + ((RegionsPerHeap - (2 * LargeFactor)) * (LargeBytes / LargeFactor)));
     }
 
     /// <summary>The setting <paramref name="name"/> as a number, 0 when the collector reports none.</summary>

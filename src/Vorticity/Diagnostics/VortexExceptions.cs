@@ -136,22 +136,22 @@ public sealed class VortexSchemaException : VortexException
 }
 
 /// <summary>
-/// Thrown when a query needs more memory than its <see cref="QueryMemoryBudget"/> grants, and nothing it
-/// holds can go to disk; or more scratch than its <see cref="ScratchBudget"/> grants, or than its
-/// directory's free space leaves. The message names the operator, its groups and the bytes it asked
-/// for, and what to change. The query has given back everything it held, its scratch files included.
+/// Thrown when one thing that nothing cuts, a value or a block of a file, is larger than the <see cref="QueryMemoryBudget"/>
+/// of a query, whose lack of memory otherwise shows in its time alone; or when it needs more scratch than its
+/// <see cref="ScratchBudget"/> grants, or than its directory's free space leaves. The message says the bytes asked for, and
+/// what to change. The query has given back everything it held, its scratch files included.
 /// </summary>
 public sealed class VortexMemoryException : VortexException
 {
     /// <summary>A query out of memory, described by <paramref name="message"/>.</summary>
-    /// <param name="message">The operator, its groups, the bytes it held and asked for, and the budget's ceiling.</param>
+    /// <param name="message">What asked for memory, the bytes it held and asked for, and the budget's ceiling.</param>
     public VortexMemoryException(string message)
         : base(message)
     {
     }
 
     /// <summary>A query out of memory, described by <paramref name="message"/>, found through <paramref name="innerException"/>.</summary>
-    /// <param name="message">The operator, its groups, the bytes it held and asked for, and the budget's ceiling.</param>
+    /// <param name="message">What asked for memory, the bytes it held and asked for, and the budget's ceiling.</param>
     /// <param name="innerException">The cause.</param>
     public VortexMemoryException(string message, Exception innerException)
         : base(message, innerException)
@@ -159,24 +159,14 @@ public sealed class VortexMemoryException : VortexException
     }
 
     /// <summary>
-    /// The bytes a step of a compaction job lacked, when the refusal is of a block the step had not reserved under an
-    /// account that reserves (<see cref="Buffers.CountedAccount"/>): the step reserves them, waiting for the job to make
-    /// room, and runs again. 0 for any other refusal, which fails what asked.
-    /// </summary>
-    internal long ShortOfRoom { get; set; }
-
-    /// <summary>Whether the budget did not hold the first groups of an order, kept alone as the rows come: the question is asked again of every group, which go to the scratch.</summary>
-    internal bool OfTop { get; set; }
-
-    /// <summary>
-    /// The bytes a question asked and was not granted, for the piece of its work that asked them to wait for and start again
-    /// (<see cref="Vorticity.Aggregating.MemoryStep"/>); 0 for a refusal no wait would change, a scratch out of space.
+    /// The bytes of the block an account refused, for whoever asked for it to wait for, and make what it was doing again
+    /// (<see cref="Paging.Room"/>, <see cref="Paging.Workspace"/>); 0 for a failure no wait would change.
     /// </summary>
     internal long Asked { get; init; }
 }
 
 /// <summary>
-/// What a decode throws, in a scan whose consumer reserves its memory, when it meets a chunk another lane of the scan is
+/// What a decode throws, in a scan whose consumer takes its batches over, when it meets a chunk another lane of the scan is
 /// decoding whole at that moment: its split is run again once that decode is published, and borrows it, rather than
 /// decode the chunk too into blocks of its own.
 /// </summary>
@@ -184,31 +174,6 @@ internal sealed class ChunkBusyException(long key) : Exception("A chunk another 
 {
     /// <summary>The key the chunk is retained under, which the scan's table tells once it is published or given up (<c>RetainedChunks.WhenFreeAsync</c>).</summary>
     internal long Key => key;
-}
-
-/// <summary>
-/// What a scan whose consumer reserves its memory throws, on the consumer's flow, when a reservation the scan cannot go on
-/// without was not granted, the consumer's job having given back all it had started ahead
-/// (<see cref="MemoryReserve.RaiseAsync"/>). A compaction's merge ends then at the key it reached and commits what it
-/// merged: nothing is thrown away, and nothing waits on memory only that merge holds.
-/// </summary>
-internal sealed class ReserveExhaustedException(long bytes, Exception? refusal = null) : Exception(
-    refusal is null
-        ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"A reservation of {bytes:N0} bytes was not granted, everything started ahead given back.")
-        : "A block no reservation covers was refused: " + refusal.Message,
-    refusal)
-{
-    /// <summary>The bytes asked for.</summary>
-    internal long Bytes => bytes;
-
-    /// <summary>
-    /// The bound of the object a merge was opening when the reservation was not granted, which its rows lie at or past;
-    /// null when it was not opening one: an input it was taking the next batch of, whose next key nothing says.
-    /// </summary>
-    internal ReadOnlyMemory<byte>? Opening { get; set; }
-
-    /// <summary>The reserve that did not grant them: its input needs that much past what it held, which the job's next plan counts it at.</summary>
-    internal MemoryReserve? Reserve { get; init; }
 }
 
 /// <summary>The component kinds the library's own refusals name.</summary>

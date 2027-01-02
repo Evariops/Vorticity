@@ -85,7 +85,7 @@ public sealed partial class GrowthAllocationTests
     /// <summary>The most a growth held of a budget that grants it all, on one lane.</summary>
     private static async Task<long> PeakAsync(string path)
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget budget = Budgets.Of(1L << 30);
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = 1;

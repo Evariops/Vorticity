@@ -626,50 +626,6 @@ public sealed partial class DatasetCompactionLanesTests
     }
 
     /// <summary>
-    /// A job's advances, its flows' units ahead of what they must do: admitted while their part's share holds them past what
-    /// the part holds (<see cref="JobShares"/>) and the room the jobs' budget leaves holds them, a window decoded ahead and a
-    /// slice merged ahead past what its writer was priced at and does not hold yet, a block in flight past nothing; refused,
-    /// and counted, past their share or once other work holds the room.
-    /// </summary>
-    [Fact]
-    public async Task AJobAdmitsItsUnitsAheadWhileItsRoomHoldsThemTheWriterFirst()
-    {
-        Vorticity.QueryMemoryBudget jobs = new Vorticity.QueryMemoryBudget(64L << 20, Vorticity.QueryMemoryBudget.Process);
-        await using MemoryObjectStore store = new MemoryObjectStore();
-        await using VortexSession session = VortexSession.Create(options => options.JobMemoryBudget = jobs);
-        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Doc.Schema, OptionsOf(session), Ct);
-        JobMemory memory = new JobMemory(dataset);
-        await using (memory.ConfigureAwait(false))
-        {
-            memory.WriterPrice = 16L << 20;
-            Assert.Equal(new JobShares(Inputs: 40_265_320, MergeAhead: 40_265_320, Writer: 26_843_544, GroupsWaiting: 0), memory.Shares);
-
-            // Room for all: 64 MiB free. The inputs' share, 38.4 MiB, holds a slice of 32 and not one of 40; the writer's,
-            // 25.6 MiB, a block of 8 and not one of 30.
-            Assert.True(memory.AdmitsRead(8L << 20));
-            Assert.True(memory.AdmitsWrite(8L << 20));
-            Assert.True(memory.AdmitsMerge(32L << 20));
-            Assert.False(memory.AdmitsMerge(40L << 20));
-            Assert.False(memory.AdmitsWrite(30L << 20));
-
-            // Other work holds 44 MiB: 20 left, of which the writer may take 16 more; a window of 8 waits, a block goes.
-            Assert.True(jobs.TryReserve(44L << 20));
-            try
-            {
-                Assert.False(memory.AdmitsRead(8L << 20));
-                Assert.False(memory.AdmitsMerge(8L << 20));
-                Assert.True(memory.AdmitsWrite(8L << 20));
-                Assert.True(memory.AdmitsRead(4L << 20));
-                Assert.Equal((1, 2, 1), memory.HeldBack);
-            }
-            finally
-            {
-                jobs.Release(44L << 20);
-            }
-        }
-    }
-
-    /// <summary>
     /// A consolidation of appends whose objects keep a path directory of their variant column: its first pass counts each from
     /// its directory alone, the rows' value bytes included, and reads none of their rows; its objects shred what a pass that
     /// read them would have chosen, and hold every row.

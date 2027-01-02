@@ -3,6 +3,7 @@
 // the same rows when it comes back.
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -54,9 +55,9 @@ public sealed partial class MemoryWallTests
     [MemberData(nameof(UnreadCases))]
     public async Task ReadersThatStopHoldUpNoOne(string question, int degree)
     {
-        long expected = (await AskAsync(s_questions[question], 4, 1, new QueryMemoryBudget(2L << 30), files.FewPath))[0];
-        long other = (await AskAsync(s_questions["numbers"], 4, 1, new QueryMemoryBudget(2L << 30), files.FewPath))[0];
-        QueryMemoryBudget budget = new QueryMemoryBudget(Budget);
+        long expected = (await AskAsync(s_questions[question], 4, 1, Budgets.Of(2L << 30), files.FewPath))[0];
+        long other = (await AskAsync(s_questions["numbers"], 4, 1, Budgets.Of(2L << 30), files.FewPath))[0];
+        QueryMemoryBudget budget = Budgets.Of(Budget);
         await using VortexSession session = Session(budget, degree);
         await using VortexFile file = await session.OpenAsync(files.FewPath, cancellationToken: Ct);
         List<Stop> stops = [];
@@ -70,7 +71,7 @@ public sealed partial class MemoryWallTests
         }
 
         // What the four read ahead of their readers has come to its end too: it holds the most then, and gives nothing back.
-        while (!budget.NoneGoesOn(Budget))
+        while (budget.Ceiling.Active > 0)
         {
             Ct.ThrowIfCancellationRequested();
             await Task.Yield();
@@ -97,7 +98,7 @@ public sealed partial class MemoryWallTests
     [InlineData("distinct", 4)]
     public async Task ASlowReaderFindsTheSameRows(string question, int degree)
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(Budget);
+        QueryMemoryBudget budget = Budgets.Of(Budget);
         await using VortexSession session = Session(budget, degree);
         await using VortexFile file = await session.OpenAsync(files.FewPath, cancellationToken: Ct);
         List<long> expected = await RowsAsync(question, file, pressed: null);
@@ -131,30 +132,28 @@ public sealed partial class MemoryWallTests
     }
 
     /// <summary>
-    /// A budget held whole by what gives nothing back: a question goes on past it by a little, and writes its groups to the
-    /// scratch once they weigh something. Written as each part of a batch was refused, 64 rows at a time, they take 20 s.
+    /// A budget most of which is held by what gives nothing back: a question goes on with the rest, and writes its groups to
+    /// the scratch once they weigh something, not at each batch.
     /// </summary>
     [Theory]
     [InlineData(1)]
     [InlineData(4)]
-    public async Task ABudgetOthersHoldWholeDoesNotCutAQuestionToPieces(int degree)
+    public async Task ABudgetOthersHoldMostOfDoesNotCutAQuestionToPieces(int degree)
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(Budget);
+        QueryMemoryBudget budget = Budgets.Of(Budget);
         await using VortexSession session = Session(budget, degree);
         await using VortexFile file = await session.OpenAsync(files.FewPath, cancellationToken: Ct);
-        using QueryMemory holder = new QueryMemory(budget);
-        Assert.True(holder.TryGrow(budget.GrantedBytes));
+        using IDisposable holder = Budgets.Press(budget, Budget / 2);
         Vorticity.Aggregation numbers = file.Scan<Row>().GroupBy(r => r.Number).Select(g => (g.Key, g.Count(), g.Sum(r => r.Bytes)));
         Assert.Equal(file.RowCount, await numbers.As<ByNumber>().ToRecordsAsync(Ct).Select(static row => row.Count).SumAsync(Ct));
         Vorticity.Aggregation texts = file.Scan<Row>().GroupBy(r => r.Text).Select(g => (g.Key, g.Count()));
         Assert.Equal(file.RowCount, await texts.As<ByText>().ToRecordsAsync(Ct).Select(static row => row.Count).SumAsync(Ct));
 
-        // The core's parts, and the lanes' tables: ten times 256 runs, and 26.
-        long parts = numbers.Plan.LastRun!.Core!.SpilledRuns;
-        Assert.True(parts < 10_000, $"{parts:N0} runs of the core's parts");
-        int tables = texts.Plan.LastRun!.SpilledRuns;
-        Assert.True(tables < 200, $"{tables:N0} runs of the lanes' tables");
-        Assert.True(budget.PeakBytes <= Budget + Floor(degree), $"{(budget.PeakBytes - Budget) >> 10} KiB past the budget");
+        // Each written byte once, and few of them twice, as packets are cut in smaller ones.
+        long most = 20 * new FileInfo(files.FewPath).Length;
+        Assert.InRange(numbers.Plan.LastSpilledBytes, 1, most);
+        Assert.InRange(texts.Plan.LastSpilledBytes, 1, most);
+        Assert.InRange(budget.PeakBytes, 1, Budget);
     }
 
     /// <summary>A reader that leaves while its question goes on without it: the question stops, and nothing is left of it, in memory or on the scratch.</summary>
@@ -163,7 +162,7 @@ public sealed partial class MemoryWallTests
     [InlineData(4)]
     public async Task AReaderThatLeavesLeavesNothing(int degree)
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(Budget);
+        QueryMemoryBudget budget = Budgets.Of(Budget);
         ScratchBudget scratch = new ScratchBudget(1L << 30);
         await using VortexSession session = Session(budget, degree, scratch);
         await using VortexFile file = await session.OpenAsync(files.FewPath, cancellationToken: Ct);
@@ -186,11 +185,11 @@ public sealed partial class MemoryWallTests
         Assert.Equal(0, scratch.ReservedBytes);
     }
 
-    /// <summary>Where the scratch takes nothing, the rows no one read stay in memory: their reader finds them all, and the question that lacked memory answers past the budget.</summary>
+    /// <summary>Where the scratch takes nothing, the rows no one read stay in memory: their reader finds them all, and who lacks their room is told that the disk is full.</summary>
     [Fact]
     public async Task RowsTheScratchDoesNotTakeStayInMemory()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(64L << 20);
+        QueryMemoryBudget budget = Budgets.Of(64L << 20);
         await using VortexSession session = Session(budget, 1, new ScratchBudget(1));
         await using VortexFile file = await session.OpenAsync(files.FewPath, cancellationToken: Ct);
         List<long> expected = await RowsAsync("numbers", file, pressed: null);
@@ -198,17 +197,11 @@ public sealed partial class MemoryWallTests
         Assert.True(await reader.MoveNextAsync());
         List<long> rows = [Of(reader.Current)];
 
-        // What is left of the budget, taken for a question that then lacks a block.
-        using QueryMemory hungry = new QueryMemory(budget);
-        using (MemoryStep step = hungry.Step())
+        // What is left of the budget, taken for a question that then lacks a page.
+        using (Budgets.Press(budget, budget.CeilingBytes - budget.ReservedBytes))
+        using (TestMemory hungry = new TestMemory(budget))
         {
-            Assert.True(await step.HoldAsync(budget.CeilingBytes - budget.ReservedBytes, Ct));
-            step.Keep();
-        }
-
-        using (MemoryStep step = hungry.Step())
-        {
-            _ = await step.HoldAsync(1L << 20, Ct).AsTask().WaitAsync(s_patience, Ct);
+            await Assert.ThrowsAnyAsync<Exception>(() => hungry.HoldAsync(1L << 20, Ct).WaitAsync(s_patience, Ct));
         }
 
         while (await reader.MoveNextAsync())

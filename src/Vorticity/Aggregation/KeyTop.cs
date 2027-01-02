@@ -6,6 +6,7 @@ using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Execution;
+using Vorticity.Expressions;
 using Vorticity.Types;
 
 namespace Vorticity.Aggregating;
@@ -45,6 +46,9 @@ internal sealed class KeyTop
     /// <summary>The most groups a top keeps: past it, ranking every lane's groups at each trim costs more than holding them.</summary>
     internal const long MostKept = 100_000;
 
+    /// <summary>The most groups with no aggregate, which nothing trims.</summary>
+    private const long MostMet = 1L << 28;
+
     private readonly AggregationQuery _query;
     private readonly GroupOrder? _order;
     private readonly int _keep;
@@ -54,6 +58,10 @@ internal sealed class KeyTop
     // The tightest edge a lane's trim has set (TopEdge), or the ranking of its closed groups, long.MaxValue before any: a key
     // no row passes, nor group.
     private long _sharedEdge = long.MaxValue;
+
+    // The value past which no row changes the top, the tightest any lane's trim has set, for the reads about to start.
+    private readonly Lock _gate = new Lock();
+    private FilterLiteral? _bound;
 
     // Whether the order is a column's largest value, from the largest, or its smallest, from the smallest.
     private readonly bool _extreme;
@@ -88,9 +96,6 @@ internal sealed class KeyTop
     /// <summary>The groups it judges at a range's end, whose lane may read no other: those the merge would take in.</summary>
     private const int ClosedAtEnd = 1_024;
 
-    /// <summary>What judging a group takes at most: its number and its place, and the values it is ordered by.</summary>
-    private const int JudgedBytes = 64;
-
     private KeyTop(AggregationQuery query, GroupOrder? order, int keep, bool extreme, bool closed = false)
     {
         _query = query;
@@ -108,6 +113,9 @@ internal sealed class KeyTop
     /// lane alone, since lanes would each keep groups the others drop.
     /// </summary>
     internal bool FirstMet => _order is null;
+
+    /// <summary>Whether the groups first met are all there is to know: their query computes nothing over their rows.</summary>
+    internal bool EndsRead => FirstMet && _query.Plan.Aggregates.Length == 0;
 
     /// <summary>The groups the top keeps.</summary>
     internal int Kept => _keep;
@@ -243,7 +251,8 @@ internal sealed class KeyTop
     /// The top of <paramref name="query"/> that keeps the groups first met, or null: windows open the
     /// operators, or the result's own closes none, and reach no further than <see cref="MostKept"/>
     /// groups, which come in no order promised. On one lane, a group made once the top is full is
-    /// dropped, again whenever its key comes back, and those kept hold every one of their rows.
+    /// dropped, again whenever its key comes back, and those kept hold every one of their rows. With no aggregate
+    /// there is nothing to read of them once they are met: any number of them, and the read ends with the last.
     /// </summary>
     internal static KeyTop? FirstOf(AggregationQuery query)
     {
@@ -254,7 +263,7 @@ internal sealed class KeyTop
         }
 
         long reach = Reach(query, 0);
-        return reach is > 0 and <= MostKept ? new KeyTop(query, null, (int)reach, extreme: false) : null;
+        return reach > 0 && reach <= (query.Plan.Aggregates.Length == 0 ? MostMet : MostKept) ? new KeyTop(query, null, (int)reach, extreme: false) : null;
     }
 
     /// <summary>A window of <paramref name="skip"/> and <paramref name="take"/> over the groups from <paramref name="start"/> on, of which those before <paramref name="reach"/> are left.</summary>
@@ -285,13 +294,13 @@ internal sealed class KeyTop
             if (count > (final ? _keep : _ceiling))
             {
                 partition.Keep(Numbers.Upto(_keep));
+                partition.HasDropped = true;
             }
         }
         else if (count > (final ? _keep : _ceiling))
         {
-            // The order's scratch under the query's memory, as the lane's tables.
-            QueryMemory? memory = partition.Memory;
-            Block<int> groups = Blocks.RentOn<int>(memory, count);
+            // The order's scratch, a word or two of each group a trim holds, for as long as the trim lasts: no page of the table.
+            Block<int> groups = Blocks.Rent<int>(count);
             try
             {
                 for (int g = 0; g < count; g++)
@@ -299,8 +308,8 @@ internal sealed class KeyTop
                     groups[g] = g;
                 }
 
-                AggregationOutcome outcome = new AggregationOutcome(_query.Plan, partition.Slots, keys, default) { Memory = memory };
-                (Block<int> best, int keptCount) = GroupSelection.Order(_query, outcome, _order, groups, count, _keep, CancellationToken.None);
+                AggregationOutcome outcome = new AggregationOutcome(_query.Plan, partition.Slots, keys, default);
+                (Block<int> best, int keptCount) = GroupSelection.InOrder(_query, outcome, _order, groups, count, _keep, CancellationToken.None);
 
                 // In the order they were met, as the groups of a lane are numbered; the worst kept,
                 // numbered again with them, is the frontier no later row past it joins; on an extreme,
@@ -311,17 +320,22 @@ internal sealed class KeyTop
                 {
                     Tighten(edge);
                 }
+
+                if (keptCount == _keep)
+                {
+                    BoundBy(_narrows ? keys.LiteralOf(worst) : partition.TopEdge is long value ? FilterLiteral.From(Descending ? ~value : value) : null);
+                }
+
                 Span<int> kept = best.AsSpan(0, keptCount);
                 kept.Sort();
                 partition.Keep(kept);
                 partition.TopFrontier = _narrows && keptCount == _keep ? kept.BinarySearch(worst) : -1;
 
-                // The order the lane kept by is let go, not delivered.
-                GroupSelection.LetGo(memory, best, keptCount);
+                Blocks.Return(best);
             }
             finally
             {
-                Blocks.Return(memory, groups);
+                Blocks.Return(groups);
             }
         }
 
@@ -349,19 +363,11 @@ internal sealed class KeyTop
             return;
         }
 
-        // Judging takes memory of its own: a budget that has no room for it leaves the groups where they are.
-        QueryMemory? memory = partition.Memory;
-        if (memory?.CanGrow((long)count * JudgedBytes) == false)
-        {
-            return;
-        }
-
-        Block<int> groups = Blocks.RentOn<int>(memory, count);
+        Block<int> groups = Blocks.Rent<int>(count);
         Block<int> best = default;
-        int ranked = 0;
         try
         {
-            AggregationOutcome outcome = new AggregationOutcome(_query.Plan, partition.Slots, partition.Keys, default) { Memory = memory };
+            AggregationOutcome outcome = new AggregationOutcome(_query.Plan, partition.Slots, partition.Keys, default);
             ReadOnlySpan<int> open = partition.OpenGroups();
             int closed = Without(open, judged, count, groups);
             closed = Reaching(outcome, groups, Passing(partition, outcome, groups, closed));
@@ -369,7 +375,7 @@ internal sealed class KeyTop
             ReadOnlySpan<int> left = groups.AsSpan(0, closed);
             if (closed > _ceiling)
             {
-                (best, ranked) = GroupSelection.Order(_query, outcome, _order!, groups, closed, _keep, CancellationToken.None);
+                (best, int ranked) = GroupSelection.InOrder(_query, outcome, _order!, groups, closed, _keep, CancellationToken.None);
                 left = best.AsSpan(0, ranked);
                 if (Edge(outcome, best[ranked - 1]) is long edge)
                 {
@@ -386,12 +392,8 @@ internal sealed class KeyTop
         }
         finally
         {
-            if (ranked > 0)
-            {
-                GroupSelection.LetGo(memory, best, ranked);
-            }
-
-            Blocks.Return(memory, groups);
+            Blocks.Return(best);
+            Blocks.Return(groups);
         }
     }
 
@@ -449,6 +451,53 @@ internal sealed class KeyTop
         finally
         {
             order?.Release();
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="filter"/> with the rows left out that change nothing of the top: their key, or the value it ranks by, lies past
+    /// the worst of the <c>k</c> best some lane holds. A read about to start takes it: its zones, then its rows, are judged on that
+    /// column before the others are read. The filter itself while no lane holds <c>k</c> groups.
+    /// </summary>
+    internal VortexExpr? Bounded(VortexExpr? filter)
+    {
+        FilterLiteral? bound;
+        lock (_gate)
+        {
+            bound = _bound;
+        }
+
+        if (bound is not { } edge)
+        {
+            return filter;
+        }
+
+        VortexExpr reaches = new ComparisonExpr(BoundColumn!, Descending ? ComparisonOp.GreaterOrEqual : ComparisonOp.LessOrEqual, edge);
+        return filter is null ? reaches : Expr.And(filter, reaches);
+    }
+
+    /// <summary>The column the top bounds the rows by: its key, or the integer it ranks by; null when it is no column of the source.</summary>
+    private FieldExpr? BoundColumn =>
+        _narrows ? _query.Plan.Keys[0].Field as ColumnFieldExpr
+        : _extreme && _query.Plan.Aggregates[0].Input is { PType: PType.I8 or PType.I16 or PType.I32 or PType.I64 } input ? input.Field as ColumnFieldExpr
+        : null;
+
+    /// <summary>Whether a read cut in ranges gains by those before it (<see cref="Bounded"/>).</summary>
+    internal bool Bounds => BoundColumn is not null;
+
+    private void BoundBy(FilterLiteral? edge)
+    {
+        if (edge is not { } bound || !Bounds)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            bool isTighter = _bound is not { } held
+                || (bound.Kind == FilterLiteralKind.Unsigned ? bound.UnsignedValue.CompareTo(held.UnsignedValue) : bound.SignedValue.CompareTo(held.SignedValue)) is var order
+                && (Descending ? order > 0 : order < 0);
+            _bound = isTighter ? bound : _bound;
         }
     }
 

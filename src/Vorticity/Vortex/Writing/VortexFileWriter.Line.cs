@@ -101,6 +101,50 @@ public sealed partial class VortexFileWriter
         return new Staging(TransitContexts.Rent(Account));
     }
 
+    /// <summary>
+    /// Gives back the blocks the stagings hold for rows that may not come, kept while there was room for them
+    /// (<see cref="KeepsBlocks"/>): what a writer short of room gives first, since it costs the file nothing. On the flow that
+    /// drives it; a staging in the air is none of the spares.
+    /// </summary>
+    internal void LetIdleGo()
+    {
+        if (_staging is { Parts.Count: 0, Rows: 0 } next)
+        {
+            next.Context.Canonical.Reset();
+        }
+
+        _landed?.Context.Canonical.Reset();
+
+        // The rows counted beside the columns, of every block in the air but one: the next block reads its own there again.
+        bool isKept = false;
+        if (Volatile.Read(ref _spareCounted) is { } counted)
+        {
+            lock (counted)
+            {
+                foreach (CountedRows rows in counted)
+                {
+                    if (isKept)
+                    {
+                        rows.Dispose();
+                    }
+
+                    isKept = true;
+                }
+            }
+        }
+
+        if (Volatile.Read(ref _spareStagings) is { } spare)
+        {
+            lock (spare)
+            {
+                foreach (Staging staging in spare)
+                {
+                    staging.Context.Canonical.Reset();
+                }
+            }
+        }
+    }
+
     /// <summary>Keeps <paramref name="staging"/>, its rows let go, for a block staged later.</summary>
     private void SpareStaging(Staging staging)
     {
@@ -225,6 +269,8 @@ public sealed partial class VortexFileWriter
             chunk = Math.Min(chunk, GatheredChunkRows(arena, node, rows));
         }
 
+        chunk = ChunkWithin(chunk, pending, rows);
+
         if (pending >= chunk || rows > chunk - pending)
         {
             return false;
@@ -291,13 +337,13 @@ public sealed partial class VortexFileWriter
         // (CutsAt), and a block that would end its chunk without being cut goes into transit, its chunk gathered in its
         // emission once every flight before landed.
         flight.Gathers = endsChunk && pending == 0 && (afterCut ? _gathering is not null && EmitsApart : GathersOnLine(rows));
-        // Cut column by column only while the job's memory has room for what cuts keep beside the next flights: the chunks cut
+        // Cut column by column only while the memory has room for what cuts keep beside the next flights: the chunks cut
         // and not yet emitted, their owner behind, and the columns the flights after them gather meanwhile, up to a gathering
         // ceiling past two blocks. Cut on every block, a consolidation of 74 appends under 2 GiB held 400 MiB in its writer
         // and was refused every time, with or without a room of two blocks asked (2026-11-18). Cut or not, the bytes are the
         // same.
         flight.Cuts = flight.Gathers && CutsAt(flight.Index, rows)
-            && (_room is null || _room.Admits((2 * staging.Bytes) + _gatheredCeiling));
+            && _memory.Room.HasRoomFor((2 * staging.Bytes) + _gatheredCeiling);
         flight.AfterCut = afterCut;
         if (flight.Gathers)
         {
@@ -332,16 +378,7 @@ public sealed partial class VortexFileWriter
             nodes[field] = root.GetFieldIndex(field);
         }
 
-        CountedRows? counted = null;
-        if (_indexes is { KeepsCounts: true })
-        {
-            Stack<CountedRows> spares = LazyInitializer.EnsureInitialized(ref _spareCounted);
-            lock (spares)
-            {
-                counted = spares.TryPop(out CountedRows? spare) ? spare : new CountedRows();
-            }
-        }
-
+        CountedRows? counted = TakeCounted();
         flight.Take(arena, nodes, rows, filled: 0, counted);
         if (afterCut)
         {
@@ -1251,12 +1288,9 @@ public sealed partial class VortexFileWriter
         staging.Rows = 0;
         staging.Bytes = 0;
 
-        // Its assembly took its copy, or never will: what was reserved for it and no block took goes back.
-        if (flight.Raised > 0)
-        {
-            Account.Reserve?.Close(flight.Raised);
-            flight.Raised = 0;
-        }
+        // Its assembly took its copy, or never will: what was lent for it and no block took goes back.
+        _memory.Close(flight.Raised);
+        flight.Raised = 0;
 
         // A block cut gives its blocks back, as the transit that adopts one gives them back at its emission: kept by each of
         // the four to six stagings a writer makes, they held a block's rows each (2026-11-18).
@@ -1271,6 +1305,28 @@ public sealed partial class VortexFileWriter
 
         SpareStaging(staging);
         flight.Land();
+    }
+
+    /// <summary>The room for the rows a batch's counts read beside its columns: one a batch before left, or a new one; null for a file that keeps no counts.</summary>
+    private CountedRows? TakeCounted()
+    {
+        if (_indexes is not { KeepsCounts: true } indexes)
+        {
+            return null;
+        }
+
+        if (Volatile.Read(ref _spareCounted) is { } spares)
+        {
+            lock (spares)
+            {
+                if (spares.TryPop(out CountedRows? spare))
+                {
+                    return spare;
+                }
+            }
+        }
+
+        return indexes.NewCountedRows();
     }
 
     private void SpareCounted(CountedRows counted)

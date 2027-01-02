@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Arrays.Decoders.Canonical;
 using Vorticity.Buffers;
+using Vorticity.Paging;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -72,12 +73,12 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     private readonly bool[] _ranged;
     // The first blocks rented from the pool, which lanes and the parts of a merge make keys at every query from: allocated
     // anew, three small arrays a key made.
-    private Block<TKey> _keys = Buffers.Blocks.Rent<TKey>(16);
+    private Block<TKey> _keys;
 
     // The groups by open addressing, the slots a power of two at most half full: a slot's group plus one, zero
     // for none, below the bits of the hash under its home's, a word compared only where those agree, as RawKeys
     // finds its words. A tag and a group apart were two lines read a row past a cache.
-    private Block<uint> _words = Buffers.Blocks.RentCleared<uint>(32);
+    private Block<uint> _words;
 
     // The table of groups, -1 for a tuple not met yet, none once the parts outgrow it: each part's
     // number in its own bits, from bit _shifts[p], _bits[p] of them.
@@ -99,21 +100,17 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     // The lane's account its tables grow under, the query's memory's.
     private readonly TableArrays _account;
 
-    // Whether the columns' indexes are its own, and whether they were lent to the parts of a merge or to the partitions
-    // rebased on them: a release gives back only indexes of its own it never lent, which nothing else reads.
-    private bool _ownsParts;
-    private bool _lentParts;
+    // Whether the first rows came: the slots are made then, and the table of a few groups with them.
+    private bool _begun;
 
     /// <param name="shapes">The key's columns.</param>
     /// <param name="facts">What the statistics say of them.</param>
-    /// <param name="shared">The indexes of the columns, shared by the parts of a parallel merge; fresh ones when null.</param>
     /// <param name="account">The lane's account its tables and its columns' indexes grow from; null for tables nothing counts.</param>
-    internal PackedKeys(ColumnShape[] shapes, KeyFacts? facts, GroupKeys[]? shared = null, TableArrays? account = null)
+    internal PackedKeys(ColumnShape[] shapes, KeyFacts? facts, TableArrays? account = null)
     {
         _shapes = shapes;
         _facts = facts;
         _account = account ?? TableArrays.Uncounted;
-        _ownsParts = shared is null;
         _parts = new GroupKeys[shapes.Length];
         _ids = new ScratchBlock<int>[shapes.Length];
         _partRanges = new GroupRanges[shapes.Length];
@@ -122,20 +119,15 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         _shifts = new int[shapes.Length];
         for (int p = 0; p < shapes.Length; p++)
         {
-            _parts[p] = shared?[p] ?? AggregationPlan.Single(shapes[p], facts?.Sorted[p] ?? false, facts?.Bounds[p], account: account);
+            _parts[p] = AggregationPlan.Single(shapes[p], facts?.Sorted[p] ?? false, facts?.Bounds[p], account: account);
             _partRanges[p] = new GroupRanges();
             _bits[p] = 2;
-        }
-
-        // A part of a merge is merged into, never assigned rows: no table of numbers.
-        if (shared is null)
-        {
-            Rebuild();
         }
     }
 
     internal override bool Assign(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, Block<int> rowGroups, GroupRanges ranges)
     {
+        Begin();
         bool ranged = true;
         for (int p = 0; p < _parts.Length; p++)
         {
@@ -537,6 +529,23 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         _table = default;
     }
 
+    /// <summary>The first slots, and the table of a few groups, made as the first keys come.</summary>
+    private void Begin()
+    {
+        if (!_begun)
+        {
+            if (_words.IsDefault)
+            {
+                Rehash(FirstSlots);
+            }
+
+            Rebuild();
+            _begun = true;
+        }
+    }
+
+    private const int FirstSlots = 32;
+
     /// <summary>The table at the parts' bits, filled with every group's slot.</summary>
     private void Rebuild()
     {
@@ -548,6 +557,13 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         }
 
         if (shift > TableBits)
+        {
+            DropTable();
+            return;
+        }
+
+        // Without the room for it, the groups are found in the slots, as those of many keys are.
+        if ((_table.IsDefault || _table.Length != 1 << shift) && !_account.TryAhead(Buffers.Blocks.BytesFor<int>(1 << shift)))
         {
             DropTable();
             return;
@@ -635,20 +651,20 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     /// </summary>
     internal override void Release()
     {
-        if (_ownsParts && !_lentParts)
+        foreach (GroupKeys part in _parts)
         {
-            foreach (GroupKeys part in _parts)
-            {
-                part.Release();
-            }
+            part.Release();
         }
 
         _account.Return(_keys);
         _account.Return(_words);
         _account.Return(_table);
+        _account.Return(_there);
+        (_there, _cut) = (default, -1);
         _keys = default;
         _words = default;
         _table = default;
+        _begun = false;
         for (int p = 0; p < _ids.Length; p++)
         {
             Scratch.Return(ref _ids[p]);
@@ -749,18 +765,7 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     internal override void MergeInto(GroupKeys target, ReadOnlySpan<int> groups, Span<int> map)
     {
         PackedKeys<TKey> into = (PackedKeys<TKey>)target;
-        if (ReferenceEquals(into._parts[0], _parts[0]))
-        {
-            // Both read the same indexes of the columns, rebased for a merge in parts: the words are
-            // the same.
-            for (int i = 0; i < groups.Length; i++)
-            {
-                map[i] = into.Lookup(_keys[groups[i]]);
-            }
-
-            MergeSeen(target);
-            return;
-        }
+        into.Begin();
 
         // The parts' numbers here become their numbers in the target's parts, then each tuple its
         // group there. The target's table learns them as its rows meet them: a tuple new to it had
@@ -771,14 +776,21 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         Span<int> starts = startScratch.Span;
         for (int p = 0; p < _parts.Length; p++)
         {
-            starts[p + 1] = starts[p] + _parts[p].Count;
+            starts[p + 1] = starts[p] + (p == _cut ? 0 : _parts[p].Count);
         }
 
         Block<int> partMaps = Buffers.Blocks.Rent<int>(Math.Max(starts[^1], 1));
         try
         {
+            ulong table = 0;
             for (int p = 0; p < _parts.Length; p++)
             {
+                if (p == _cut)
+                {
+                    table = MergeCutInto(into, groups);
+                    continue;
+                }
+
                 MergePartInto(into, p, groups, partMaps.AsSpan(starts[p], _parts[p].Count));
             }
 
@@ -789,7 +801,7 @@ internal sealed class PackedKeys<TKey> : GroupKeys
                 TKey key = _keys[groups[i]];
                 for (int p = 0; p < _parts.Length; p++)
                 {
-                    ids[p] = partMaps[starts[p] + Id(key, p)];
+                    ids[p] = p == _cut ? (int)(_there[Id(key, p)] - table) : partMaps[starts[p] + Id(key, p)];
                 }
 
                 map[i] = into.Lookup(Pack(ids));
@@ -801,6 +813,91 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         }
 
         MergeSeen(target);
+    }
+
+    // The column the groups are merged by packet of (CutBy), -1 for none; and by the number of its values here, the table they
+    // were merged into last, its place in the count of all of them, above their number there. A value is in one packet, which
+    // one flow merges: each writes its own.
+    private int _cut = -1;
+    private Block<ulong> _there;
+    private static long s_merged;
+
+    internal override int WidestPart(int least)
+    {
+        int widest = 0;
+        for (int p = 1; p < _parts.Length; p++)
+        {
+            widest = _parts[p].Count > _parts[widest].Count ? p : widest;
+        }
+
+        return _parts.Length > 1 && _parts[widest].Count >= least ? widest : -1;
+    }
+
+    internal override void CutBy(int part)
+    {
+        if (_cut < 0)
+        {
+            _there = _account.Rent<ulong>(Math.Max(1, _parts[part].Count), zeroed: true);
+            _cut = part;
+        }
+    }
+
+    internal override void PacketsOf(ReadOnlySpan<int> groups, Packets into, Span<int> packets)
+    {
+        if (into.Part < 0)
+        {
+            base.PacketsOf(groups, into, packets);
+            return;
+        }
+
+        Span<int> ids = stackalloc int[HashedAtOnce];
+        Span<ulong> hashes = stackalloc ulong[HashedAtOnce];
+        for (int i = 0; i < groups.Length; i++)
+        {
+            ids[i] = Id(_keys[groups[i]], into.Part);
+        }
+
+        _parts[into.Part].Hashes(ids[..groups.Length], hashes);
+        for (int i = 0; i < groups.Length; i++)
+        {
+            packets[i] = into.PacketOf(hashes[i]);
+        }
+    }
+
+    /// <summary>
+    /// The numbers in <paramref name="into"/> of the values <paramref name="groups"/> have of the column their packets are cut
+    /// by, left where each value tells it: past what is returned, the place of that table.
+    /// </summary>
+    private ulong MergeCutInto(PackedKeys<TKey> into, ReadOnlySpan<int> groups)
+    {
+        ulong table = (ulong)Execution.Atomic.Increment(ref s_merged) << 32;
+        Block<int> met = Buffers.Blocks.Rent<int>(Math.Max(2 * Math.Min(groups.Length, _parts[_cut].Count), 2));
+        try
+        {
+            int count = 0;
+            foreach (int group in groups)
+            {
+                int id = Id(_keys[group], _cut);
+                if (_there[id] < table)
+                {
+                    _there[id] = table;
+                    met[count++] = id;
+                }
+            }
+
+            Span<int> numbers = met.AsSpan(met.Length / 2, count);
+            _parts[_cut].MergeInto(into._parts[_cut], met.AsSpan(0, count), numbers);
+            for (int i = 0; i < count; i++)
+            {
+                _there[met[i]] = table | (uint)numbers[i];
+            }
+        }
+        finally
+        {
+            Buffers.Blocks.Return(met);
+        }
+
+        return table;
     }
 
     /// <summary>
@@ -844,41 +941,7 @@ internal sealed class PackedKeys<TKey> : GroupKeys
         }
     }
 
-    /// <summary>By the word's hash, once the partitions are rebased on shared indexes of the columns: the same tuple, the same word everywhere.</summary>
-    internal override void Parts(ulong seed, int shift, Span<byte> parts)
-    {
-        for (int g = 0; g < Count; g++)
-        {
-            (ulong low, ulong high) = KeyWords.Of(_keys[g]);
-            parts[g] = (byte)((Unsafe.SizeOf<TKey>() <= sizeof(ulong) ? MergeHash.Of(low, seed) : MergeHash.Of(low, high, seed)) >> shift);
-        }
-    }
-
-    internal override GroupKeys ForPart(TableArrays? account = null)
-    {
-        _lentParts = true;
-        return new PackedKeys<TKey>(_shapes, _facts, _parts);
-    }
-
     internal override bool Spills => Array.TrueForAll(_parts, part => part.Spills);
-
-    /// <summary>
-    /// By the hash of the columns' values, not of the word: a lane's numbers of its columns' values are
-    /// its own, and each table it empties numbers them again (<see cref="Hashes"/>).
-    /// </summary>
-    internal override void Sections(Span<byte> sections)
-    {
-        Span<int> groups = stackalloc int[HashedAtOnce];
-        Span<ulong> hashes = stackalloc ulong[HashedAtOnce];
-        for (int first = 0; first < Count; first += groups.Length)
-        {
-            int count = HashesFrom(first, groups, hashes);
-            for (int i = 0; i < count; i++)
-            {
-                sections[first + i] = (byte)(hashes[i] >> (64 - SpillRun.SectionBits));
-            }
-        }
-    }
 
     /// <summary>Each column's hash of the group's value, 0 for its null, folded into the next's: the same for one tuple in every lane, whatever its numbers.</summary>
     internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
@@ -964,6 +1027,7 @@ internal sealed class PackedKeys<TKey> : GroupKeys
 
     internal override void ReadKeys(ref SpillReader reader, Span<int> groups)
     {
+        Begin();
         int count = groups.Length;
         Scratch.Grow(ref _partIds, (_parts.Length + 2) * count);
         Span<int> ids = _partIds.AsSpan(0, _parts.Length * count);
@@ -997,125 +1061,8 @@ internal sealed class PackedKeys<TKey> : GroupKeys
     /// <summary>Its columns' indexes hashed too, the statistics' bounds left out: a part holds values from all over each column's span.</summary>
     internal override GroupKeys ForSpill(TableArrays? account) => new PackedKeys<TKey>(_shapes, facts: null, account: account);
 
-    /// <summary>The words' array, the slots at most half full, and each column's index, a new value a new group at most.</summary>
-    internal override long GrowthFor(int more)
-    {
-        long bytes = TableGrowth.Of(Count, more, _keys.Length, _keys.Length, Unsafe.SizeOf<TKey>())
-            + TableGrowth.Of(Count, more, _words.Length, _words.Length / 2, sizeof(uint));
-        foreach (GroupKeys part in _parts)
-        {
-            bytes += part.GrowthFor(more);
-        }
-
-        return bytes;
-    }
-
-    internal override void Reserve(int groups)
-    {
-        if (_keys.Length < groups)
-        {
-            TableArrays.Resize(_account, ref _keys, groups);
-        }
-
-        int slots = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(32, groups * 2));
-        if (_words.Length < slots)
-        {
-            Rehash(slots);
-        }
-    }
-
-    internal override void ReserveAllNew(int groups)
-    {
-        _doublesUpTo = groups;
-        if (_keys.Length < groups / 2)
-        {
-            TableArrays.Resize(_account, ref _keys, groups / 2);
-        }
-
-        int slots = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(32, groups * 2));
-        if (_words.Length < slots)
-        {
-            Rehash(slots);
-        }
-    }
-
-    // The length the words' array doubles to at most, once a lane reserved the room of first rows all
-    // new (ReserveAllNew).
-    private int _doublesUpTo = int.MaxValue;
-
     internal override int CompareKeys(GroupKeys other, int a, int b, int component) =>
         _parts[component].CompareKeys(Id(_keys[a], component), Id(((PackedKeys<TKey>)other)._keys[b], component), 0);
-
-    /// <summary>
-    /// The indexes of the columns of every partition merged into this one's, an item per column, then
-    /// each partition's words rewritten with their numbers there, an item per partition, on lanes of the
-    /// session's: the indexes are merged once, not once per part of the merge.
-    /// </summary>
-    internal override async Task RebaseAsync(GroupKeys[] partitions, Execution.LaneBudget lanes, int degree, CancellationToken cancellationToken)
-    {
-        _lentParts = true;
-
-        // Each partition's maps of its columns' numbers in blocks of the pool, given back once every word is rewritten:
-        // arrays of a lane and a column each, made as the lanes' tables are merged, were the heap's.
-        Block<int>[][] maps = new Block<int>[partitions.Length][];
-        for (int l = 1; l < partitions.Length; l++)
-        {
-            maps[l] = new Block<int>[_parts.Length];
-        }
-
-        try
-        {
-            await Execution.Lanes.ForAsync(
-                lanes, _parts.Length, degree,
-                part =>
-                {
-                    for (int l = 1; l < partitions.Length; l++)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        GroupKeys from = ((PackedKeys<TKey>)partitions[l])._parts[part];
-                        Block<int> map = maps[l][part] = Buffers.Blocks.Rent<int>(Math.Max(from.Count, 1));
-                        from.MergeInto(_parts[part], map.AsSpan(0, from.Count));
-                    }
-                },
-                cancellationToken).ConfigureAwait(false);
-
-            await Execution.Lanes.ForAsync(
-                lanes, partitions.Length - 1, degree,
-                item => ((PackedKeys<TKey>)partitions[item + 1]).Rewrite(maps[item + 1], _parts),
-                cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            for (int l = 1; l < partitions.Length; l++)
-            {
-                foreach (Block<int> map in maps[l])
-                {
-                    Buffers.Blocks.Return(map);
-                }
-            }
-        }
-    }
-
-    /// <summary>Every word with each part's number taken through <paramref name="maps"/>, and the indexes of the columns those numbers are in.</summary>
-    private void Rewrite(Block<int>[] maps, GroupKeys[] parts)
-    {
-        using Scratch<int> idScratch = new(_parts.Length, stackalloc int[StackParts]);
-        Span<int> ids = idScratch.Span;
-        for (int g = 0; g < Count; g++)
-        {
-            for (int p = 0; p < _parts.Length; p++)
-            {
-                ids[p] = maps[p][Id(_keys[g], p)];
-            }
-
-            _keys[g] = Pack(ids);
-        }
-
-        // Its own slots and table no longer find the words; a rebased index is read, not assigned.
-        parts.CopyTo(_parts, 0);
-        _ownsParts = false;
-        DropTable();
-    }
 
     internal override Func<int, T> Reader<T>(int component)
     {
@@ -1203,17 +1150,19 @@ internal sealed class PackedKeys<TKey> : GroupKeys
 
         if (Count == _keys.Length)
         {
-            TableArrays.Resize(_account, ref _keys, DoubledUpTo(Count, _doublesUpTo));
+            TableArrays.Resize(_account, ref _keys, Doubled(Math.Max(Count, 8)));
+        }
+
+        if ((Count + 1) * 2 > slots.Length)
+        {
+            // More slots first, where the key has another home.
+            Rehash(Doubled(slots.Length));
+            return Lookup(key);
         }
 
         int added = Count++;
         _keys[added] = key;
         slots[at] = tagged | (uint)Count;
-        if (Count * 2 > slots.Length)
-        {
-            Rehash(Doubled(slots.Length));
-        }
-
         return added;
     }
 

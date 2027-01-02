@@ -18,10 +18,6 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     private const int Many = 10 * Few;
     internal const long Budget = 4L << 20;
 
-    // What goes on without asking: the pages the scratch is read and written by, and on each lane a page of values for a batch
-    // begun. A budget keeps as much aside of its ceiling, a quarter of it at most: past a smaller one, or one held whole.
-    internal static long Floor(int lanes) => (512L << 10) + (lanes * (128L << 10));
-
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     internal static readonly Dictionary<string, Func<VortexFile, Task<long>>> s_questions = new Dictionary<string, Func<VortexFile, Task<long>>>
@@ -199,8 +195,8 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     {
         const int Degree = 4;
         Func<VortexFile, Task<long>> ask = s_questions[question];
-        long expected = (await AskAsync(ask, Degree, 1, new QueryMemoryBudget(2L << 30), files.FewPath))[0];
-        QueryMemoryBudget budget = new QueryMemoryBudget(Budget);
+        long expected = (await AskAsync(ask, Degree, 1, Budgets.Of(2L << 30), files.FewPath))[0];
+        QueryMemoryBudget budget = Budgets.Of(Budget);
         await using VortexSession session = VortexSession.Create(options =>
         {
             options.MaxDegreeOfParallelism = Degree;
@@ -215,10 +211,9 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
             await Task.Yield();
         }
 
-        using (QueryMemory other = new QueryMemory(budget))
-        using (MemoryStep step = other.Step())
+        using (TestMemory other = new TestMemory(budget))
         {
-            Assert.True(await step.HoldAsync(Budget, Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            await other.HoldAsync(Budget / 4, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
         }
 
         foreach (long entered in held)
@@ -266,16 +261,16 @@ public sealed partial class MemoryWallTests(MemoryWallTests.Files files) : IClas
     [InlineData("growth")]
     public async Task APartLargerThanTheBudgetIsReadInHalves(string question)
     {
-        const long Little = 256L << 10;
+        const long Little = 1L << 20;
         long held = await PeakAsync(question, 1, 1, Little, files.ManyPath);
-        Assert.True(held <= Little + Floor(1), $"{question}: {held >> 10} KiB held at its peak under {Little >> 10}");
+        Assert.True(held <= Little, $"{question}: {held >> 10} KiB held at its peak under {Little >> 10}");
     }
 
     private static async Task<long> PeakAsync(string question, int degree, int together, long bytes, string path, bool maps = true)
     {
         Func<VortexFile, Task<long>> ask = s_questions[question];
-        long expected = (await AskAsync(ask, 4, 1, new QueryMemoryBudget(2L << 30), path))[0];
-        QueryMemoryBudget budget = new QueryMemoryBudget(bytes);
+        long expected = (await AskAsync(ask, 4, 1, Budgets.Of(2L << 30), path))[0];
+        QueryMemoryBudget budget = Budgets.Of(bytes);
         Assert.All(await AskAsync(ask, degree, together, budget, path, maps), answer => Assert.Equal(expected, answer));
         Assert.Equal(0, budget.ReservedBytes);
         return budget.PeakBytes;

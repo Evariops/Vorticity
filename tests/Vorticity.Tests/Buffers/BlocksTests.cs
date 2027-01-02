@@ -145,27 +145,22 @@ public sealed class BlocksTests
     [Fact]
     public void A_rent_under_a_query_reserves_its_bytes_and_its_return_gives_them_back()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(64L << 20);
-        using QueryMemory memory = new QueryMemory(budget);
+        QueryMemoryBudget budget = Budgets.Of(64L << 20);
+        using TestMemory memory = new TestMemory(budget);
 
-        Assert.True(Blocks.TryRent(memory, 1000, out Block<long> block));
+        Assert.True(Blocks.TryRent(memory.Account, 1000, out Block<long> block));
         Assert.Equal(8192, memory.Held);
-        Blocks.Return(memory, block);
+        Blocks.Return(memory.Account, block);
         Assert.Equal(0, memory.Held);
-
-        // Under a page, nothing is counted.
-        Assert.True(Blocks.TryRent(memory, 10, out Block<long> small));
-        Assert.Equal(0, memory.Held);
-        Blocks.Return(memory, small);
     }
 
     [Fact]
     public void A_rent_past_the_query_budget_is_refused()
     {
-        QueryMemoryBudget budget = new QueryMemoryBudget(1L << 20);
-        using QueryMemory memory = new QueryMemory(budget);
+        QueryMemoryBudget budget = Budgets.Of(1L << 20);
+        using TestMemory memory = new TestMemory(budget);
 
-        Assert.False(Blocks.TryRent(memory, 1 << 20, out Block<long> block));
+        Assert.False(Blocks.TryRent(memory.Account, 1 << 20, out Block<long> block));
         Assert.True(block.IsEmpty);
         Assert.Equal(0, memory.Held);
     }
@@ -208,13 +203,13 @@ public sealed class BlocksTests
         // Just past the longest array, some 2 GiB: a budget whose ceiling is the machine's grants it where it may refuse
         // the 16 GiB of int.MaxValue longs, as a runner of 16 GB did.
         int past = (Array.MaxLength / sizeof(long)) + 1;
-        CountedAccount account = new CountedAccount(MemoryAccount.Caller);
+        TestAccount account = new TestAccount();
         Assert.Throws<ArgumentOutOfRangeException>(() => Blocks.Rent<long>(account, past));
         Assert.Equal(0, account.Held);
 
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1L << 40, process: null));
+        using TestMemory memory = new TestMemory(Budgets.Of(1L << 40, process: null));
         bool rented = false;
-        Exception? thrown = Record.Exception(() => rented = Blocks.TryRent<long>(memory, past, out _));
+        Exception? thrown = Record.Exception(() => rented = Blocks.TryRent<long>(memory.Account, past, out _));
         if (thrown is null && !rented)
         {
             // Refused before the rent, the bytes were never taken: the case this test is about did not arise.

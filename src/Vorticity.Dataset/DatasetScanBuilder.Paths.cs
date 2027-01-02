@@ -250,7 +250,7 @@ internal sealed partial class DatasetScanBuilder
 
             if (counted is not null)
             {
-                using QueryMemory.Reservation ahead = CensusOf(lease.File, held, part, question.Memory, out ScanBuilder? census);
+                ScanBuilder? census = CensusOf(lease.File, held, part);
                 await PathQuestions.CountAsync(
                     census is not null ? CensusRowsAsync(census, held, cancellationToken) : BatchesOfAsync(lease.File, held, part, 0, compact: true, cancellationToken)!,
                     rest, counted, cancellationToken).ConfigureAwait(false);
@@ -261,13 +261,12 @@ internal sealed partial class DatasetScanBuilder
     /// <summary>
     /// The scan a census reads of an object of the version's own columns, null for one of an earlier schema: its shredded
     /// variants as their shredding holds them (<see cref="ScanBuilder.ForCensus"/>). Over a store whose read is a round trip
-    /// it reads ahead, reserved under <paramref name="memory"/>: the reservation, held while the census counts. The rows of
-    /// fourteen chunks were fourteen round trips one after the other.
+    /// it reads ahead: the rows of fourteen chunks were fourteen round trips one after the other.
     /// </summary>
-    private QueryMemory.Reservation CensusOf(VortexFile file, PositionedObject held, in ObjectPart part, QueryMemory? memory, out ScanBuilder? census)
+    private ScanBuilder? CensusOf(VortexFile file, PositionedObject held, in ObjectPart part)
     {
-        census = part.Mapped is null ? Of(file, held, part.Pushed, part.Source, canonical: false).ForCensus() : null;
-        return census is null || _take is not null || _options.Prefetch != 1 ? default : census.ReserveReadsAhead(memory);
+        ScanBuilder? census = part.Mapped is null ? Of(file, held, part.Pushed, part.Source, canonical: false).ForCensus() : null;
+        return census is null || _take is not null || _options.Prefetch != 1 ? census : census.WithReadsAhead();
     }
 
     /// <summary>The rows <paramref name="census"/> keeps of <paramref name="held"/>, its deleted rows deselected.</summary>

@@ -14,7 +14,7 @@ namespace Vorticity.Execution;
 /// <remarks>
 /// <para>
 /// Only the flow that holds it gives it back and takes it again, in its own order. It may hold a gate or a table as it waits,
-/// which another flow with a lane waits for: it takes its lane again at once, past the count if it must (<see cref="Leave"/>,
+/// which another flow with a lane waits for: it takes its lane again at once, past the count if it must (<see cref="Leave()"/>,
 /// <see cref="Retake"/>), and gives the lane up where it holds nothing of the kind, between two batches or two runs of a
 /// merge (<see cref="StandAsideAsync"/>).
 /// </para>
@@ -50,16 +50,34 @@ internal sealed class HeldLane
     private long _entered;
     private long _since;
     private int _state;
+    private volatile bool _standsAside;
+    private volatile bool _resumes;
 
     /// <summary>The lane of <paramref name="lanes"/> a flow took at <paramref name="entered"/>.</summary>
     internal HeldLane(LaneBudget lanes, long entered)
+        : this(lanes)
     {
-        _lanes = lanes;
         Took(entered);
     }
 
     /// <summary>The lane of <paramref name="lanes"/> a caller's steps take, each as it begins (<see cref="EnterAsync"/>).</summary>
-    internal HeldLane(LaneBudget lanes) => _lanes = lanes;
+    internal HeldLane(LaneBudget lanes)
+    {
+        _lanes = lanes;
+        Parent = Current;
+    }
+
+    /// <summary>The lane of the flow that started this one, which waits for it sooner or later; null for a caller's own.</summary>
+    internal HeldLane? Parent { get; }
+
+    /// <summary>Whether its flow computes now, and does not wait, or is about to: the memory it waited for is there.</summary>
+    internal bool IsComputing => Volatile.Read(ref _state) == Holds || _resumes;
+
+    /// <summary>The flow, which waits for memory, has its answer, and goes on as soon as a thread runs it.</summary>
+    internal void Resumes() => _resumes = true;
+
+    /// <summary>Whether its flow ended, or is its caller's between two steps: it does nothing until then, and gives nothing back.</summary>
+    internal bool IsOut => Volatile.Read(ref _state) == Out && !_standsAside;
 
     /// <summary>The lane of the flow this runs on, null for one that has none.</summary>
     internal static HeldLane? Current => s_current.Value;
@@ -129,6 +147,33 @@ internal sealed class HeldLane
     internal static ValueTask<T> AwaitAsync<T>(ValueTask<T> wait) => wait.IsCompleted || Current is not { } lane ? wait : lane.AsideForAsync(wait);
 
     /// <summary>
+    /// <see cref="AwaitAsync{T}(ValueTask{T})"/> for a wait for memory, which who gives it knows of: nobody is told that the
+    /// lane computes no more.
+    /// </summary>
+    internal static ValueTask<T> AwaitMemoryAsync<T>(ValueTask<T> wait)
+    {
+        if (Current is not { } lane)
+        {
+            return wait;
+        }
+
+        if (!wait.IsCompleted)
+        {
+            return lane.AsideForAsync(wait, isForMemory: true);
+        }
+
+        lane._resumes = false;
+        return wait;
+    }
+
+    /// <summary>
+    /// Awaits <paramref name="reader"/>, who comes for what the current flow made ready, or never does: the flow is out of its
+    /// work until then, and waits for a lane again behind the works that do.
+    /// </summary>
+    internal static ValueTask AwaitReaderAsync(ValueTask reader, CancellationToken cancellationToken) =>
+        reader.IsCompleted || Current is not { } lane ? reader : lane.OutForAsync(reader, cancellationToken);
+
+    /// <summary>
     /// The current flow's lane given back while it awaits <paramref name="other"/>, until disposed; nothing when that is done, or
     /// for a flow that has none.
     /// </summary>
@@ -143,6 +188,7 @@ internal sealed class HeldLane
         if (Interlocked.Exchange(ref _state, Out) == Holds)
         {
             _lanes.Exit(_entered);
+            Paging.MemoryEngine.LaneLeft();
         }
     }
 
@@ -166,11 +212,17 @@ internal sealed class HeldLane
     internal void EnterNow() => Took(_lanes.Retake());
 
     /// <summary>The flow begins a wait inside its work: its lane goes back until <see cref="Retake"/>. Nothing when it went already.</summary>
-    internal void Leave()
+    internal void Leave() => Leave(isForMemory: false);
+
+    private void Leave(bool isForMemory)
     {
         if (Interlocked.CompareExchange(ref _state, Waits, Holds) == Holds)
         {
             _lanes.Exit(_entered);
+            if (!isForMemory)
+            {
+                Paging.MemoryEngine.LaneLeft();
+            }
         }
     }
 
@@ -185,6 +237,8 @@ internal sealed class HeldLane
             _entered = _lanes.Retake();
             _since = Stopwatch.GetTimestamp();
         }
+
+        _resumes = false;
     }
 
     /// <summary>
@@ -199,8 +253,16 @@ internal sealed class HeldLane
     /// </summary>
     internal async ValueTask StandAsideAsync(CancellationToken cancellationToken)
     {
-        Exit();
-        await EnterAsync(cancellationToken).ConfigureAwait(false);
+        _standsAside = true;
+        try
+        {
+            Exit();
+            await EnterAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _standsAside = false;
+        }
     }
 
     /// <summary><see cref="StandAsideAsync"/> for the current flow, where it holds nothing another waits for: at once where it need not (<see cref="MustStandAside"/>), or for a flow that has no lane.</summary>
@@ -222,9 +284,9 @@ internal sealed class HeldLane
     }
 
     [AsyncMethodBuilder(typeof(KeptAsyncMethodBuilder<>))]
-    private async ValueTask<T> AsideForAsync<T>(ValueTask<T> wait)
+    private async ValueTask<T> AsideForAsync<T>(ValueTask<T> wait, bool isForMemory = false)
     {
-        Leave();
+        Leave(isForMemory);
         try
         {
             return await wait.ConfigureAwait(false);
@@ -233,6 +295,13 @@ internal sealed class HeldLane
         {
             Retake();
         }
+    }
+
+    private async ValueTask OutForAsync(ValueTask reader, CancellationToken cancellationToken)
+    {
+        Exit();
+        await reader.ConfigureAwait(false);
+        await EnterAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private void Took(long entered)

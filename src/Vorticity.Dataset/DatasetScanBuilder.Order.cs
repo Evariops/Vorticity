@@ -155,7 +155,7 @@ internal sealed partial class DatasetScanBuilder
         ProjectedSchemas? schemas = null;
         // Read downward in their own order, objects give the reverse of the key's order, the nulls of its first column last.
         SortKey key = SortKey.OfColumns(_version.Schema.DType, paths, _descending, reversed: InObjectOrder(paths));
-        ObjectOpener? opener = MayOpenAhead ? ObjectOpener.Start(_dataset, _version, _memory, _counters, cancellationToken) : null;
+        ObjectOpener? opener = MayOpenAhead ? ObjectOpener.Start(_dataset, _version, _work, _counters, cancellationToken) : null;
         KeyOrderedMerge merge = new KeyOrderedMerge(
             _version,
             opener is null ? MergeObjectsAsync(paths, key, cancellationToken) : AheadOfMergeAsync(MergeObjectsAsync(paths, key, cancellationToken), opener, cancellationToken),
@@ -165,7 +165,8 @@ internal sealed partial class DatasetScanBuilder
             lease => RecordOpen(lease),
             cancellationToken)
         {
-            Account = _account ?? QueryMemoryBudget.Process.Account,
+            Account = MadeAccount,
+            Work = _work,
 
             // Opened ahead, an object's lease is the merge's to take over; its rows are read either way.
             Rent = (entry, token) => opener?.TakeAsync(entry) is { } ahead ? new ValueTask<ObjectLease>(ahead) : _version.RentAsync(entry, token, rows: true),

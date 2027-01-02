@@ -73,6 +73,9 @@ internal sealed class SessionReader : ISegmentReader, Indexes.IIndexRegionReader
         return bytes;
     }
 
+    /// <summary>What the bytes <paramref name="reader"/> reads are kept under in a cache.</summary>
+    internal static object KeyOf(ISegmentReader reader) => reader is SessionReader session ? session._key : reader;
+
     /// <summary>The store's reader under the session's, and under the synopsis cache's when there is one.</summary>
     internal static ISegmentReader Unwrap(ISegmentReader reader)
     {

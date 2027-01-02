@@ -57,7 +57,7 @@ public sealed partial class JobMemoryTests
     [Fact]
     public async Task AMergeMeasuresItsRowsAndReservesWhatItPriced()
     {
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(256L << 20));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(256L << 20));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session, fanout: 4), Ct);
         Random random = new Random(7);
@@ -89,7 +89,7 @@ public sealed partial class JobMemoryTests
     public async Task AWriterThatWouldGatherTenTimesItsShareWritesEarlyAndIsRefusedNothing()
     {
         const long Budget = 24L << 20;
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(Budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(Budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         DatasetOptions options = Options(session, fanout: 4);
         options = options with { Layout = options.Layout! with { ObjectBytes = 64 << 20 }, Write = options.Write with { BlockRows = 1_024 }, StreamedObjectBytes = 1 << 20 };
@@ -136,7 +136,7 @@ public sealed partial class JobMemoryTests
     {
         const int Objects = 35;
         long budget = (14 * DatasetCompactor.InputFloorBytes) + (256 << 10);
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session, fanout: 64), Ct);
         Random random = new Random(23);
@@ -186,7 +186,7 @@ public sealed partial class JobMemoryTests
     {
         const int Services = 18;
         long budget = (14 * DatasetCompactor.InputFloorBytes) + (256 << 10);
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session, fanout: 64), Ct);
         List<Row> all = [];
@@ -206,7 +206,6 @@ public sealed partial class JobMemoryTests
         string ran = string.Join(", ", results.Select(static r => $"{r.Trigger} {r.ObjectsIn}"));
         CompactionResult consolidation = Assert.Single(results);
         Assert.True(consolidation.Trigger == CompactionTrigger.Consolidation && consolidation.ObjectsIn == (2 * Services) - 1, ran);
-        Assert.InRange(consolidation.InputsPlanned, 1, budget);
         Assert.InRange(consolidation.MemoryReserved, 1, budget);
         Assert.False(consolidation.StoppedShort);
         Assert.Equal(0, dataset.Levels[0].Entries);
@@ -247,7 +246,7 @@ public sealed partial class JobMemoryTests
 
         // A budget whose inputs' part, three fifths, holds two appends open and not three.
         long budget = (window * 21) / 5;
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(budget, QueryMemoryBudget.Process));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(budget, QueryMemoryBudget.Process));
         await using VortexDataset dataset = await VortexDataset.OpenAsync(store, options with { Session = session }, Ct);
         IReadOnlyList<CompactionResult> results = await dataset.ConsolidateAsync(Ct);
 
@@ -274,7 +273,7 @@ public sealed partial class JobMemoryTests
         const int Objects = 72;
         const int RowsEach = 20;
         long budget = (2 * DatasetCompactor.InputFloorBytes) + (256 << 10);
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session, fanout: 64), Ct);
         Random random = new Random(29);
@@ -310,7 +309,7 @@ public sealed partial class JobMemoryTests
     {
         const int Objects = 120;
         long budget = 40 * DatasetCompactor.InputFloorBytes;
-        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = new QueryMemoryBudget(budget));
+        await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = Budgets.Of(budget));
         await using MemoryObjectStore store = new MemoryObjectStore();
         await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session, fanout: 4), Ct);
         Random random = new Random(11);
@@ -342,8 +341,10 @@ public sealed partial class JobMemoryTests
     [Fact]
     public async Task AJobThatEndsShortOfRoomWithNothingLearnedHalvesItsWriterThenGoesPastItsBudget()
     {
+        // A budget that stays as it is, apart from the process's, which follows what else its memory holds and may leave less.
+        await using VortexSession session = VortexSession.Create(static options => options.JobMemoryBudget = Budgets.Of(1L << 30, process: null));
         await using MemoryObjectStore store = new MemoryObjectStore();
-        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(VortexSession.Default, fanout: 4), Ct);
+        await using VortexDataset dataset = await VortexDataset.CreateAsync(store, Row.Schema, Options(session, fanout: 4), Ct);
         long whole = DatasetCompactor.GatherCeiling(dataset);
         CompactionJob job = new CompactionJob(0, 1, CompactionStyle.Tiered, CompactionTrigger.Consolidation, [], 0, 0);
         JobStopped Stopped(CompactionJob of, bool learned) =>

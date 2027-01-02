@@ -1,113 +1,96 @@
-using System;
 using System.Threading;
 using System.Threading.Tasks;
-using Vorticity.Aggregating;
 using Vorticity.Buffers;
 using Vorticity.Execution;
+using Vorticity.Paging;
 
 namespace Vorticity;
 
 public sealed partial class VortexFileWriter
 {
-    // The memory of a writer on its own, under its session's jobs' budget; null for one that is part of a work, whose memory
-    // its work deals (VortexWriteOptions.Room), or whose account is a question's.
-    private readonly OwnRoom? _own;
+    // What the writer takes its memory in: a work of its own under its session's jobs' budget, or the one of the job it writes for.
+    private readonly WriterMemory _memory;
 
     /// <summary>
-    /// What a writer on its own may hold: what the jobs' budget of its session, the process's without one, has room for. It
-    /// asks for a block before it takes it (<see cref="HoldRoomAsync"/>), and finds the answers a job gives its writer.
+    /// What the writer's blocks are counted in, its builders' stores and arenas, its dictionaries', its indexes' and its
+    /// lanes'. It refuses none: the writer waits for the room before it takes a block's copy (<see cref="HoldRoomAsync"/>),
+    /// and cannot go back on a chunk half encoded.
     /// </summary>
+    internal MemoryAccount Account => _memory.Account;
+
+    /// <summary>
+    /// Has <paramref name="bytes"/> the writer is about to take lent, on the flow that drives it, between two blocks. Without
+    /// the room, what it holds goes first, by what it costs the file: its blocks in flight land and its chunks in emission
+    /// end, those encoded go to the file, and its job gives back what it started ahead, all of which leaves the file the same;
+    /// then the rows its columns gather are written, in chunks shorter than they would be. It waits after that, and once the
+    /// memory will never have the room, lets go of its columns' counts, then goes on without it.
+    /// </summary>
+    /// <returns>What was lent, for <see cref="WriterMemory.Close"/> once the block is taken; 0 for none.</returns>
     /// <remarks>
     /// Nothing asked, a writer whose caller never flushes held its whole file encoded until it completed it: 78 MiB for a
     /// file of 76 MB, under a budget of 2.
     /// </remarks>
-    private sealed class OwnRoom(VortexFileWriter writer, QueryMemoryBudget budget) : Writing.WriteRoom
-    {
-        // Its place in the line, among the questions and the writers that began before and after it.
-        private readonly long _began = QueryMemoryBudget.Begins();
-
-        internal override bool Admits(long bytes) => budget.HasRoom(bytes);
-
-        internal override bool Holds => budget.HasRoom(0);
-
-        /// <inheritdoc cref="QueryMemoryBudget.WorthWriting"/>
-        internal long WorthWriting => budget.WorthWriting;
-
-        /// <inheritdoc cref="QueryMemoryBudget.Lacks"/>
-        internal bool Lacks(long bytes) => budget.Lacks(bytes);
-
-        /// <summary>The writer works from now on, and gives memory back with nothing from outside; or does no more, with -1.</summary>
-        internal void GoesOn(int change) => budget.GoesOn(change);
-
-        /// <summary>The chunks encoded that the file's pipe holds, counted for the writer, go to the file: the file is the same.</summary>
-        internal override ValueTask MakeRoomAsync() =>
-            writer._filePipe is { UnflushedBytes: > 0 } ? writer.FlushSinkAsync(CancellationToken.None) : ValueTask.CompletedTask;
-
-        /// <summary>
-        /// Waits for <paramref name="bytes"/> in the budget's line, the writer holding nothing more it could give back; false,
-        /// and nothing reserved, once nothing else goes on that would make the room: the writer goes on past the budget then.
-        /// </summary>
-        internal async ValueTask<bool> WaitAsync(long bytes, MemoryReserve reserve, CancellationToken cancellationToken)
-        {
-            using QueryMemory memory = new QueryMemory(budget, _began);
-            using MemoryStep step = memory.Step();
-            GoesOn(-1);
-            try
-            {
-                if (await budget.TurnAsync(bytes, step, gives: 0, cancellationToken).ConfigureAwait(false) is not { } grant)
-                {
-                    return false;
-                }
-
-                reserve.Adopt(grant.TakeOver());
-                return true;
-            }
-            finally
-            {
-                GoesOn(1);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Reserves <paramref name="bytes"/> a writer on its own is about to take, on the flow that drives it, between two blocks.
-    /// Without the room, what it holds goes first, by what it costs the file: its blocks in flight land, its chunks encoded
-    /// go to the file, then those its columns gather, shorter than they would be. It waits in the budget's line after that,
-    /// and goes past the budget once nothing else goes on that would make the room.
-    /// </summary>
-    /// <returns>What was reserved, for <see cref="MemoryReserve.Close"/> once the block is taken; 0 for none.</returns>
     private ValueTask<long> HoldRoomAsync(long bytes, CancellationToken cancellationToken)
     {
-        if (_own is not { } own || bytes <= 0)
+        if (bytes <= 0)
         {
             return default;
         }
 
-        return Raise(bytes) is > 0 and long raised ? new ValueTask<long>(raised) : MakeRoomForAsync(own, bytes, cancellationToken);
+        return _memory.Raise(bytes) is > 0 and long raised ? new ValueTask<long>(raised) : MakeRoomForAsync(bytes, cancellationToken);
     }
 
-    private async ValueTask<long> MakeRoomForAsync(OwnRoom own, long bytes, CancellationToken cancellationToken)
+    private async ValueTask<long> MakeRoomForAsync(long bytes, CancellationToken cancellationToken)
     {
         await LandAsync().ConfigureAwait(false);
+        LetIdleGo();
         await EmissionsEndAsync().ConfigureAwait(false);
-        await own.MakeRoomAsync().ConfigureAwait(false);
-        if (Raise(bytes) > 0)
+        await FlushChunksAsync().ConfigureAwait(false);
+        if (_memory.Raise(bytes) > 0)
         {
             return bytes;
         }
 
-        if (Atomic.Read(ref _gatheredHeld) + _pendingBytes >= own.WorthWriting)
+        if (_memory.GiveBackAhead is { } giveBack)
         {
-            await EndShortAsync(cancellationToken).ConfigureAwait(false);
-            await own.MakeRoomAsync().ConfigureAwait(false);
-            if (Raise(bytes) > 0)
+            await giveBack().ConfigureAwait(false);
+            if (_memory.Raise(bytes) > 0)
             {
                 return bytes;
             }
         }
 
-        return await Execution.HeldLane.AwaitAsync(own.WaitAsync(bytes, Account.Reserve!, cancellationToken)).ConfigureAwait(false) ? bytes : 0;
+        if (Atomic.Read(ref _gatheredHeld) + _pendingBytes >= _memory.WorthWriting)
+        {
+            await EndShortAsync(cancellationToken).ConfigureAwait(false);
+            await FlushChunksAsync().ConfigureAwait(false);
+            if (_memory.Raise(bytes) > 0)
+            {
+                return bytes;
+            }
+        }
+
+        if (await _memory.Room.StockAsync(bytes, cancellationToken).ConfigureAwait(false))
+        {
+            return bytes;
+        }
+
+        // Nobody has anything left to give: the counts of its columns go rather than the budget, those that hold the most first. No
+        // question needs them to answer.
+        while (_indexes?.LetCountsGo() == true)
+        {
+            if (_memory.Raise(bytes) > 0)
+            {
+                return bytes;
+            }
+        }
+
+        return 0;
     }
+
+    /// <summary>The chunks encoded that the file's pipe holds, counted for the writer, go to the file: the file is the same.</summary>
+    private ValueTask FlushChunksAsync() =>
+        _filePipe is { UnflushedBytes: > 0 } ? FlushSinkAsync(CancellationToken.None) : ValueTask.CompletedTask;
 
     /// <summary>Ends the writer's group of rows for want of memory: what its columns gather, and what waits for its chunk, is written.</summary>
     private async ValueTask EndShortAsync(CancellationToken cancellationToken)
@@ -116,6 +99,6 @@ public sealed partial class VortexFileWriter
         GroupsCutShort++;
     }
 
-    /// <summary>The groups of rows a writer on its own ended for want of memory, whose chunks are shorter than asked.</summary>
+    /// <summary>The groups of rows the writer ended for want of memory, whose chunks are shorter than asked.</summary>
     internal int GroupsCutShort { get; private set; }
 }

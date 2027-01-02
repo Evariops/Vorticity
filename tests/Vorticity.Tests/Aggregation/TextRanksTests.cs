@@ -3,6 +3,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using Vorticity.Aggregating;
+using Vorticity.Buffers;
 using Xunit;
 
 namespace Vorticity.Tests.Aggregation;
@@ -35,7 +36,7 @@ public sealed class TextRanksTests
         foreach (bool descending in new[] { false, true })
         {
             ulong[] ranks = new ulong[count];
-            Assert.True(TextRanks.TryRank(new Texts(texts), ranks, descending, memory: null, CancellationToken.None));
+            Assert.True(TextRanks.TryRank(new Texts(texts), ranks, descending, MemoryAccount.Kept, CancellationToken.None));
             for (int i = 0; i < count; i++)
             {
                 if (texts[i] is not { } text)
@@ -59,10 +60,10 @@ public sealed class TextRanksTests
     public void ABudgetTooSmallForTheRanksLeavesTheOrderToComparisons()
     {
         byte[]?[] texts = [.. Enumerable.Range(0, 100_000).Select(static i => Encoding.UTF8.GetBytes($"text {i}"))];
-        using QueryMemory memory = new QueryMemory(new QueryMemoryBudget(1 << 20));
-        Assert.False(TextRanks.TryRank(new Texts(texts), new ulong[texts.Length], descending: false, memory, CancellationToken.None));
+        using TestMemory memory = new TestMemory(Budgets.Of(1 << 20));
+        Assert.False(TextRanks.TryRank(new Texts(texts), new ulong[texts.Length], descending: false, memory.Account, CancellationToken.None));
         Assert.Throws<OperationCanceledException>(() =>
-            TextRanks.TryRank(new Texts(texts), new ulong[texts.Length], descending: false, memory: null, new CancellationToken(canceled: true)));
+            TextRanks.TryRank(new Texts(texts), new ulong[texts.Length], descending: false, MemoryAccount.Kept, new CancellationToken(canceled: true)));
     }
 
     private static readonly System.Collections.Generic.Comparer<byte[]> Bytewise =

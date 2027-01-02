@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using Vorticity.Buffers;
 using Vorticity.Indexes;
 using Vorticity.IO;
 using Vorticity.Scanning;
@@ -111,7 +112,7 @@ internal static class CountsMicro
             for (int column = 0; column < columns; column++)
             {
                 sheets[column] = new ColumnSheetBuilder();
-                builders[column] = column == instant ? null : new ColumnCountsBuilder(sheets[column], counts, column, QueryMemoryBudget.Process.Account);
+                builders[column] = column == instant ? null : new ColumnCountsBuilder(sheets[column], counts, column, MemoryAccount.Kept);
             }
 
             long planTicks = 0;

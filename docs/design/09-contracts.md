@@ -30,7 +30,8 @@ and not a number each scan takes for itself:
 
 - `VortexSessionOptions.MaxDegreeOfParallelism` is that budget. Unset, or 0, it is the cores the
   process has: the machine's, a container's limit rounded up to a whole core, or the ones the process
-  is bound to (`Environment.ProcessorCount`). `VortexSession.Default` has them too.
+  is bound to (`Environment.ProcessorCount`). On Linux they are read again every second, and the budget
+  follows a container given more or fewer while it runs. `VortexSession.Default` has them too.
 - Every session left unset shares one budget, the process's, so that two of them take the machine once
   and not twice. A session given a number has as many lanes of its own, beside the others'.
 - `VortexSession.MaxDegreeOfParallelism` changes the budget of a session while it works. More lanes go

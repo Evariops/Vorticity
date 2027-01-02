@@ -237,7 +237,7 @@ public sealed class AppendTests
         CancellationToken ct = TestContext.Current.CancellationToken;
         Decoders.EnsureRegistered();
         string path = TempPath();
-        QueryMemoryBudget jobs = new QueryMemoryBudget(1L << 30);
+        QueryMemoryBudget jobs = Budgets.Of(1L << 30);
         await using VortexSession session = VortexSession.Create(o => o.JobMemoryBudget = jobs);
         try
         {

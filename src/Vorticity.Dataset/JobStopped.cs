@@ -6,8 +6,8 @@ namespace Vorticity.Dataset;
 /// <summary>
 /// A compaction job whose merge ended short of room with nothing the job may commit: it had taken no row yet, or part of an
 /// object it takes whole or not at all. Its objects are gone and its blocks given back; the handle that ran it kept what
-/// each of its inputs held open as its file said it (<see cref="DatasetCompactor"/>), and the caller plans again, which
-/// counts them at that, rather than run the same job twice.
+/// the input that found no room needed (<see cref="DatasetCompactor"/>), and the caller plans again, which
+/// counts it at that, rather than run the same job twice.
 /// </summary>
 /// <remarks>
 /// A merge short of room that took rows it may commit commits them, a piece of itself, and ends as any job does: this is what
@@ -16,10 +16,10 @@ namespace Vorticity.Dataset;
 /// <param name="Job">The job that ended.</param>
 /// <param name="Held">The most its blocks held.</param>
 /// <param name="Budget">The jobs' budget it ran under.</param>
-/// <param name="Refusal">The refusal it ended on: a reservation not granted, or a block no reservation covers.</param>
+/// <param name="Refusal">The refusal it ended on.</param>
 internal sealed record JobStopped(CompactionJob Job, long Held, long Budget, Exception Refusal)
 {
-    /// <summary>The reservation that was not granted, and what its inputs and its writer held then, for the job's activity.</summary>
+    /// <summary>What was refused, and how far its slices came then, for the job's activity.</summary>
     internal string? Reason { get; init; }
 
     /// <summary>

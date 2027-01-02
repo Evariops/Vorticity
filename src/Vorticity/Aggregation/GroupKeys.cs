@@ -11,6 +11,9 @@ using System.Threading.Tasks;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Expressions;
+using Vorticity.Paging;
+using Vorticity.Types;
 using Vorticity.Writing;
 
 namespace Vorticity.Aggregating;
@@ -42,6 +45,15 @@ internal sealed class GroupRanges
     internal int GroupAt(int index) => _ranges[(2 * _capacity) + index];
 
     internal void Clear() => Count = 0;
+
+    /// <summary>Writes the group of each row of the ranges in <paramref name="rows"/>.</summary>
+    internal void Spread(Span<int> rows)
+    {
+        for (int range = 0; range < Count; range++)
+        {
+            rows[StartAt(range)..EndAt(range)].Fill(GroupAt(range));
+        }
+    }
 
     internal void Add(int start, int end, int group)
     {
@@ -120,16 +132,6 @@ internal abstract class GroupKeys
     /// </summary>
     /// <exception cref="VortexUnsupportedException">The array cannot double.</exception>
     internal static int Doubled(int length) => length < MostDoubled ? length * 2 : throw TooMany();
-
-    /// <summary>
-    /// <paramref name="length"/> doubled, or <paramref name="bound"/> when it lies between them: an array
-    /// that would double past the groups foretold stops at them, and doubles again once they are passed.
-    /// </summary>
-    internal static int DoubledUpTo(int length, int bound)
-    {
-        int doubled = Doubled(length);
-        return bound > length && bound < doubled ? bound : doubled;
-    }
 
     private static VortexUnsupportedException TooMany() => new VortexUnsupportedException(
         "group by of more than 2^29 groups",
@@ -213,20 +215,6 @@ internal abstract class GroupKeys
     internal abstract void MergeInto(GroupKeys target, ReadOnlySpan<int> groups, Span<int> map);
 
     /// <summary>
-    /// The part of a parallel merge each group's key falls in: the top bits, past
-    /// <paramref name="shift"/>, of a hash of the key under <paramref name="seed"/>, the same for one
-    /// key in every partition of a query whatever its group there; the first part for the null group.
-    /// </summary>
-    internal abstract void Parts(ulong seed, int shift, Span<byte> parts);
-
-    /// <summary>
-    /// An empty index a part of a parallel merge is merged into: <see cref="Fresh"/>, or one sharing what
-    /// the partitions were rebased on; its arrays taken from and given back to <paramref name="account"/>,
-    /// where the index keeps any, or new ones when null.
-    /// </summary>
-    internal virtual GroupKeys ForPart(TableArrays? account = null) => Fresh();
-
-    /// <summary>
     /// The span of values the index numbers its groups by, its least value and its width; null when it
     /// hashes them. Partitions that number one span by value merge by value.
     /// </summary>
@@ -245,34 +233,11 @@ internal abstract class GroupKeys
     /// <paramref name="numbers"/>, a block of the pool the caller gives back once it moved the groups'
     /// states. False, nothing changed, for any other index.
     /// </summary>
-    internal virtual bool TryNumberDense(out Block<int> numbers)
+    internal virtual bool TryNumberDense(GroupRecords? records, out Block<int> numbers)
     {
         numbers = default;
         return false;
     }
-
-    /// <summary>
-    /// Whether the index numbers its span whole for a lane (<see cref="TryNumberDense"/>) and still holds the values no row
-    /// met: what two lanes of one span merge number by number, with no lookup (<see cref="TakeMet"/>).
-    /// </summary>
-    internal virtual bool HoldsSpan => false;
-
-    /// <summary>
-    /// The numbers of the span from 64 × <paramref name="from"/> to 64 × <paramref name="to"/> that a row of
-    /// <paramref name="other"/>, which numbers the same span whole, met: written in <paramref name="numbers"/>, which holds as
-    /// many, and met here too from then on. How many they are. Lanes that take runs of words apart do so side by side, and
-    /// <see cref="TakeRest"/> ends it.
-    /// </summary>
-    internal virtual int TakeMet(GroupKeys other, int from, int to, Span<int> numbers) =>
-        throw new NotSupportedException("Only keys that number one span whole are merged by their numbers.");
-
-    /// <summary>
-    /// The groups of <paramref name="other"/> past the span, a null's and the values past the bounds, merged as
-    /// <see cref="MergeInto(GroupKeys, ReadOnlySpan{int}, Span{int})"/> merges them: <paramref name="groups"/> theirs, and
-    /// <paramref name="into"/> this index's. Once every run of the span is taken (<see cref="TakeMet"/>).
-    /// </summary>
-    internal virtual void TakeRest(GroupKeys other, out int[] groups, out int[] into) =>
-        throw new NotSupportedException("Only keys that number one span whole are merged by their numbers.");
 
     /// <summary>
     /// The groups an index that numbered its span whole keeps once the rows are folded, the values no
@@ -286,34 +251,6 @@ internal abstract class GroupKeys
         return default;
     }
 
-    /// <summary>
-    /// For an index that numbers its groups by value over a span of <paramref name="least"/> values or
-    /// more: the bins of <paramref name="map"/>, 4 096 bits over the span, that the selected values of a
-    /// batch fall in, the bins the span takes, and the values read; null otherwise. Nothing is grouped.
-    /// </summary>
-    internal virtual (int Set, int Bins, int Values)? Spread(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, ulong least, Span<ulong> map) => null;
-
-    /// <summary>
-    /// The part of a merge by value each group's key falls in: the span cut into 2^<paramref name="partBits"/>
-    /// runs of numbers, the first part for the null group and for a value past the span.
-    /// </summary>
-    internal virtual void PartsByValue(int partBits, Span<byte> parts) => throw new NotSupportedException("Only keys numbered by value are cut by value.");
-
-    /// <summary>An empty index the part <paramref name="part"/> of a merge by value is merged into: numbered by value over its run of the span.</summary>
-    internal virtual GroupKeys ForValuePart(int part, int partBits, TableArrays? account = null) => ForPart(account);
-
-    /// <summary>An empty index a sub-table of the core holds its groups in, its arrays taken from and given back to <paramref name="account"/>.</summary>
-    internal virtual GroupKeys ForTable(TableArrays account) => ForPart();
-
-    /// <summary>
-    /// An empty index of a part of a core that pages its key, its arrays from <paramref name="account"/>: the
-    /// part's pages side by side, <paramref name="pages"/> in their order, each of 2^<paramref name="bits"/>
-    /// values from <paramref name="least"/> plus its number shifted by them, <paramref name="slots"/> each
-    /// page's place among its part's.
-    /// </summary>
-    internal virtual GroupKeys ForPages(long least, int bits, int[] slots, long[] pages, TableArrays account) =>
-        throw new NotSupportedException("Only keys numbered by value are paged.");
-
     /// <summary>The groups some row met: <see cref="Count"/>, less the values of a span numbered whole that none did yet.</summary>
     internal virtual int MetGroups => Count;
 
@@ -321,20 +258,6 @@ internal abstract class GroupKeys
     internal virtual void Release()
     {
     }
-
-    /// <summary>Makes room for <paramref name="groups"/> groups at once, where the index can: the part of a merge, whose keys the partitions count.</summary>
-    internal virtual void Reserve(int groups)
-    {
-    }
-
-    /// <summary>
-    /// Room for a lane whose first rows were all new groups: every row new to the end, or a key whose values
-    /// come back later, at most half as many groups as rows. The index, which places every group again as
-    /// it grows, takes <paramref name="groups"/>; the keys' arrays half, which double once, up to
-    /// <paramref name="groups"/>, when every row stays new: growing an array copies it, in order. Keys whose
-    /// index is not apart from their arrays reserve both (<see cref="Reserve"/>).
-    /// </summary>
-    internal virtual void ReserveAllNew(int groups) => Reserve(groups);
 
     /// <summary>
     /// The bytes a key takes beside its group's record in an entry of a part's batch, a power of two; 0
@@ -344,65 +267,10 @@ internal abstract class GroupKeys
     internal virtual int EntryBytes => 0;
 
     /// <summary>
-    /// An index of the same kind that looks no key up: each row's key a group of its own, but a row
-    /// whose key is the row before's, a run's or a code's; the null group one. What a lane folds its
-    /// rows into when its cache finds too few of its keys, the bypass; its arrays from
-    /// <paramref name="account"/>. Null for a key that does not travel in batches.
-    /// </summary>
-    internal virtual GroupKeys? Appending(TableArrays? account) => null;
-
-    /// <summary>
-    /// Copies every group but the null one into an entry of the lane's batch of the part its key falls
-    /// in (<see cref="LaneCore.PartOf"/>), the top bits of its hash under <see cref="MergeHash.Seed"/> as
-    /// <see cref="Parts"/> cuts, or of its page's in a core that pages it: the group's record, read from
-    /// <paramref name="records"/>, then its key.
-    /// </summary>
-    internal virtual void Scatter(ReadOnlySpan<ulong> records, LaneCore lane) => throw NotEntries();
-
-    /// <summary>Counts every group but the null one by the part <see cref="Scatter"/> copies it to in <paramref name="lane"/>'s core.</summary>
-    internal virtual void CountParts(Span<int> counts, LaneCore lane) => throw NotEntries();
-
-    /// <summary>The part of each of the entries of <paramref name="batch"/> from <paramref name="first"/> on, as many as <paramref name="parts"/> takes, as <see cref="Scatter"/> would place it in <paramref name="lane"/>'s core.</summary>
-    internal virtual void PartsOf(PartBatch batch, int first, LaneCore lane, Span<int> parts) => throw NotEntries();
-
-    /// <summary>
-    /// The groups from <paramref name="from"/> on, but the null one, copied into entries of
-    /// <paramref name="shape"/> one after the other, their records read from <paramref name="records"/>,
-    /// as many as <paramref name="entries"/> holds.
-    /// </summary>
-    /// <returns>The group to copy next.</returns>
-    internal virtual int CopyEntries(ReadOnlySpan<ulong> records, EntryShape shape, int from, Span<ulong> entries, out int written) => throw NotEntries();
-
-    /// <summary>The sub-table of each entry of <paramref name="batch"/> in its part's directory: the bits of its key's hash from <paramref name="shift"/> up, under <paramref name="mask"/>.</summary>
-    internal virtual void TablesOf(PartBatch batch, EntryShape shape, int shift, int mask, Span<int> tables) => throw NotEntries();
-
-    /// <summary>
-    /// The group here of the key of each entry of <paramref name="batch"/> that <paramref name="entries"/>
-    /// names, added when it is new, new keys numbered in the entries' order; <paramref name="scratch"/>
-    /// the caller's, of <see cref="EntryScratch"/> words.
-    /// </summary>
-    internal virtual void GroupsOf(PartBatch batch, EntryShape shape, ReadOnlySpan<int> entries, Span<int> groups, Span<ulong> scratch) => throw NotEntries();
-
-    /// <summary>The words of scratch <see cref="GroupsOf"/> takes for <paramref name="entries"/> entries.</summary>
-    internal static int EntryScratch(int entries, int keyBytes) => entries * (((keyBytes + sizeof(ulong) - 1) / sizeof(ulong)) + 1);
-
-    /// <summary>The hash of the key of entry <paramref name="entry"/> of <paramref name="batch"/> under <see cref="MergeHash.Seed"/>, as <see cref="Parts"/> takes it.</summary>
-    internal virtual ulong HashAt(PartBatch batch, EntryShape shape, int entry) => throw NotEntries();
-
-    private static NotSupportedException NotEntries() => new NotSupportedException("These keys do not travel in a part's batches.");
-
-    /// <summary>
     /// Whether the keys go to a lane's spill and come back (<see cref="WriteKeys"/>, <see cref="ReadKeys"/>):
     /// every index a lane folds rows into; not one that appends, nor the parts of a merge read as one.
     /// </summary>
     internal virtual bool Spills => false;
-
-    /// <summary>
-    /// The section of a spill's run each group goes to: the top byte of its key's hash under
-    /// <see cref="MergeHash.Seed"/>, the same for one key in every lane and every table a lane empties,
-    /// as <see cref="Parts"/> cuts by values; the first section for the null group.
-    /// </summary>
-    internal virtual void Sections(Span<byte> sections) => Parts(MergeHash.Seed, 64 - SpillRun.SectionBits, sections);
 
     /// <summary>
     /// The hash of the key of each of <paramref name="groups"/> under <see cref="MergeHash.Seed"/>, 0 for the null group: what
@@ -411,25 +279,48 @@ internal abstract class GroupKeys
     /// </summary>
     internal virtual void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes) => throw NotSpilled();
 
-    /// <summary>The groups whose hashes a caller of <see cref="HashesFrom"/> has room for on its stack.</summary>
+    /// <summary>The groups whose packets a caller of <see cref="PacketsOf"/> has room for on its stack.</summary>
     internal const int HashedAtOnce = 256;
 
-    /// <summary>
-    /// The hashes (<see cref="Hashes"/>) of the groups from <paramref name="first"/> on, as many as <paramref name="groups"/>
-    /// holds, their numbers left there.
-    /// </summary>
-    /// <returns>How many: 0 past the last group.</returns>
-    internal int HashesFrom(int first, Span<int> groups, Span<ulong> hashes)
+    /// <summary>Makes the index hold <paramref name="groups"/> groups before it grows again, if there is room to spare for that now.</summary>
+    internal virtual void TryReserve(int groups)
     {
-        int count = Math.Min(groups.Length, Count - first);
-        for (int i = 0; i < count; i++)
-        {
-            groups[i] = first + i;
-        }
-
-        Hashes(groups[..count], hashes);
-        return count;
     }
+
+    /// <summary>
+    /// The packet of <paramref name="into"/> each of <paramref name="groups"/> falls in, as many as <see cref="HashedAtOnce"/>:
+    /// by its key's hash, or by its value where the packets are runs of values (<see cref="ValueRuns"/>).
+    /// </summary>
+    internal virtual void PacketsOf(ReadOnlySpan<int> groups, Packets into, Span<int> packets)
+    {
+        Span<ulong> hashes = stackalloc ulong[HashedAtOnce];
+        Hashes(groups, hashes);
+        for (int i = 0; i < groups.Length; i++)
+        {
+            packets[i] = into.PacketOf(hashes[i]);
+        }
+    }
+
+    /// <summary>
+    /// The groups of a span numbered whole that lie in run <paramref name="packet"/> of <paramref name="runs"/>, those some row
+    /// met, into <paramref name="groups"/>; -1 for keys that number their groups as they come, which are to be listed.
+    /// </summary>
+    internal virtual int MetIn(ValueRuns runs, int packet, ref ScratchBlock<int> groups) => -1;
+
+    /// <summary>
+    /// The column of a composite key that has the most values, when it has <paramref name="least"/> at least: packets cut by it
+    /// hold each of its values once among them all. -1 for none, or a key of one column.
+    /// </summary>
+    internal virtual int WidestPart(int least) => -1;
+
+    /// <summary>The groups are to be merged packet by packet, each of the values of column <paramref name="part"/> in one of them alone (<see cref="WidestPart"/>).</summary>
+    /// <exception cref="Paging.NoRoomException">There is no room for what tells the numbers its values have there: nothing changed.</exception>
+    internal virtual void CutBy(int part)
+    {
+    }
+
+    /// <summary>An empty index for run <paramref name="packet"/> of <paramref name="runs"/>, which numbers its values by value.</summary>
+    internal virtual GroupKeys ForRun(ValueRuns runs, int packet, TableArrays? account) => ForSpill(account);
 
     /// <summary>
     /// Writes the keys of <paramref name="groups"/>, in order: what <see cref="ReadKeys"/> reads back. Each group once at most:
@@ -441,39 +332,16 @@ internal abstract class GroupKeys
     /// <summary>Reads as many keys as <paramref name="groups"/> holds, written by <see cref="WriteKeys"/>, each one's group here into it, added when new.</summary>
     internal virtual void ReadKeys(ref SpillReader reader, Span<int> groups) => throw NotSpilled();
 
+    /// <summary>
+    /// The run of <paramref name="into"/> the key of each row of node <paramref name="node"/> is in, a null's the last, into
+    /// <paramref name="runs"/>: of a key whose <see cref="ValueSpan"/> it cuts.
+    /// </summary>
+    internal virtual void RunsOf(CanonicalArena arena, int node, ValueRuns into, Span<ushort> runs) => throw new NotSupportedException("These keys are in no runs of values.");
+
     /// <summary>An empty index a part of a spill is read back into: hashed, never by value, its arrays from <paramref name="account"/>.</summary>
     internal virtual GroupKeys ForSpill(TableArrays? account) => Fresh();
 
-    /// <summary>
-    /// The bytes the index's arrays would take more were <paramref name="more"/> new groups to come: what a
-    /// lane whose table spills asks the budget for before a batch, as many new groups as rows at most
-    /// (<see cref="TableGrowth"/>). Twice what it holds when it cannot tell.
-    /// </summary>
-    internal virtual long GrowthFor(int more) => 2 * Footprint;
-
-    /// <summary>
-    /// Room for <paramref name="more"/> new groups without the index doubling, filled tighter than its
-    /// speed asks: for a table the budget cannot double, which the retired lanes share
-    /// (<see cref="LaneRetirement"/>). Whether it has that room; false for an index that does not fill tighter.
-    /// </summary>
-    internal virtual bool Squeeze(int more) => false;
-
-    /// <summary>
-    /// Has a key numbered by value hash its groups from here on, when <paramref name="more"/> rows may ask for more pages of
-    /// its table of groups than an index of them all takes: a page for each row, on values spread over a wide span. What a
-    /// lane does when its budget refuses the pages; its groups keep their numbers. Whether it did.
-    /// </summary>
-    internal virtual bool LeavePages(int more) => false;
-
     private static NotSupportedException NotSpilled() => new NotSupportedException("These keys do not go to a spill.");
-
-    /// <summary>
-    /// Readies the indexes of a parallel merge's partitions, this one the first of them, for their
-    /// hashes and their merge in parts: what they share is merged once, a composite's indexes of its
-    /// columns, so that a key has the same words in every partition. Nothing for a key of one column. The work spreads over
-    /// <paramref name="degree"/> lanes of <paramref name="lanes"/> at most, the caller's included.
-    /// </summary>
-    internal virtual Task RebaseAsync(GroupKeys[] partitions, Execution.LaneBudget lanes, int degree, CancellationToken cancellationToken) => Task.CompletedTask;
 
     /// <summary>
     /// Group <paramref name="a"/> here and group <paramref name="b"/> of <paramref name="other"/>, an
@@ -517,6 +385,9 @@ internal abstract class GroupKeys
     /// </summary>
     internal virtual bool Narrow(
         CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, int frontier, bool descending, Span<ulong> narrowed) => false;
+
+    /// <summary>The key of <paramref name="group"/> as a filter compares it: of one column of integers; null for any other, and for the null's group.</summary>
+    internal virtual FilterLiteral? LiteralOf(int group) => null;
 
     /// <summary>
     /// Whether the groups are numbered by the key's value, in a table the statistics bound: such a key
@@ -673,6 +544,15 @@ internal static class MergeHash
     /// two runs of a query cut their groups alike.
     /// </summary>
     internal static readonly ulong Seed = ((ulong)Random.Shared.NextInt64() << 1) | 1;
+
+    /// <summary>A key's hash under <see cref="Seed"/>, the one its packet is told by: a mix of one word, or of two for a wider key.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static ulong OfKey<TKey>(TKey key)
+        where TKey : unmanaged
+    {
+        (ulong low, ulong high) = KeyWords.Of(key);
+        return Unsafe.SizeOf<TKey>() <= sizeof(ulong) ? Of(low, Seed) : Of(low, high, Seed);
+    }
 
     /// <summary>
     /// A key of one word: one round of the mix, a bijection whose every input bit reaches every bit
@@ -846,16 +726,8 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     // value its number; -1 when the keys number values as they first come.
     private int _unmet = -1;
 
-    // A part of a core that pages its key (ForPages): its pages side by side, a value's number its page's
-    // place among them then its place in the page. The bits of a page, each page's place among its
-    // part's, the core's, and the part's pages in that order; null for a span in one piece.
-    private readonly int _mapBits;
-    private readonly int[]? _mapSlots;
-    private readonly long[]? _mapPages;
-
-    // A span numbered whole with no table of groups, a paged core's part's (NumberWhole) or a lane's
-    // (TryNumberDense): a bit a number, set once a row or an entry met its value, where a value's number is its
-    // group; null before, and once the unmet values are dropped, when a part's keys are final.
+    // A span numbered whole with no table of groups (TryNumberDense): a bit a number, set once a row met its value, where a
+    // value's number is its group; null before, and once the unmet values are dropped.
     private Block<ulong> _metBits;
 
     // The groups a lane's span numbered whole kept, in the order of their values, ahead of any other: the pages of
@@ -870,12 +742,11 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     private int _runEnd;
     private int _apart;
 
-    // Every key a group of its own, no table looked up (Appending); the account a sub-table's blocks are rented under (ForTable).
-    private readonly bool _appending;
+    // The account the blocks are rented under.
     private readonly TableArrays _account;
 
     internal FixedKeys(
-        ColumnShape shape, bool sorted, KeyBounds? bounds = null, int probeAhead = AggregationPlan.DefaultProbeAhead, long rows = -1, bool appending = false,
+        ColumnShape shape, bool sorted, KeyBounds? bounds = null, int probeAhead = AggregationPlan.DefaultProbeAhead, long rows = -1,
         TableArrays? account = null, long aheadBytes = long.MaxValue)
     {
         _shape = shape;
@@ -885,7 +756,6 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         _aheadBytes = aheadBytes;
         _aheadFrom = aheadBytes == long.MaxValue ? int.MaxValue : (int)Math.Clamp(aheadBytes / (Unsafe.SizeOf<TValue>() + sizeof(ulong)), 1, int.MaxValue);
         _rows = rows;
-        _appending = appending;
         _account = account ?? TableArrays.Uncounted;
         if (account is not null)
         {
@@ -914,56 +784,10 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     }
 
     /// <summary>Whether the values come ascending, a word each at most, numbered as they come: their groups need no index (<see cref="Follow"/>).</summary>
-    private bool CanFollow => _sorted && !Wide && !_appending && _pages is null;
+    private bool CanFollow => _sorted && !Wide && _pages is null;
 
-    /// <summary>
-    /// A part of a core that pages its key (<see cref="GroupKeys.ForPages"/>): the part's pages side by
-    /// side, numbered by value, from <paramref name="least"/>, 2^<paramref name="bits"/> values a page,
-    /// <paramref name="slots"/> each page's place among its part's, <paramref name="pages"/> the part's.
-    /// </summary>
-    private FixedKeys(ColumnShape shape, long least, int bits, int[] slots, long[] pages, TableArrays account)
-        : this(shape, sorted: false, account: account)
-    {
-        ulong span = (ulong)pages.Length << bits;
-        _pages = new byte[(int)((span + PageMask) >> PageBits)][];
-        _pages.AsSpan().Fill(Unmet);
-        _pageStarts = new int[_pages.Length];
-        _directMin = least;
-        _span = span;
-        _mapBits = bits;
-        _mapSlots = slots;
-        _mapPages = pages;
-    }
-
-    /// <summary>
-    /// The number of <paramref name="integer"/> in a part of a core that pages its key: its page's place
-    /// among the part's, then its place in the page; false for a value of another part's page or past the
-    /// span, which exact statistics never give.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool Mapped(long integer, out ulong number)
-    {
-        long offset = integer - _directMin;
-        long page = offset >> _mapBits;
-        number = 0;
-        if ((ulong)page >= (ulong)_mapSlots!.Length)
-        {
-            return false;
-        }
-
-        int slot = _mapSlots[page];
-        if ((uint)slot >= (uint)_mapPages!.Length || _mapPages[slot] != page)
-        {
-            return false;
-        }
-
-        number = ((ulong)slot << _mapBits) | (ulong)(offset & ((1L << _mapBits) - 1));
-        return true;
-    }
-
-    /// <summary>The value numbered <paramref name="number"/> in the span, in one piece or in a paged core's part's pages.</summary>
-    private long ValueOf(ulong number) =>
-        _mapPages is null ? _directMin + (long)number : _directMin + (_mapPages[(int)(number >> _mapBits)] << _mapBits) + (long)(number & ((1UL << _mapBits) - 1));
+    /// <summary>The value numbered <paramref name="number"/> in the span.</summary>
+    private long ValueOf(ulong number) => _directMin + (long)number;
 
     /// <summary>
     /// The page of the table of groups every number reads until its own is allocated: no value met, -1
@@ -1050,15 +874,6 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         _index.Release();
         _compact = true;
     }
-
-    /// <summary>The bytes the index grows by for <paramref name="more"/> new groups: the compact table's own past <see cref="CompactFrom"/>.</summary>
-    private long IndexGrowthFor(int more) =>
-        Compact ? _wide.GrowthFor(more)
-        : Wide && Count + (long)more > CompactFrom ? WideKeyTable<TValue>.BytesFor(2 * (Count + more))
-        : _index.GrowthFor(more);
-
-    /// <summary>The table of a hash and a group fills to six tenths (<see cref="WideKeyTable{TValue}.Squeeze"/>); slots that hold their keys do not.</summary>
-    internal override bool Squeeze(int more) => Compact && _wide.Squeeze(more);
 
     /// <summary>Whether the values are integers, which a table of groups can be indexed by.</summary>
     private static readonly bool Integers =
@@ -1171,6 +986,10 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     /// group per run or per code, and the floats, whose NaN and zeros an order places apart from
     /// their values, are left whole.
     /// </summary>
+    internal override FilterLiteral? LiteralOf(int group) =>
+        !Integers || group == _null || _shape.Kind != StorageKind.Primitive ? null
+        : _shape.PType.IsUnsignedInteger() ? FilterLiteral.From(unchecked((ulong)Integer(_keys[group]))) : FilterLiteral.From(Integer(_keys[group]));
+
     internal override bool Narrow(
         CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, int frontier, bool descending, Span<ulong> narrowed)
     {
@@ -1354,8 +1173,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             return true;
         }
 
-        // A paged core's part is merged into, never assigned rows: its span is not in one piece.
-        if (_pages is not null && _mapSlots is null)
+        if (_pages is not null)
         {
             if (_probeAhead >= 0 && selection.IsEmpty)
             {
@@ -1369,15 +1187,9 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             return false;
         }
 
-        if (_probeAhead >= 0 && selection.IsEmpty && !_appending)
+        if (_probeAhead >= 0 && selection.IsEmpty)
         {
             TwoPasses(canonical[..rows], validity, 0, rowGroups);
-            return false;
-        }
-
-        if (_appending && selection.IsEmpty && validity.IsEmpty)
-        {
-            AppendAll(canonical[..rows], rowGroups.AsSpan(0, rows));
             return false;
         }
 
@@ -1408,41 +1220,12 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     }
 
     /// <summary>
-    /// Appending, every row selected and none null: <paramref name="values"/> taken whole, a group a value
-    /// in their order, <paramref name="groups"/> theirs, where a lookup a row cost a call and an add, a sixth
-    /// of k7's cycles at fourteen lanes as they bypassed their caches. A value that is the one before makes
-    /// a group of its own too, which the core merges.
-    /// </summary>
-    internal void AppendAll(ReadOnlySpan<TValue> values, Span<int> groups)
-    {
-        int first = Count;
-        if (_keys.Length < first + values.Length)
-        {
-            Grow(Math.Max(first + values.Length, DoubledUpTo(_keys.Length, _doublesUpTo)));
-        }
-
-        values.CopyTo(_keys.AsSpan(first));
-        for (int i = 0; i < values.Length; i++)
-        {
-            groups[i] = first + i;
-        }
-
-        Count = first + values.Length;
-    }
-
-    /// <summary>
     /// The groups of the rows of a block from <paramref name="start"/> that <paramref name="selection"/>
     /// selects, <paramref name="values"/> theirs, none null: a block made a chunk at a time
     /// (<see cref="TupleKeys"/>), each found as <see cref="AssignValues"/> finds a block whole.
     /// </summary>
     internal void AssignChunk(ReadOnlySpan<TValue> values, int start, ReadOnlySpan<ulong> selection, Block<int> rowGroups)
     {
-        if (selection.IsEmpty && _appending)
-        {
-            AppendAll(values, rowGroups.AsSpan(start, values.Length));
-            return;
-        }
-
         if (selection.IsEmpty && _probeAhead >= 0)
         {
             TwoPasses(values, default, start, rowGroups);
@@ -1743,9 +1526,8 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     /// <returns>Whether the keys number the span whole.</returns>
     internal override bool NumberWhole(long groupBytes)
     {
-        // A paged core's part holds its pages whatever their bytes: the span's density chose them.
-        if (_pages is null || _sorted || _appending || Count != 0
-            || (_mapSlots is null && (long)_span * (groupBytes + Unsafe.SizeOf<TValue>() + sizeof(int)) > WholeBytes))
+        if (_pages is null || _sorted || Count != 0
+            || (long)_span * (groupBytes + Unsafe.SizeOf<TValue>() + sizeof(int)) > WholeBytes)
         {
             return false;
         }
@@ -1761,12 +1543,6 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             _keys[number] = FromInteger(ValueOf((ulong)number));
         }
 
-        if (_mapSlots is not null)
-        {
-            int words = (span + 63) >> 6;
-            _metBits = _account.Rent<ulong>(words, zeroed: true);
-        }
-
         Count = span;
         _unmet = span;
         return true;
@@ -1779,10 +1555,10 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     /// a row before the record's own, goes back to the pool, no key is appended, and no table of states
     /// grows and is copied.
     /// </summary>
-    internal override bool TryNumberDense(out Block<int> numbers)
+    internal override bool TryNumberDense(GroupRecords? records, out Block<int> numbers)
     {
         numbers = default;
-        if (_pages is null || _mapSlots is not null || _sorted || _appending || _unmet >= 0 || !_metBits.IsDefault || _span >= int.MaxValue / 2)
+        if (_pages is null || _sorted || _unmet >= 0 || !_metBits.IsDefault || _span >= int.MaxValue / 2)
         {
             return false;
         }
@@ -1796,10 +1572,19 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             numbers[g] = g != _null && DirectSlot(_keys[g], out ulong number) ? (int)number : next++;
         }
 
-        // The pages first, which nothing reads any more, then room for one group past the span at least: a null's would
-        // double the array for itself.
+        // Room for one group past the span at least: a null's would double the array for itself. All there is to take is there
+        // before the first block goes, the states' with it, or nothing is done.
+        int count = Math.Max(next, span + 1);
+        if (!_account.TryAhead(Buffers.Blocks.BytesFor<TValue>(count) + Buffers.Blocks.BytesFor<ulong>((span + 63) >> 6) + (records?.BytesFor(next) ?? 0)))
+        {
+            Buffers.Blocks.Return(numbers);
+            numbers = default;
+            return false;
+        }
+
+        // The pages next, which nothing reads any more.
         ReleasePages();
-        Block<TValue> keys = _account.Rent<TValue>(Math.Max(next, span + 1), zeroed: false);
+        Block<TValue> keys = _account.Rent<TValue>(count, zeroed: false);
         for (int number = 0; number < span; number++)
         {
             keys[number] = FromInteger(ValueOf((ulong)number));
@@ -1808,11 +1593,11 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         // The groups past the span are in the index, unless the null's: placed again under their new numbers.
         if (Compact)
         {
-            _wide.Clear(0);
+            _wide.Clear();
         }
         else
         {
-            _index.Clear(0);
+            _index.Clear();
         }
 
         _ranked = 0;
@@ -1829,7 +1614,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             keys[number] = _keys[g];
             if (g != _null)
             {
-                GetOrAdd(_keys[g], number);
+                Put(_keys[g], number);
             }
         }
 
@@ -1867,7 +1652,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         int span = (int)_span;
         if (!_metBits.IsDefault)
         {
-            // A paged core's part: its bits, a word at a time.
+            // No table of groups: its bits, a word at a time.
             Block<ulong> bits = _metBits;
             for (int w = 0; w < bits.Length; w++)
             {
@@ -2191,44 +1976,6 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         }
     }
 
-    internal override (int Set, int Bins, int Values)? Spread(CanonicalArena arena, ReadOnlySpan<int> nodes, int rows, ReadOnlySpan<ulong> selection, ulong least, Span<ulong> map)
-    {
-        if (_pages is null || _span < least)
-        {
-            return null;
-        }
-
-        // A bin a power of two of values, so that 4 096 of them or fewer cover the span.
-        int shift = Math.Max(0, 64 - System.Numerics.BitOperations.LeadingZeroCount(_span - 1) - 12);
-        int bins = (int)((_span - 1) >> shift) + 1;
-        ReadOnlySpan<TValue> values = FixedReader.Values(arena, nodes[0], _shape.Kind, ref _values, out ReadOnlySpan<ulong> validity);
-        long min = _directMin;
-        ulong span = _span;
-        int read = 0;
-        RowCursor cursor = new RowCursor(selection, 0, rows);
-        while (cursor.Next(out int row))
-        {
-            if (StorageValues.IsValid(validity, row))
-            {
-                ulong number = (ulong)(Integer(values[row]) - min);
-                if (number < span)
-                {
-                    int bin = (int)(number >> shift);
-                    map[bin >> 6] |= 1UL << (bin & 63);
-                    read++;
-                }
-            }
-        }
-
-        int set = 0;
-        foreach (ulong word in map[..((bins + 63) >> 6)])
-        {
-            set += System.Numerics.BitOperations.PopCount(word);
-        }
-
-        return (set, bins, read);
-    }
-
     /// <summary>An integer value as a long; an unsigned one past the longs as a negative, which no table holds.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static long Integer(TValue value) =>
@@ -2251,11 +1998,6 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             return false;
         }
 
-        if (_mapSlots is not null)
-        {
-            return Mapped(Integer(value), out number);
-        }
-
         number = (ulong)(Integer(value) - _directMin);
         return number < _span;
     }
@@ -2273,120 +2015,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         + (_slabsHeld * sizeof(int)) + ((long)(_pages?.Length ?? 0) * (IntPtr.Size + sizeof(int)))
         + ((long)(_homes.Length + _left.Length) * sizeof(int)) + ((long)_metBits.Length * sizeof(ulong));
 
-    /// <summary>A part of a merge is merged into, never assigned rows: no table of groups.</summary>
-    internal override GroupKeys ForPart(TableArrays? account = null) => new FixedKeys<TValue>(_shape, sorted: false, account: account);
-
-    internal override (long Least, ulong Span)? ValueSpan => _pages is null || _mapSlots is not null ? null : (_directMin, _span);
-
-    internal override bool HoldsSpan => _unmet >= 0 && !_metBits.IsDefault && _mapSlots is null;
-
-    internal override int TakeMet(GroupKeys other, int from, int to, Span<int> numbers)
-    {
-        Span<ulong> mine = _metBits;
-        ReadOnlySpan<ulong> theirs = ((FixedKeys<TValue>)other)._metBits;
-        int count = 0;
-        for (int w = from; w < Math.Min(to, theirs.Length); w++)
-        {
-            mine[w] |= theirs[w];
-            for (ulong word = theirs[w]; word != 0; word &= word - 1)
-            {
-                numbers[count++] = (w << 6) + BitOperations.TrailingZeroCount(word);
-            }
-        }
-
-        return count;
-    }
-
-    internal override void TakeRest(GroupKeys other, out int[] groups, out int[] into)
-    {
-        int span = (int)_span;
-        int met = 0;
-        foreach (ulong word in _metBits)
-        {
-            met += BitOperations.PopCount(word);
-        }
-
-        _unmet = span - met;
-        groups = new int[other.Count - span];
-        into = new int[groups.Length];
-        for (int i = 0; i < groups.Length; i++)
-        {
-            groups[i] = span + i;
-        }
-
-        other.MergeInto(this, groups, into);
-    }
-
-    /// <summary>The bits of a number below its part's in a merge by value: the span cut into 2^<paramref name="partBits"/> runs of a power of two each.</summary>
-    private int ValuePartShift(int partBits) => Math.Max(0, 64 - System.Numerics.BitOperations.LeadingZeroCount(_span - 1) - partBits);
-
-    internal override void PartsByValue(int partBits, Span<byte> parts)
-    {
-        int shift = ValuePartShift(partBits);
-        for (int g = 0; g < Count; g++)
-        {
-            ulong number = g == _null ? 0 : (ulong)(Integer(_keys[g]) - _directMin);
-            parts[g] = (byte)(number < _span ? number >> shift : 0);
-        }
-    }
-
-    /// <summary>
-    /// A part of a merge by value numbers its run of the span whatever its entries: the lanes numbered
-    /// all of it, and its pages come as its values meet them.
-    /// </summary>
-    internal override GroupKeys ForValuePart(int part, int partBits, TableArrays? account = null)
-    {
-        int shift = ValuePartShift(partBits);
-        long least = _directMin + ((long)part << shift);
-        long most = Math.Min(_directMin + (long)(_span - 1), least + ((1L << shift) - 1));
-        return new FixedKeys<TValue>(_shape, _sorted, new KeyBounds(least, most), _probeAhead, rows: 1L << shift, account: account);
-    }
-
-    internal override void Reserve(int groups)
-    {
-        ReserveIndex(groups);
-        if (_keys.Length < groups)
-        {
-            Grow(groups);
-        }
-    }
-
-    internal override void ReserveAllNew(int groups)
-    {
-        _doublesUpTo = groups;
-        ReserveIndex(groups);
-        if (_keys.Length < groups / 2)
-        {
-            Grow(groups / 2);
-        }
-    }
-
-    /// <summary>The index's room for <paramref name="groups"/> groups, the slots of a hash and a group past a few thousand of a wide key.</summary>
-    private void ReserveIndex(int groups)
-    {
-        // Keys numbered by value take the index only past the bounds, which exact statistics never leave; a sorted column's,
-        // for the few that came out of order.
-        if (_pages is null && !_follows)
-        {
-            if (Wide && !_compact && groups > CompactFrom)
-            {
-                Condense();
-            }
-
-            if (Compact)
-            {
-                _wide.Reserve(groups);
-            }
-            else
-            {
-                _index.Reserve(groups);
-            }
-        }
-    }
-
-    // The length the keys' array doubles to at most, once a lane reserved the room of first rows all new
-    // (ReserveAllNew): 10⁶ names at one lane, each once then all again, foretold as 2M, held 2.25M keys.
-    private int _doublesUpTo = int.MaxValue;
+    internal override (long Least, ulong Span)? ValueSpan => _pages is null ? null : (_directMin, _span);
 
     /// <summary>The keys' array grown to <paramref name="length"/>: from the account of a sub-table, the old one given back.</summary>
     private void Grow(int length)
@@ -2396,9 +2025,6 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         _account.Return(_keys);
         _keys = grown;
     }
-
-    /// <summary>A sub-table of the core: the keys hashed, never by value, their arrays from the query's account.</summary>
-    internal override GroupKeys ForTable(TableArrays account) => new FixedKeys<TValue>(_shape, sorted: false, account: account);
 
     internal override void Release()
     {
@@ -2427,29 +2053,6 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         ReleaseCodes();
         ReleasePages();
         _ranked = 0;
-    }
-
-    internal override bool LeavePages(int more)
-    {
-        if (_pages is null || _mapSlots is not null || _unmet >= 0 || !_metBits.IsDefault || _ranked > 0
-            || PagesFor(more) <= _index.GrowthFor(Count + more))
-        {
-            return false;
-        }
-
-        ReleasePages();
-        _pages = null;
-        _pageStarts = null;
-        ReserveIndex(Count);
-        for (int g = 0; g < Count; g++)
-        {
-            if (g != _null)
-            {
-                GetOrAdd(_keys[g], g);
-            }
-        }
-
-        return true;
     }
 
     /// <summary>The slabs of the pages of a key numbered by value given back, each once, by the page that starts it: every page unmet.</summary>
@@ -2635,7 +2238,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
         if (CanFollow && FollowsKept(groups.Length, nullGroup))
         {
-            _index.Clear(0);
+            _index.Clear();
             _null = nullGroup;
             Count = groups.Length;
             Renumbered();
@@ -2644,11 +2247,11 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
         if (Compact)
         {
-            _wide.Clear(room);
+            _wide.Clear();
         }
         else
         {
-            _index.Clear(room);
+            _index.Clear();
         }
 
         for (int i = 0; i < groups.Length; i++)
@@ -2672,13 +2275,40 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             }
             else
             {
-                GetOrAdd(_keys[i], i);
+                Put(_keys[i], i);
             }
         }
 
         _null = nullGroup;
         Count = groups.Length;
         Renumbered();
+        TryReserve(room);
+    }
+
+    /// <summary>Puts back in the index, cleared, the key of a group kept, as group <paramref name="group"/>: it takes no room.</summary>
+    private void Put(TValue value, int group)
+    {
+        if (Compact)
+        {
+            _wide.Put(value, group);
+        }
+        else
+        {
+            _index.Put(value, group);
+        }
+    }
+
+    /// <summary>Room for <paramref name="groups"/> groups in the index, if there is memory for it now.</summary>
+    internal override void TryReserve(int groups)
+    {
+        if (Compact)
+        {
+            _wide.TryReserve(groups);
+        }
+        else
+        {
+            _index.TryReserve(groups);
+        }
     }
 
     // Whether the groups are the numbers of a span numbered whole, in order, the groups past it after them,
@@ -2698,9 +2328,8 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         bool paged = _metBits.IsDefault;
         if (!paged)
         {
-            // No table of groups to follow the keep: a paged core's part's keys are final from now on, and a lane's
-            // pages are made from the kept groups, whose keys ascend, should a value be looked up again. The groups past
-            // the span are the last ones, few.
+            // No table of groups to follow the keep: its pages are made from the kept groups, whose keys ascend, should a
+            // value be looked up again. The groups past the span are the last ones, few.
             rank = groups.Length;
             while (rank > 0 && groups[rank - 1] >= span)
             {
@@ -2709,7 +2338,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
             _account.Return(_metBits);
             _metBits = default;
-            _ranked = _mapSlots is null ? rank : 0;
+            _ranked = rank;
         }
 
         for (int at = 0; paged && at < _pages!.Length; at++)
@@ -2738,11 +2367,11 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
         if (Compact)
         {
-            _wide.Clear(room);
+            _wide.Clear();
         }
         else
         {
-            _index.Clear(room);
+            _index.Clear();
         }
 
         int nullGroup = -1;
@@ -2754,13 +2383,14 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             }
             else
             {
-                GetOrAdd(_keys[i], i);
+                Put(_keys[i], i);
             }
         }
 
         _null = nullGroup;
         Count = groups.Length;
         Renumbered();
+        TryReserve(room);
     }
 
     internal override void MergeInto(GroupKeys target, ReadOnlySpan<int> groups, Span<int> map)
@@ -2768,6 +2398,12 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         FixedKeys<TValue> into = (FixedKeys<TValue>)target;
         for (int i = 0; i < groups.Length; i++)
         {
+            // A packet's groups lie all over the table, a miss of the caches each.
+            if (i + MergedAhead < groups.Length)
+            {
+                AskFor(in _keys[groups[i + MergedAhead]]);
+            }
+
             int g = groups[i];
             map[i] = g == _null ? into.NullGroup() : into.Lookup(_keys[g]);
         }
@@ -2775,23 +2411,15 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         MergeSeen(target);
     }
 
-    internal override void Parts(ulong seed, int shift, Span<byte> parts)
-    {
-        for (int g = 0; g < Count; g++)
-        {
-            parts[g] = g == _null ? (byte)0 : (byte)(EntryKeys.Hash(_keys[g], seed) >> shift);
-        }
-    }
-
     internal override int EntryBytes => Unsafe.SizeOf<TValue>();
 
-    internal override bool Spills => !_appending;
+    internal override bool Spills => true;
 
     internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
         for (int i = 0; i < groups.Length; i++)
         {
-            hashes[i] = groups[i] == _null ? 0 : EntryKeys.Hash(_keys[groups[i]], MergeHash.Seed);
+            hashes[i] = groups[i] == _null ? 0 : MergeHash.OfKey(_keys[groups[i]]);
         }
     }
 
@@ -2818,152 +2446,116 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
     internal override GroupKeys ForSpill(TableArrays? account) => new FixedKeys<TValue>(_shape, sorted: false, probeAhead: _probeAhead, account: account);
 
-    /// <summary>The keys' array, and the index, or numbered by value the pages of the span still to come, a page a new group at most.</summary>
-    internal override long GrowthFor(int more)
+    /// <summary>How far ahead of the group being merged a merge asks the caches for a key.</summary>
+    private const int MergedAhead = 24;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void AskFor(ref readonly TValue key)
     {
-        long bytes = TableGrowth.Of(Count, more, _keys.Length, _keys.Length, Unsafe.SizeOf<TValue>());
-        if (_pages is null)
+        if (Sse.IsSupported)
         {
-            return bytes + (_follows ? 0 : IndexGrowthFor(more));
+            Sse.Prefetch0(Unsafe.AsPointer(ref Unsafe.AsRef(in key)));
         }
-
-        return bytes + PagesFor(more);
     }
-
-    /// <summary>The bytes of the pages <paramref name="more"/> new values may ask of a key numbered by value: one each, those left at most.</summary>
-    private long PagesFor(int more)
-    {
-        long left = Math.Max(0, ((long)_pages!.Length << PageBits) - _slabsHeld) >> PageBits;
-        return (Math.Min(more, left) << PageBits) * sizeof(int);
-    }
-
-    internal override GroupKeys? Appending(TableArrays? account) => new FixedKeys<TValue>(_shape, sorted: false, appending: true, account: account);
-
-    internal override void Scatter(ReadOnlySpan<ulong> records, LaneCore lane) => EntryKeys.Scatter<TValue>(_keys.AsSpan(0, Count), _null, records, lane);
-
-    internal override void CountParts(Span<int> counts, LaneCore lane) => EntryKeys.CountParts<TValue>(_keys.AsSpan(0, Count), _null, counts, lane);
-
-    internal override void PartsOf(PartBatch batch, int first, LaneCore lane, Span<int> parts) => EntryKeys.PartsOf<TValue>(batch, first, lane, parts);
-
-    internal override GroupKeys ForPages(long least, int bits, int[] slots, long[] pages, TableArrays account) =>
-        new FixedKeys<TValue>(_shape, least, bits, slots, pages, account);
 
     internal override int MetGroups => _unmet >= 0 ? Count - _unmet : Count;
 
-    internal override int CopyEntries(ReadOnlySpan<ulong> records, EntryShape shape, int from, Span<ulong> entries, out int written) =>
-        EntryKeys.Copy<TValue>(_keys.AsSpan(0, Count), _null, records, shape, from, entries, out written);
-
-    internal override void TablesOf(PartBatch batch, EntryShape shape, int shift, int mask, Span<int> tables) =>
-        EntryKeys.TablesOf<TValue>(batch, shape, shift, mask, tables);
-
-    internal override ulong HashAt(PartBatch batch, EntryShape shape, int entry) => EntryKeys.Hash(EntryKeys.KeyAt<TValue>(batch, shape, entry), MergeHash.Seed);
-
-    /// <summary>
-    /// The keys gathered first, then found in two passes as a batch's rows are (<see cref="TwoPasses"/>):
-    /// each key in its home slot with no branch on the keys, then the rest in their order, which
-    /// numbers a new key as it first comes.
-    /// </summary>
-    internal override void GroupsOf(PartBatch batch, EntryShape shape, ReadOnlySpan<int> entries, Span<int> groups, Span<ulong> scratch)
+    internal override void PacketsOf(ReadOnlySpan<int> groups, Packets into, Span<int> packets)
     {
-        int count = entries.Length;
-        if (_unmet >= 0 && _mapSlots is { } slots)
+        if (into.Runs is not { } runs)
         {
-            PagedGroupsOf(batch, shape, entries, groups, slots);
+            base.PacketsOf(groups, into, packets);
             return;
         }
 
-        if (_pages is not null || _appending || _follows)
+        for (int i = 0; i < groups.Length; i++)
         {
-            for (int i = 0; i < count; i++)
-            {
-                groups[i] = Lookup(EntryKeys.KeyAt<TValue>(batch, shape, entries[i]));
-            }
-
-            return;
-        }
-
-        int keyWords = (Unsafe.SizeOf<TValue>() + sizeof(ulong) - 1) / sizeof(ulong);
-        Span<TValue> keys = MemoryMarshal.Cast<ulong, TValue>(scratch[..(count * keyWords)])[..count];
-        Span<uint> homes = MemoryMarshal.Cast<ulong, uint>(scratch.Slice(count * keyWords, count))[..count];
-        bool hashed = Compact;
-        ulong seed = hashed ? _wide.Seed : 0;
-
-        // The hashes the entries carry are a sub-table's under no seed (EntryKeys.TableHash).
-        bool given = hashed && seed == 0 && shape.HashOffset >= 0;
-        for (int i = 0; i < count; i++)
-        {
-            keys[i] = EntryKeys.KeyAt<TValue>(batch, shape, entries[i]);
-            if (given)
-            {
-                homes[i] = EntryKeys.HashAt(batch, shape, entries[i]);
-            }
-        }
-
-        groups = groups[..count];
-        _sink ^= FindAtHome(keys, groups, homes, 0, out bool missed, given);
-        if (!missed)
-        {
-            return;
-        }
-
-        // A key missed added under the hash its home was found by, while the table's seed holds: only a
-        // table of a hash and a group keeps them, and only from before the batch (one condensed during
-        // it was not the one the homes were taken in).
-        for (int i = 0; i < count; i++)
-        {
-            if (groups[i] < 0)
-            {
-                groups[i] = hashed && _wide.Seed == seed ? LookupHashed(keys[i], homes[i]) : Lookup(keys[i]);
-            }
+            ulong number = groups[i] == _null ? ulong.MaxValue : (ulong)(Integer(_keys[groups[i]]) - runs.Least);
+            packets[i] = runs.RunOf(number);
         }
     }
 
-    /// <summary>
-    /// <see cref="Lookup"/> of a key hashed in a table of a hash and a group, under its seed now: a wide
-    /// key hashed once, where a new one was hashed again at its home, then at its line.
-    /// </summary>
-    private int LookupHashed(TValue value, uint hash)
+    internal override int MetIn(ValueRuns runs, int packet, ref ScratchBlock<int> groups)
     {
-        int group = _wide.GetOrAdd(value, hash, Count, _keys);
-        if (group == Count)
+        if (_unmet < 0)
         {
-            Add(value);
+            return -1;
         }
 
-        return group;
+        // The numbers are the values less the least, the runs' too; past the span, whatever came as it came.
+        int span = (int)_span;
+        (int from, int to) = packet == runs.Count - 1 ? (span, Count) : (packet << runs.Shift, (int)Math.Min(span, (packet + 1L) << runs.Shift));
+        Scratch.Grow(ref groups, Math.Max(1, to - from));
+        Span<int> met = groups.AsSpan(0, to - from);
+        int count = 0;
+        if (from >= span)
+        {
+            for (int group = from; group < to; group++)
+            {
+                met[count++] = group;
+            }
+        }
+        else if (!_metBits.IsDefault)
+        {
+            for (int w = from >> 6; w < (to + 63) >> 6; w++)
+            {
+                for (ulong word = _metBits[w]; word != 0; word &= word - 1)
+                {
+                    met[count++] = (w << 6) + BitOperations.TrailingZeroCount(word);
+                }
+            }
+        }
+        else
+        {
+            for (int number = from; number < to; number++)
+            {
+                byte[] slab = _pages![number >> PageBits];
+                if (slab == Unmet)
+                {
+                    number |= PageMask;
+                    continue;
+                }
+
+                if (SlabNumbers(slab)[_pageStarts![number >> PageBits] + (number & PageMask)] >= 0)
+                {
+                    met[count++] = number;
+                }
+            }
+        }
+
+        return count;
     }
 
-    /// <summary>
-    /// <see cref="GroupsOf"/> for a paged core's part, numbered whole: an entry's group is its number, its
-    /// page's place among the part's then its place in the page, read off its value with no call, its bit
-    /// set; one past the span looked up.
-    /// </summary>
-    private void PagedGroupsOf(PartBatch batch, EntryShape shape, ReadOnlySpan<int> entries, Span<int> groups, int[] slots)
+    internal override void RunsOf(CanonicalArena arena, int node, ValueRuns into, Span<ushort> runs)
     {
-        long least = _directMin;
-        int bits = _mapBits;
-        long mask = (1L << bits) - 1;
-        long[] pages = _mapPages!;
-        Block<ulong> met = _metBits;
-        for (int i = 0; i < entries.Length; i++)
+        ReadOnlySpan<TValue> values = FixedReader.Values(arena, node, _shape.Kind, ref _values, out ReadOnlySpan<ulong> valid);
+        values = values[..runs.Length];
+        long least = into.Least;
+        ulong span = into.Span;
+        int shift = into.Shift;
+        ushort past = (ushort)(into.Count - 1);
+        for (int row = 0; row < values.Length; row++)
         {
-            TValue key = EntryKeys.KeyAt<TValue>(batch, shape, entries[i]);
-            long offset = Integer(key) - least;
-            long page = offset >> bits;
-            int slot = (ulong)page < (ulong)slots.Length ? slots[page] : -1;
-            if ((uint)slot < (uint)pages.Length && pages[slot] == page)
-            {
-                int number = (slot << bits) | (int)(offset & mask);
-                ref ulong word = ref met[number >> 6];
-                _unmet -= (int)((~word >> number) & 1);
-                word |= 1UL << number;
-                groups[i] = number;
-            }
-            else
-            {
-                groups[i] = Lookup(key);
-            }
+            ulong number = (ulong)(Integer(values[row]) - least);
+            runs[row] = number < span ? (ushort)(number >> shift) : past;
         }
+
+        for (int row = 0; !valid.IsEmpty && row < runs.Length; row++)
+        {
+            runs[row] = StorageValues.IsValid(valid, row) ? runs[row] : past;
+        }
+    }
+
+    internal override GroupKeys ForRun(ValueRuns runs, int packet, TableArrays? account)
+    {
+        if (packet == runs.Count - 1)
+        {
+            return ForSpill(account);
+        }
+
+        long least = runs.Least + ((long)packet << runs.Shift);
+        KeyBounds bounds = new KeyBounds(least, least + (long)Math.Min((1UL << runs.Shift) - 1, runs.Span - 1 - ((ulong)packet << runs.Shift)));
+        return new FixedKeys<TValue>(_shape, sorted: false, bounds, _probeAhead, rows: 1L << runs.Shift, account: account);
     }
 
     /// <summary>The group of a number in a span numbered whole with no table of groups: the number itself, its bit set, counted met the first time.</summary>
@@ -2996,10 +2588,6 @@ internal sealed class FixedKeys<TValue> : GroupKeys
 
         _unmet -= met;
     }
-
-    /// <summary>A value looked up in a paged core's part once its unmet values are dropped, which nothing does: its keys are final.</summary>
-    private static InvalidOperationException FinalPart() =>
-        new InvalidOperationException("A part of a paged core is looked up once its unmet values are dropped: its groups are final.");
 
     internal override int CompareKeys(GroupKeys other, int a, int b, int component)
     {
@@ -3178,7 +2766,7 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     {
         while (_keys.Length - Count < values.Length)
         {
-            Grow(_keys.IsDefault ? Math.Max(FirstKeys, (int)BitOperations.RoundUpToPowerOf2((uint)values.Length)) : DoubledUpTo(_keys.Length, _doublesUpTo));
+            Grow(_keys.IsDefault ? Math.Max(FirstKeys, (int)BitOperations.RoundUpToPowerOf2((uint)values.Length)) : Doubled(_keys.Length));
         }
 
         _run = _runEnd == _run ? Count : _run;
@@ -3195,6 +2783,8 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     /// </summary>
     private int Follow(TValue value)
     {
+        // Room for the key first: refused, neither the run nor the index has it.
+        Fit();
         if (Extends(value))
         {
             _run = _runEnd == _run ? Count : _run;
@@ -3236,13 +2826,14 @@ internal sealed class FixedKeys<TValue> : GroupKeys
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void Place()
     {
-        _follows = false;
-        ReserveIndex(Count);
+        // Refused room halfway, the run goes on being followed, and those of its keys the index has are found in the run.
+        _index.Reserve(Count);
         for (int g = _run; g < _runEnd; g++)
         {
             GetOrAdd(_keys[g], g);
         }
 
+        _follows = false;
         Forget();
     }
 
@@ -3286,21 +2877,13 @@ internal sealed class FixedKeys<TValue> : GroupKeys
             return Follow(value);
         }
 
-        if (_appending)
-        {
-            return Add(value);
-        }
-
         if (DirectSlot(value, out ulong number))
         {
-            if (_mapSlots is not null)
-            {
-                return !_metBits.IsDefault ? MeetBit(number) : throw FinalPart();
-            }
-
             return Numbered(value, number);
         }
 
+        // Room for the key before the index learns it: refused, it would find a group that is not.
+        Fit();
         int group = GetOrAdd(value, Count);
         if (group == Count)
         {
@@ -3349,13 +2932,19 @@ internal sealed class FixedKeys<TValue> : GroupKeys
         return true;
     }
 
-    private int Add(TValue value)
+    /// <summary>Room for one key more.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Fit()
     {
         if (Count == _keys.Length)
         {
-            Grow(Count == 0 ? FirstKeys : DoubledUpTo(Count, _doublesUpTo));
+            Grow(Count == 0 ? FirstKeys : Doubled(Count));
         }
+    }
 
+    private int Add(TValue value)
+    {
+        Fit();
         _keys[Count] = value;
         return Count++;
     }
@@ -3551,8 +3140,6 @@ internal sealed class BytesKeys : GroupKeys
 
     internal override GroupKeys Fresh() => new BytesKeys(_shape, _sorted);
 
-    internal override GroupKeys ForPart(TableArrays? account = null) => new BytesKeys(_shape, _sorted, account);
-
     internal override long Footprint => _table.Footprint;
 
     /// <summary>The table's pages and arrays back to the account: left to the collector, every query took a lane's keys new.</summary>
@@ -3600,26 +3187,12 @@ internal sealed class BytesKeys : GroupKeys
         MergeSeen(target);
     }
 
-    internal override void Parts(ulong seed, int shift, Span<byte> parts)
-    {
-        for (int g = 0; g < Count; g++)
-        {
-            parts[g] = g == _null ? (byte)0 : (byte)((seed == MergeHash.Seed ? HashOf(g) : MergeHash.Of(_table.KeyOf(g), seed)) >> shift);
-        }
-    }
-
     /// <summary>The hash of group <paramref name="group"/>'s key under <see cref="MergeHash.Seed"/>: the table's, unless it took a seed of its own.</summary>
     private ulong HashOf(int group) => _table.Reseeded ? MergeHash.Of(_table.KeyOf(group), MergeHash.Seed) : _table.HashOf(group);
 
     internal override bool Spills => true;
 
     internal override GroupKeys ForSpill(TableArrays? account) => new BytesKeys(_shape, sorted: false, account);
-
-    internal override void Reserve(int groups) => _table.Reserve(groups, groups);
-
-    internal override void ReserveAllNew(int groups) => _table.Reserve(groups, groups / 2);
-
-    internal override long GrowthFor(int more) => _table.GrowthFor(more);
 
     internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
@@ -3719,7 +3292,7 @@ internal sealed class BytesKeys : GroupKeys
     internal ReadOnlySpan<byte> KeyOf(int group) => _table.KeyOf(group);
 
     /// <summary>As <see cref="Lookup(ReadOnlySpan{byte})"/>, the value's hash under <see cref="MergeHash.Seed"/> known.</summary>
-    private int Lookup(ReadOnlySpan<byte> value, ulong hash)
+    internal int Lookup(ReadOnlySpan<byte> value, ulong hash)
     {
         int group = _table.GetOrAdd(value, hash, out bool added);
         if (added)
@@ -3904,19 +3477,7 @@ internal sealed class BoolKeys : GroupKeys
         MergeSeen(target);
     }
 
-    /// <summary>False and true by their codes, the null group, code 2, to the first part.</summary>
-    internal override void Parts(ulong seed, int shift, Span<byte> parts)
-    {
-        for (int g = 0; g < Count; g++)
-        {
-            parts[g] = _keyOf[g] == 2 ? (byte)0 : (byte)(MergeHash.Of(_keyOf[g] + 1UL, seed) >> shift);
-        }
-    }
-
     internal override bool Spills => true;
-
-    /// <summary>Three groups at most, held from the start.</summary>
-    internal override long GrowthFor(int more) => 0;
 
     internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {

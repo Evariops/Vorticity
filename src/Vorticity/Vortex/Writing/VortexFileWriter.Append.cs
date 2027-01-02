@@ -11,6 +11,7 @@ using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.Indexes;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Serialization.Schemas;
 using Vorticity.Types;
@@ -206,7 +207,7 @@ public sealed partial class VortexFileWriter
         Microsoft.Win32.SafeHandles.SafeFileHandle handle = System.IO.File.OpenHandle(
             path, FileMode.Open, FileAccess.Write, FileShare.None, FileOptions.Asynchronous);
         FilePipeWriter? pipe = null;
-        WorkAccount account = AccountFor(session);
+        WriterMemory memory = new WriterMemory(session);
         try
         {
             long origin = sealedLayout?.ObjectLength ?? plan.FileLength;
@@ -218,11 +219,11 @@ public sealed partial class VortexFileWriter
             // Planning the append read the file, and may have left it mapped: on Windows a mapping
             // would forbid the rewind an abandoned append cuts the file back with.
             Vorticity.IO.MappedFileCache.ReleaseEverywhere(handle);
-            pipe = new FilePipeWriter(handle, origin, new AccountMemoryPool(account)) { Durable = options.Durable };
+            pipe = new FilePipeWriter(handle, origin, new AccountMemoryPool(memory.Account)) { Durable = options.Durable };
             ISegmentSink sink = sealedLayout is null
                 ? new PipeSegmentSink(pipe, plan.FileLength)
-                : new Sealing.SealingSegmentSink(pipe, sealedLayout, cancellationToken => session.Keys!.UnwrapAsync(sealedLayout.Descriptor, cancellationToken)) { Account = account };
-            VortexFileWriter writer = Create(sink, plan.Schema, options, session, account);
+                : new Sealing.SealingSegmentSink(pipe, sealedLayout, cancellationToken => session.Keys!.UnwrapAsync(sealedLayout.Descriptor, cancellationToken)) { Account = memory.Account };
+            VortexFileWriter writer = Create(sink, plan.Schema, options, session, memory);
             writer._filePipe = pipe;
             return writer;
         }
@@ -238,7 +239,7 @@ public sealed partial class VortexFileWriter
             }
 
             // The plan's scratch, which no writer took, goes back with the plan.
-            account.Dispose();
+            memory.Dispose();
             throw;
         }
     }
@@ -446,6 +447,19 @@ public sealed partial class VortexFileWriter
             values.Max = ScalarProtobuf.SerializeValue(Bound(append.Scalars, column, high));
         }
 
+        // The sum: the old statistic's and the new rows', when no old row was read again with these.
+        if (old.Rows + fresh.Rows == all.Rows && (old.Sum is not null || !oldHasValues) && (fresh.HasSum || !freshHasValues) && column.Kind is DTypeKind.Primitive or DTypeKind.Decimal)
+        {
+            bool isUnsigned = column.Kind == DTypeKind.Primitive && column.PType.IsUnsignedInteger();
+            BlockStats whole = default;
+            whole.AddSum(old.Sum ?? 0, isUnsigned);
+            whole.AddSum(fresh.HasSum ? fresh.Sum : 0, isUnsigned);
+            if (whole.HasSum && (oldHasValues || freshHasValues))
+            {
+                values.Sum = SumValue(append.Scalars, column, isUnsigned ? unchecked((ulong)whole.TotalBytes) : whole.TotalBytes);
+            }
+        }
+
         (values.IsSorted, values.IsStrictSorted) = Order(old, fresh);
     }
 
@@ -549,7 +563,7 @@ public sealed partial class VortexFileWriter
         internal List<CanonicalArena> ReopenedArenas { get; init; } = [];
 
         /// <summary>The account the reopened rows count under until <see cref="Release"/>, or none when no chunk is reopened.</summary>
-        internal WorkAccount? ReopenedAccount { get; init; }
+        internal WriterMemory? ReopenedMemory { get; init; }
 
         internal required IReadOnlyList<IndexEntry> Entries { get; init; }
 
@@ -727,12 +741,12 @@ public sealed partial class VortexFileWriter
                 columns[field].KeptEncodings = keptLabels.AsSpan(field * keptChunks, keptChunks).ToArray();
             }
 
-            // The re-opened chunk, owned: the file is closed before the append writes. Its blocks count under an account
+            // The re-opened chunk, owned: the file is closed before the append writes. Its blocks count in a work
             // of the append's own until the writer has absorbed them, when the plan gives them back and closes it; a
-            // failure before gives them back here. Closed by the collector alone, the account was left to a finalizer.
+            // failure before gives them back here. Closed by the collector alone, it was left to a finalizer.
             List<RecordBatch> reopened = [];
             List<CanonicalArena> reopenedArenas = [];
-            WorkAccount? reopening = reopen ? new WorkAccount(QueryMemoryBudget.JobsOf(file.Session), "append", refuses: false) : null;
+            WriterMemory? reopening = reopen ? new WriterMemory(file.Session) : null;
             RunScratch? scratch = null;
             try
             {
@@ -746,7 +760,7 @@ public sealed partial class VortexFileWriter
                         .WithCancellation(cancellationToken)
                         .ConfigureAwait(false))
                     {
-                        CanonicalArena owned = new CanonicalArena(64, reopening);
+                        CanonicalArena owned = new CanonicalArena(64, reopening.Account);
                         reopenedArenas.Add(owned);
                         int root = owned.CopyFrom(batch.Arena, batch.RootIndex);
                         reopened.Add(new RecordBatch(owned, root, batch.StartRow));
@@ -793,7 +807,7 @@ public sealed partial class VortexFileWriter
                     Seeds = seeds,
                     Reopened = reopened,
                     ReopenedArenas = reopenedArenas,
-                    ReopenedAccount = reopening,
+                    ReopenedMemory = reopening,
                     Entries = directory?.Entries ?? [],
                     Policy = directory?.Policy,
                     BudgetPerMille = directory?.BudgetPerMille ?? IndexDirectory.DefaultBudgetPerMille,
@@ -817,21 +831,21 @@ public sealed partial class VortexFileWriter
         /// </summary>
         internal void Release()
         {
-            ReleaseReopened(ReopenedArenas, ReopenedAccount);
+            ReleaseReopened(ReopenedArenas, ReopenedMemory);
             RunScratch? scratch = AbsorbedScratch;
             AbsorbedScratch = null;
             scratch?.Dispose();
         }
 
-        /// <summary>Resets <paramref name="arenas"/>, a reset arena untouched, then closes <paramref name="account"/>.</summary>
-        private static void ReleaseReopened(List<CanonicalArena> arenas, WorkAccount? account)
+        /// <summary>Resets <paramref name="arenas"/>, a reset arena untouched, then gives back <paramref name="memory"/>.</summary>
+        private static void ReleaseReopened(List<CanonicalArena> arenas, WriterMemory? memory)
         {
             foreach (CanonicalArena arena in arenas)
             {
                 arena.Reset();
             }
 
-            account?.Dispose();
+            memory?.Dispose();
         }
 
         /// <summary>
@@ -1140,6 +1154,9 @@ public sealed partial class VortexFileWriter
 
         internal bool BoundsExact { get; init; }
 
+        /// <summary>The old file's sum of an integer or a decimal column; null when it states none in 64 bits.</summary>
+        internal Int128? Sum { get; init; }
+
         internal bool? Sorted { get; init; }
 
         internal bool? Strict { get; init; }
@@ -1164,6 +1181,7 @@ public sealed partial class VortexFileWriter
             FilterLiteral? min = null;
             FilterLiteral? max = null;
             bool exact = false;
+            Int128? sum = null;
             bool? sorted = null;
             bool? strict = null;
             if (statistics is not null && field < statistics.FieldCount)
@@ -1183,6 +1201,16 @@ public sealed partial class VortexFileWriter
                     min = low;
                     max = high;
                     exact = stats.MinPrecision == StatPrecision.Exact && stats.MaxPrecision == StatPrecision.Exact;
+                }
+
+                if (stats.HasSum && FileStatisticsPruner.TryLiteral(stats.Sum, isDecimal, out FilterLiteral total))
+                {
+                    sum = total.Kind switch
+                    {
+                        FilterLiteralKind.Signed => total.SignedValue,
+                        FilterLiteralKind.Unsigned => total.UnsignedValue,
+                        _ => null,
+                    };
                 }
 
                 if (stats.TryGetIsSorted(out bool s))
@@ -1207,6 +1235,7 @@ public sealed partial class VortexFileWriter
                 Min = min,
                 Max = max,
                 BoundsExact = exact,
+                Sum = sum,
                 Sorted = sorted,
                 Strict = strict,
             };

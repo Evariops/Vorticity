@@ -329,10 +329,14 @@ internal static partial class BlockStatsPass
         if (ptype.IsSignedInteger())
         {
             stats.MergeSigned(ElementSigned(low, ptype), ElementSigned(high, ptype));
-            return;
+        }
+        else
+        {
+            stats.MergeUnsigned(ElementUnsigned(low, ptype), ElementUnsigned(high, ptype));
         }
 
-        stats.MergeUnsigned(ElementUnsigned(low, ptype), ElementUnsigned(high, ptype));
+        // Its rows pair up, each pair the sum of its ends.
+        stats.AddSum((ElementValue(ptype, first) + ElementValue(ptype, last)) * count / 2, ptype.IsUnsignedInteger());
     }
 
     /// <summary>
@@ -1922,11 +1926,13 @@ internal static partial class BlockStatsPass
         {
             long value = ElementSigned(element, ptype);
             stats.MergeSigned(value, value);
+            stats.AddSum((Int128)value * valid, isUnsigned: false);
             return;
         }
 
         ulong bits = ElementUnsigned(element, ptype);
         stats.MergeUnsigned(bits, bits);
+        stats.AddSum((Int128)bits * valid, isUnsigned: true);
     }
 
     /// <summary>
@@ -1972,6 +1978,7 @@ internal static partial class BlockStatsPass
         }
 
         stats.MergeSigned(long.CreateTruncating(min), long.CreateTruncating(max));
+        stats.AddSum(SumOf(values, in mask, start), isUnsigned: false);
     }
 
     /// <summary>The same over values of <paramref name="words"/> little-endian words, the bytes of a null read by none.</summary>
@@ -2028,6 +2035,13 @@ internal static partial class BlockStatsPass
         }
 
         stats.MergeSigned(min, max);
+        Int128 sum = 0;
+        for (row = 0; row * words < values.Length; row++)
+        {
+            sum += allValid || mask.IsValid(start + row) ? values[row * words] : 0;
+        }
+
+        stats.AddSum(sum, isUnsigned: false);
     }
 
     /// <summary>Dispatches on the physical type once, then runs a monomorphic loop.</summary>
@@ -2512,6 +2526,7 @@ internal static partial class BlockStatsPass
         {
             Bounds(values, out min, out max);
             stats.MergeSigned(long.CreateTruncating(min), long.CreateTruncating(max));
+            stats.AddSum(SumOf(values, in mask, start), isUnsigned: false);
             if (!widths.IsEmpty)
             {
                 CountWidths<T>(values, in mask, start, widths, zigzag: true);
@@ -2528,6 +2543,7 @@ internal static partial class BlockStatsPass
         if (MaskedBounds(values, in mask, start, out min, out max))
         {
             stats.MergeSigned(long.CreateTruncating(min), long.CreateTruncating(max));
+            stats.AddSum(SumOf(values, in mask, start), isUnsigned: false);
         }
 
         if (!widths.IsEmpty)
@@ -3051,6 +3067,7 @@ internal static partial class BlockStatsPass
         {
             Bounds(values, out min, out max);
             stats.MergeUnsigned(ulong.CreateTruncating(min), ulong.CreateTruncating(max));
+            stats.AddSum(SumOf(values, in mask, start), isUnsigned: true);
             if (!widths.IsEmpty)
             {
                 CountWidths<T>(values, in mask, start, widths, zigzag: false);
@@ -3067,6 +3084,7 @@ internal static partial class BlockStatsPass
         if (MaskedBounds(values, in mask, start, out min, out max))
         {
             stats.MergeUnsigned(ulong.CreateTruncating(min), ulong.CreateTruncating(max));
+            stats.AddSum(SumOf(values, in mask, start), isUnsigned: true);
         }
 
         if (!widths.IsEmpty)

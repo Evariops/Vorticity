@@ -29,7 +29,7 @@ public enum IndexKind : byte
     /// </summary>
     HashedPostings,
 
-    /// <summary>Word to blocks, exact: <c>HasToken</c>, and the whole words of <c>Contains</c> and <c>Like</c>.</summary>
+    /// <summary>Word to blocks, exact: <c>HasToken</c>, and the words and pieces of words of <c>Contains</c> and <c>Like</c>.</summary>
     TokenPostings,
 }
 
@@ -122,9 +122,10 @@ public sealed class IndexPolicy
     public IndexPolicy HashedPostings(string column, bool required = false) => With(column, IndexSpec.HashedPostings, required);
 
     /// <summary>
-    /// Token postings, word to blocks, on <paramref name="column"/>, a text column (spec G, 6): <c>HasToken</c>, and the whole
-    /// words of <c>Contains</c>, <c>StartsWith</c> and <c>Like</c>, read the blocks of their words alone. A word is a maximal
-    /// run of ASCII letters and digits and of non-ASCII characters, its first 64 bytes kept.
+    /// Token postings, word to blocks, on <paramref name="column"/>, a text column (spec G, 6): <c>HasToken</c>, and the words
+    /// of <c>Contains</c>, <c>StartsWith</c> and <c>Like</c>, read the blocks of their words alone; a piece of a word, of three
+    /// bytes at least, those of the words that hold it. A word is a maximal run of ASCII letters and digits and of non-ASCII
+    /// characters, its first 64 bytes kept.
     /// </summary>
     /// <param name="column">The column path.</param>
     /// <param name="ignoreCase">Whether the words are folded to ASCII lower case, on both sides: the index then answers a

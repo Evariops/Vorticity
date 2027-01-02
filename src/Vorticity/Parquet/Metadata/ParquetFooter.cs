@@ -56,6 +56,21 @@ internal sealed class ParquetFooter
         _decrypted = new StrongBox<ReadOnlyMemory<byte>>?[]?[rowGroups];
     }
 
+    /// <summary>The bytes the footer holds once every chunk was asked for: its own, where the chunks lie, and those it keeps decoded (<see cref="Chunk"/>).</summary>
+    internal long HeldBytes
+    {
+        get
+        {
+            long chunks = 0;
+            foreach (ref readonly RowGroupEntry group in RowGroups.AsSpan())
+            {
+                chunks += group.ColumnCount;
+            }
+
+            return _bytes.Length + (chunks * sizeof(int)) + (chunks <= MostKeptChunks ? chunks * Unsafe.SizeOf<ColumnChunkMetadata>() : 0);
+        }
+    }
+
     /// <summary>The footer's bytes, which every <see cref="ByteRange"/> of this footer points into.</summary>
     internal ReadOnlySpan<byte> Bytes => _bytes.Span;
 

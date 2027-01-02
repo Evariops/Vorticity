@@ -6,6 +6,7 @@ using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.Keys;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 
 namespace Vorticity;
@@ -50,20 +51,14 @@ internal sealed record ScanSpec
     internal ScanOptions Options { get; init; } = ScanOptions.Default;
 
     /// <summary>
-    /// Whom the scan's blocks are counted for, its reads' and its batches': the question it serves, whose account the engine
-    /// sets with the question's memory; null for a scan that counts under an account of its own.
+    /// The question the scan serves, begun once where the question starts and carried down with the spec: the sources, tops,
+    /// sorts and unions below take their memory in it, so that a budget sees one work for one question, whatever its shape.
+    /// Null at the question's start.
     /// </summary>
-    internal Buffers.MemoryAccount? Account { get; init; }
+    internal Work? Work { get; init; }
 
-    /// <summary>
-    /// The memory of the question the scan serves, made once where the question starts and carried down with the spec: the
-    /// sources, tops, sorts and unions below reserve in it rather than make their own, so that a budget counts one query
-    /// for one question, whatever its shape. Null at the question's start.
-    /// </summary>
-    internal Aggregating.QueryMemory? Memory { get; init; }
-
-    /// <summary>This spec, of the question whose memory is <paramref name="memory"/>: its scans' blocks counted in its account.</summary>
-    internal ScanSpec Under(Aggregating.QueryMemory memory) => this with { Memory = memory, Account = memory.Account };
+    /// <summary>This spec, of the question <paramref name="work"/>.</summary>
+    internal ScanSpec Under(Work work) => this with { Work = work };
 
     /// <summary>
     /// The consumer that takes the scan's batches over past its next step, a writer of its rows; null for one done with each
@@ -103,7 +98,7 @@ internal sealed record ScanSpec
     /// <summary>
     /// The splits a scan of one lane reads ahead while it decodes one, over a source whose read is a
     /// round trip, 0 for none: an aggregation's lanes, which decode nothing ahead and read every split they
-    /// are given, so that no read ahead is wasted, as many as their admission reserved. Null for a scan no admission granted
+    /// are given, so that no read ahead is wasted, as many as the pass gave them. Null for a scan no pass gave
     /// any, a read of rows, whose source decides what it reads ahead itself.
     /// </summary>
     internal int? ReadAhead { get; init; }
@@ -228,19 +223,7 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
         : Refuted(spec) ? RefusedAsync(spec, metrics)
         : _file.Source.CostsNoRoundTrip || spec is not { ReadAhead: null, OrderPath: null, Handover: null, Options.Prefetch: 1 }
             ? Builder(spec, metrics).ExecuteAsync()
-            : AheadAsync(spec, metrics);
-
-    /// <summary>The batches of a scan of rows over a store whose read is a round trip, its reads ahead reserved while it reads.</summary>
-    private async IAsyncEnumerable<RecordBatch> AheadAsync(
-        ScanSpec spec, ScanCounters metrics, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        ScanBuilder scan = Builder(spec, metrics);
-        using Aggregating.QueryMemory.Reservation ahead = scan.ReserveReadsAhead(spec.Memory);
-        await foreach (RecordBatch batch in scan.ExecuteAsync().WithCancellation(cancellationToken).ConfigureAwait(false))
-        {
-            yield return batch;
-        }
-    }
+            : Builder(spec, metrics).WithReadsAhead().ExecuteAsync();
 
     /// <summary>The file's rows the pass reads as the ranges of one list; none when its statistics refute the filter.</summary>
     public ValueTask<RowRange[][]?> StrataAsync(ScanSpec pass, long rangeBytes, CancellationToken cancellationToken)
@@ -286,8 +269,7 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
         ScanBuilder builder = Builder(spec, metrics);
         if (await builder.TallyDirectoriesAsync(question, excluded: null, cancellationToken).ConfigureAwait(false) is { } left)
         {
-            using Aggregating.QueryMemory.Reservation ahead = builder.ForCensus().ReserveReadsAhead(question.Memory);
-            await PathQuestions.CountAsync(builder.ExecuteAsync(), question, left, cancellationToken).ConfigureAwait(false);
+            await PathQuestions.CountAsync(builder.ForCensus().WithReadsAhead().ExecuteAsync(), question, left, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -556,7 +538,7 @@ internal sealed class FileScanSource : ScanSource, IRowsCapability, IStatisticsC
     /// <summary>The engine's builder for <paramref name="spec"/>.</summary>
     internal ScanBuilder Builder(ScanSpec spec, ScanCounters metrics)
     {
-        ScanBuilder builder = _file.ScanBuilder().WithMetrics(metrics).WithVariantKeys(spec.VariantKeys).WithZoneKeys(spec.ZoneKeys).WithAccount(spec.Account);
+        ScanBuilder builder = _file.ScanBuilder().WithMetrics(metrics).WithVariantKeys(spec.VariantKeys).WithZoneKeys(spec.ZoneKeys).WithWork(spec.Work);
         if (spec.Projection is { } mask)
         {
             builder.ProjectMask(in mask);

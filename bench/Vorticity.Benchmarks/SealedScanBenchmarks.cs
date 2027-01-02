@@ -17,6 +17,7 @@ using System.Threading.Tasks;
 
 using BenchmarkDotNet.Attributes;
 
+using Vorticity.Buffers;
 using Vorticity.Expressions;
 using Vorticity.Scanning;
 using Vorticity.Sealing;
@@ -175,7 +176,7 @@ public class SealedScanBenchmarks
         byte[] bytes = await System.IO.File.ReadAllBytesAsync(plain);
         await using FileStream target = System.IO.File.Create(sealedPath);
         PipeWriter pipe = PipeWriter.Create(target, new StreamPipeWriterOptions(leaveOpen: true));
-        SealingSegmentSink sink = new SealingSegmentSink(pipe, SealParameters.ForFile(frameLog2), _ => new ValueTask<DataKey>(key.Retain())) { Account = QueryMemoryBudget.Process.Account };
+        SealingSegmentSink sink = new SealingSegmentSink(pipe, SealParameters.ForFile(frameLog2), _ => new ValueTask<DataKey>(key.Retain())) { Account = MemoryAccount.Kept };
         try
         {
             await sink.WriteAsync(bytes, CancellationToken.None);

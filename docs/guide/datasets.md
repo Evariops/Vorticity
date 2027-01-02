@@ -258,7 +258,9 @@ and `ScanOptions.UseSynopses = false` reads every object's rows.
 
 **Counts.** An object a job writes, of a mebibyte or more, keeps for each column whose values repeat
 its counts: the rows of each value, each number column's exact sum, least and greatest, and for a
-column of at most 1 000 values a quantile sketch of each number column. A question on one column and
+column of at most 1 000 values a quantile sketch of each number column. The counts take a quarter of
+the object's data at most, and the sketches as much, those of the columns of fewest values first; they
+carry the first 64 number columns. A question on one column and
 the numbers reads an object's counts in one request instead of its rows when its other keys are values
 the object holds constant and its filter asks that column for values or is true for every row of the
 object, as its summaries prove. Under a partition by hour each object holds one hour, so a question by

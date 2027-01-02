@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using Vorticity.Buffers;
 using Vorticity.Execution;
@@ -93,8 +94,29 @@ internal sealed class RetainingArena : CanonicalArena
         _origins[index] = origin;
     }
 
+    // The blocks a cache keeps whose bytes nodes of the arena view, one reference each, until the arena is reset.
+    private List<SegmentOwner>? _heldOwners;
+
+    internal override bool Holds => true;
+
+    internal override bool TryHold(SegmentOwner owner)
+    {
+        (_heldOwners ??= []).Add(owner);
+        return true;
+    }
+
     private protected override void Forget(int records)
     {
+        if (_heldOwners is { Count: > 0 } owners)
+        {
+            foreach (SegmentOwner owner in owners)
+            {
+                owner.Release();
+            }
+
+            owners.Clear();
+        }
+
         if (_origins is not null)
         {
             Array.Clear(_origins, 0, Math.Min(records, _origins.Length));

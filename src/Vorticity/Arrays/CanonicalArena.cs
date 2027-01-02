@@ -645,7 +645,33 @@ internal partial class CanonicalArena
     /// Whom the arena's blocks are counted for from now on: the work its nodes are built for, a scan's, a query's, a
     /// writer's. A block rented before keeps the account it was rented under until it is given back.
     /// </summary>
-    internal MemoryAccount Account { get; set; }
+    internal MemoryAccount Account
+    {
+        get => _account;
+        set
+        {
+            _account = value;
+            _builder = null;
+        }
+    }
+
+    // Whom the blocks are counted for while a batch is built, once it is its reader's (HandOver); null while it is built.
+    private MemoryAccount _account;
+    private MemoryAccount? _builder;
+
+    /// <summary>
+    /// The batch built is its reader's, until the arena is reset: what the reader decodes in it, a dictionary's values or a
+    /// selection's rows, is counted with the rest of the process (<see cref="MemoryAccount.Kept"/>). Whoever built it could be
+    /// refused a block and build it again; its reader could not.
+    /// </summary>
+    internal void HandOver()
+    {
+        if (_builder is null)
+        {
+            _builder = _account;
+            _account = MemoryAccount.Kept;
+        }
+    }
 
     /// <summary>
     /// Creates an arena whose blocks are its caller's, counted nowhere: for the tests, the benchmarks and the tools. Banned in
@@ -683,7 +709,7 @@ internal partial class CanonicalArena
         _children = new int[initialCapacity];
         _dataBuffers = new VortexBuffer[8];
         _pool = pool;
-        Account = account;
+        _account = account;
     }
 
     /// <summary>
@@ -832,7 +858,7 @@ internal partial class CanonicalArena
         while (owner is not null)
         {
             BlockOwner? next = owner.NextOwned;
-            if (!owner.Idle && owner.RefCount == 1)
+            if (!owner.Idle && owner.RefCount == 1 && owner.IsFor(_builder ?? _account))
             {
                 owner.Idle = true;
                 if (last is null)
@@ -914,6 +940,12 @@ internal partial class CanonicalArena
 
     private void Clear()
     {
+        if (_builder is { } builder)
+        {
+            _account = builder;
+            _builder = null;
+        }
+
         _slabUsed = -1;
         _zeros = default;
 
@@ -1813,6 +1845,15 @@ internal partial class CanonicalArena
             int first, int count, ReadOnlySpan<byte> views, ReadOnlySpan<byte> metadataViews, ReadOnlySpan<VortexBuffer> metadataBuffers,
             Span<byte> into, int origin);
     }
+
+    /// <summary>
+    /// Takes over one reference to <paramref name="owner"/>, whose bytes nodes of the arena view, until the arena is reset; false,
+    /// and nothing taken, when the arena takes no part in retention (<see cref="RetainingArena"/>).
+    /// </summary>
+    internal virtual bool TryHold(SegmentOwner owner) => false;
+
+    /// <summary>Whether <see cref="TryHold"/> takes what it is given.</summary>
+    internal virtual bool Holds => false;
 
     /// <summary>Drops what the arena kept of its first <paramref name="records"/> nodes beside the records, as it is reset.</summary>
     /// <param name="records">The nodes the arena held.</param>

@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using Vorticity.Arrays;
 using Vorticity.Buffers;
 using Vorticity.Compute;
+using Vorticity.Paging;
 using Vorticity.Types;
 using Vorticity.Writing;
 
@@ -51,8 +52,8 @@ internal sealed class ListKeys : GroupKeys
     // The groups, by the numbers of their elements; the elements, by their bytes; each one's hash, the same in every lane.
     private readonly ByteKeyTable _table;
     private readonly ByteKeyTable _elements;
-    private Block<ulong> _groupHashes = Buffers.Blocks.Allocate<ulong>(16);
-    private Block<ulong> _elementHashes = Buffers.Blocks.Allocate<ulong>(16);
+    private Block<ulong> _groupHashes;
+    private Block<ulong> _elementHashes;
     private int _null = -1;
 
     // The views the batch has met, and their numbers plus one, zero for a free slot; cleared at every batch.
@@ -86,9 +87,9 @@ internal sealed class ListKeys : GroupKeys
         int node = nodes[0];
         Saw(EncodedForms.EncodingOf(arena, node));
         PrefixList list = new PrefixList(arena, node);
-        Meet();
         try
         {
+            Meet();
             Assign(in list, new RowCursor(selection, 0, rows), rowGroups);
         }
         finally
@@ -153,8 +154,6 @@ internal sealed class ListKeys : GroupKeys
 
     internal override GroupKeys Fresh() => new ListKeys(_shape);
 
-    internal override GroupKeys ForPart(TableArrays? account = null) => new ListKeys(_shape, account);
-
     internal override long Footprint =>
         _table.Footprint + _elements.Footprint + ((long)(_groupHashes.Length + _elementHashes.Length) * sizeof(ulong))
         + ((long)_seenViews.Length * 16) + ((long)_seenNumbers.Length * sizeof(int)) + ((long)(_current.Length + _last.Length) * sizeof(int))
@@ -167,8 +166,8 @@ internal sealed class ListKeys : GroupKeys
         _elements.Release();
         _account.Return(_groupHashes);
         _account.Return(_elementHashes);
-        _account.Return(_seenViews);
-        _account.Return(_seenNumbers);
+        Buffers.Blocks.Return(_seenViews);
+        Buffers.Blocks.Return(_seenNumbers);
         _groupHashes = default;
         _elementHashes = default;
         _seenViews = default;
@@ -225,19 +224,9 @@ internal sealed class ListKeys : GroupKeys
         MergeSeen(target);
     }
 
-    internal override void Parts(ulong seed, int shift, Span<byte> parts)
-    {
-        for (int g = 0; g < Count; g++)
-        {
-            parts[g] = g == _null ? (byte)0 : (byte)((seed == MergeHash.Seed ? _groupHashes[g] : HashUnder(g, seed)) >> shift);
-        }
-    }
-
     internal override bool Spills => true;
 
     internal override GroupKeys ForSpill(TableArrays? account) => new ListKeys(_shape, account);
-
-    internal override long GrowthFor(int more) => _table.GrowthFor(more) + ((long)more * sizeof(ulong));
 
     internal override void Hashes(ReadOnlySpan<int> groups, Span<ulong> hashes)
     {
@@ -358,9 +347,10 @@ internal sealed class ListKeys : GroupKeys
     {
         if (_null < 0)
         {
+            FitHash(ref _groupHashes, _table.Count);
             _null = _table.AddDetached();
             Count = _table.Count;
-            HashAt(_null, 0);
+            _groupHashes[_null] = 0;
         }
 
         return _null;
@@ -372,25 +362,27 @@ internal sealed class ListKeys : GroupKeys
     /// <summary>The group of the list of <paramref name="numbers"/>, whose hash is <paramref name="hash"/>, numbered as it first comes.</summary>
     private int Lookup(ReadOnlySpan<int> numbers, ulong hash)
     {
+        FitHash(ref _groupHashes, _table.Count);
         int group = _table.GetOrAdd(MemoryMarshal.AsBytes(numbers), hash, out bool added);
         if (added)
         {
             Count = _table.Count;
-            HashAt(group, hash);
+            _groupHashes[group] = hash;
         }
 
         return group;
     }
 
-    /// <summary>Holds <paramref name="hash"/> as group <paramref name="group"/>'s.</summary>
-    private void HashAt(int group, ulong hash)
+    /// <summary>
+    /// Room for the hash of a key numbered <paramref name="next"/>, before its table numbers it: refused, the table would hold a
+    /// key without its hash.
+    /// </summary>
+    private void FitHash(ref Block<ulong> hashes, int next)
     {
-        if (group >= _groupHashes.Length)
+        if (next >= hashes.Length)
         {
-            TableArrays.Resize(_account, ref _groupHashes, Doubled(Math.Max(group + 1, _groupHashes.Length)));
+            TableArrays.Resize(_account, ref hashes, Doubled(Math.Max(next, 8)));
         }
-
-        _groupHashes[group] = hash;
     }
 
     /// <summary>A list's hash, folded from its elements' bytes' hashes and its length: the same in every lane.</summary>
@@ -403,19 +395,6 @@ internal sealed class ListKeys : GroupKeys
         }
 
         return MergeHash.Of(hash, (ulong)numbers.Length, MergeHash.Seed);
-    }
-
-    /// <summary>Group <paramref name="group"/>'s hash under <paramref name="seed"/>, as <see cref="HashOf"/> folds one under <see cref="MergeHash.Seed"/>.</summary>
-    private ulong HashUnder(int group, ulong seed)
-    {
-        ReadOnlySpan<int> numbers = NumbersOf(group);
-        ulong hash = 0;
-        foreach (int number in numbers)
-        {
-            hash = Fold(hash, number < 0 ? NullHash : MergeHash.Of(_elements.KeyOf(number), seed));
-        }
-
-        return MergeHash.Of(hash, (ulong)numbers.Length, seed);
     }
 
     /// <summary>
@@ -483,14 +462,10 @@ internal sealed class ListKeys : GroupKeys
     /// <summary>The number of the element of <paramref name="bytes"/>, whose hash is <paramref name="hash"/>, numbered as it first comes.</summary>
     private int Element(ReadOnlySpan<byte> bytes, ulong hash)
     {
+        FitHash(ref _elementHashes, _elements.Count);
         int number = _elements.GetOrAdd(bytes, hash, out bool added);
         if (added)
         {
-            if (number >= _elementHashes.Length)
-            {
-                TableArrays.Resize(_account, ref _elementHashes, Doubled(Math.Max(number + 1, _elementHashes.Length)));
-            }
-
             _elementHashes[number] = hash;
         }
 
@@ -503,16 +478,16 @@ internal sealed class ListKeys : GroupKeys
     /// </summary>
     private void Meet()
     {
-        _seenViews = _account.Rent<UInt128>(MostSeen, zeroed: false);
-        _seenNumbers = _account.Rent<int>(MostSeen, zeroed: true);
+        _seenViews = Buffers.Blocks.Rent<UInt128>(MostSeen);
+        _seenNumbers = Buffers.Blocks.RentCleared<int>(MostSeen);
         _seen = 0;
     }
 
     /// <summary>The batch's table of views back to the account, the batch done.</summary>
     private void Leave()
     {
-        _account.Return(_seenViews);
-        _account.Return(_seenNumbers);
+        Buffers.Blocks.Return(_seenViews);
+        Buffers.Blocks.Return(_seenNumbers);
         _seenViews = default;
         _seenNumbers = default;
     }

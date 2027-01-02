@@ -6,7 +6,7 @@ namespace Vorticity.Buffers;
 /// <summary>
 /// A reserve kept under a lock of its own and let go whole, as a holder of the registry of kept memory
 /// (<see cref="HeldMemory"/>): all of it goes when nothing took from it since the registry last asked, after a collection
-/// of the oldest generation or at a turn of the registry's slow timer, and all of it when a reservation needs the room.
+/// of the oldest generation or at a turn of the registry's slow timer, and all of it when the work needs the room.
 /// For a reserve <see cref="KeptObjects{T}"/> does not fit: one taken from by a property of what it keeps, or in runs.
 /// </summary>
 /// <remarks>
@@ -45,7 +45,7 @@ internal sealed class KeptWhole : IHeldMemory
     /// <summary>Notes, under <see cref="Gate"/>, that something took from the reserve.</summary>
     internal void Took() => _taken = true;
 
-    /// <summary>Lets go of all the reserve keeps when a reservation needs room: it rebuilds without a request.</summary>
+    /// <summary>Lets go of all the reserve keeps when the work needs room: it rebuilds without a request.</summary>
     public long GiveBack(KeptKind kind, long bytes)
     {
         if (kind == KeptKind.Blocks)

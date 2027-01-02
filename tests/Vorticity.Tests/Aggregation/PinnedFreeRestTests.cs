@@ -37,7 +37,7 @@ public sealed class PinnedFreeRestTests
     }
 
     [Fact]
-    public void HolesInThePinnedHeap()
+    public async Task HolesInThePinnedHeap()
     {
         Assert.SkipWhen(Environment.GetEnvironmentVariable(Child) is null, "The child of TheFreeSpaceOfThePinnedHeapIsRestAndAsksNoCollection, under a capped heap.");
 
@@ -60,8 +60,9 @@ public sealed class PinnedFreeRestTests
 
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         QueryMemoryBudget process = QueryMemoryBudget.Process;
-        Assert.True(process.CanReserve(0));
-        (_, _, long reclaimable, long pinnedFree, _, _) = process.RestParts.Heap;
+        Assert.True(process.Ceiling.Limit > 0);
+        ProcessHeap.Parts heap = process.RestParts.Heap;
+        (long reclaimable, long pinnedFree) = (heap.Reclaimable, heap.PinnedFree);
         Assert.True(pinnedFree >= 40 * Mib, $"the rest counts {pinnedFree:N0} bytes free in the pinned heap");
         Assert.True(reclaimable < pinnedFree, $"{reclaimable:N0} bytes a collection gives back, {pinnedFree:N0} free in the pinned heap");
         Assert.True(process.RestBytes >= pinnedFree);
@@ -69,17 +70,13 @@ public sealed class PinnedFreeRestTests
         // The room taken but 1 MiB, then 4 MiB asked: short of room, the budget asks the memory kept back, and no collection,
         // where the holes counted as what a collection gives back had it ask one, a sixteenth of the ceiling being less. Nor
         // does what the collector keeps committed and free, which the next blocks take without one.
-        long room = process.CeilingBytes - Mib;
-        Assert.True(process.TryReserve(room));
-        long asked = QueryMemoryBudget.CollectionsAsked;
-        try
+        using (Budgets.Press(process, process.CeilingBytes - Mib))
         {
-            Assert.False(process.TryReserve(4 * Mib));
+            using TestMemory memory = new TestMemory(process);
+            long asked = QueryMemoryBudget.CollectionsAsked;
+            Assert.False(memory.Account.TryTake(4 * Mib));
+            await memory.Room.FitAsync(Ct);
             Assert.True(asked == QueryMemoryBudget.CollectionsAsked, $"{QueryMemoryBudget.CollectionsAsked - asked} collections asked for, {reclaimable:N0} bytes committed and free");
-        }
-        finally
-        {
-            process.Release(room);
         }
 
         GC.KeepAlive(kept);

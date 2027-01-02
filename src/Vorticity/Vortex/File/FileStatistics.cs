@@ -178,6 +178,9 @@ public readonly struct FieldStatistics
     /// <summary>True when a <c>sum</c> statistic is recorded. A sum is always exact when present.</summary>
     internal bool HasSum => (_present & Present.Sum) != 0;
 
+    /// <summary>The sum as the file states it, meaningless unless <see cref="HasSum"/>.</summary>
+    internal ScalarValue Sum => _sum;
+
     /// <summary>Reads the <c>is_sorted</c> statistic.</summary>
     /// <param name="value">The value when present.</param>
     /// <returns>Whether the statistic was recorded.</returns>

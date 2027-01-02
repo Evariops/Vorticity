@@ -27,7 +27,7 @@ public sealed class RowKeysAccountTests
         }
 
         int column = fixture.Primitive<long>(PType.I64, values);
-        using WorkAccount account = new WorkAccount(QueryMemoryBudget.Process, "row keys test");
+        TestAccount account = new TestAccount();
         long before = account.Held;
         RowKeys keys = RowEncoder.Encode(fixture.Arena, [column], [RowSortField.Ascending], account);
         long encoded = account.Held - before;

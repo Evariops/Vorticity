@@ -30,6 +30,7 @@ public sealed class VortexSessionOptions
     private VortexKeyring? _keyring;
     private bool _encryptFiles;
     private bool _refusePlaintext;
+    private bool _keepDecompressedText;
     private bool _frozen;
 
     internal VortexSessionOptions()
@@ -111,7 +112,8 @@ public sealed class VortexSessionOptions
     /// </para>
     /// <para>
     /// The process's cores are what <see cref="Environment.ProcessorCount"/> says: a container's limit rounded up to a whole
-    /// core, and the cores the process may run on.
+    /// core, and the cores the process may run on. On Linux they are read again every second, and follow a container given more
+    /// or fewer while it runs, unless the host set <c>DOTNET_PROCESSOR_COUNT</c>.
     /// </para>
     /// <para>
     /// All the work of the session counts together: the questions its callers await, however many at once, their scans'
@@ -200,12 +202,14 @@ public sealed class VortexSessionOptions
     /// <summary>
     /// The memory the session's queries and scans share with those of every session given the same budget:
     /// the segments a scan reads and the batches it builds until it ends, the tables of a query's groups and
-    /// the parts its merges build. Null, the default, shares the process's, a margin under the memory the
+    /// what its merges build. Null, the default, shares the process's, a margin under the memory the
     /// process may use.
     /// </summary>
     /// <remarks>
-    /// A query or a scan that needs more than its budget grants fails with a <see cref="VortexMemoryException"/>.
-    /// The budget is the host's: disposing the session leaves it to the others.
+    /// The budget is never passed, and a lack of memory fails no query: what can leave the memory goes to
+    /// <see cref="ScratchDirectory"/>, or the query waits for what the others give back. Only what nothing cuts, a value or
+    /// a block of a file larger than the budget, fails with a <see cref="VortexMemoryException"/>. The budget is the host's:
+    /// disposing the session leaves it to the others.
     /// </remarks>
     public QueryMemoryBudget? MemoryBudget
     {
@@ -220,10 +224,10 @@ public sealed class VortexSessionOptions
     /// the process holds does not take a job's room. A host that wants another share sets one here.
     /// </summary>
     /// <remarks>
-    /// A compaction job's blocks never pass the budget: a job that would is given up, its blocks given back, and the next
-    /// plan takes fewer inputs. A consolidation runs fewer ranges of its keys at once, an append writes its largest part
-    /// sooner. Only what a job cannot do in less fails it, with a <see cref="VortexMemoryException"/>. The budget is the
-    /// host's: disposing the session leaves it to the others.
+    /// Short of memory, a compaction job does less ahead, waits, then ends at the key it reached and commits what it merged; an
+    /// append writes its largest part sooner, and a file's writer what it gathered: they take longer, and do not fail. What a
+    /// writer takes in the middle of a chunk may pass the budget, for the time of a chunk. The budget is the host's:
+    /// disposing the session leaves it to the others.
     /// </remarks>
     public QueryMemoryBudget? JobMemoryBudget
     {
@@ -232,15 +236,15 @@ public sealed class VortexSessionOptions
     }
 
     /// <summary>
-    /// Where a group by its memory budget cannot hold writes the groups it spills: a local directory,
-    /// never an object store. Null, the default, is the system's temporary directory, or, when that lies
+    /// Where a query writes what its memory budget has no room for, and a writer the runs of its indexes: a local
+    /// directory, never an object store. Null, the default, is the system's temporary directory, or, when that lies
     /// on a file system in memory as <c>/tmp</c> does on recent Linux, the user's cache's on a disk:
     /// <c>$XDG_CACHE_HOME/vorticity</c>, or <c>~/.cache/vorticity</c>.
     /// </summary>
     /// <remarks>
-    /// A directory named on a file system in memory (<c>tmpfs</c>) is refused: spilling there would take
-    /// the memory it gives back. The process's spills together take at most 90 % of the directory's free
-    /// space; past it, the query fails with a <see cref="VortexMemoryException"/>. A spill's file has
+    /// A directory named on a file system in memory (<c>tmpfs</c>) is refused: writing there would take
+    /// the memory it gives back. The process's queries together take at most 90 % of the directory's free
+    /// space; past it, the query fails with a <see cref="VortexMemoryException"/>. A query's file has
     /// no name once open, outside Windows, which deletes it on close: none is left behind.
     /// </remarks>
     public string? ScratchDirectory
@@ -250,8 +254,8 @@ public sealed class VortexSessionOptions
     }
 
     /// <summary>
-    /// The scratch the session's queries share with those of every session given the same budget: the
-    /// parts a group by spills and the runs of a sort, in <see cref="ScratchDirectory"/>. Null, the
+    /// The scratch the session's queries share with those of every session given the same budget: what they write to
+    /// <see cref="ScratchDirectory"/> for want of memory. Null, the
     /// default, bounds them by the directory's free space alone, a tenth of it kept.
     /// </summary>
     /// <remarks>
@@ -313,6 +317,28 @@ public sealed class VortexSessionOptions
     /// default: a library opens no connection and reads no credential on a host that did not ask.
     /// </summary>
     public ObjectStoreRegistry ObjectStores { get; } = new ObjectStoreRegistry();
+
+    /// <summary>
+    /// Whether the texts zstd compressed are kept decompressed in the session's <see cref="SegmentCache"/>, for the questions
+    /// that read them again. False by default.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A filter on a text, or an order by one, spends most of its time decompressing it, each time it is asked. Kept, a text
+    /// takes several times its bytes in the file, of the memory the work leaves: the cache gives it back when a question
+    /// needs the room, or once nothing read it for a while.
+    /// </para>
+    /// <para>
+    /// A text is kept from the second time it is decompressed, so that a question asked once pushes nothing out. A mapped
+    /// file's are kept as well, whose segments the cache does not hold. A session with no cache, as one with a
+    /// <see cref="Keyring"/> that was given none, keeps none.
+    /// </para>
+    /// </remarks>
+    public bool KeepDecompressedText
+    {
+        get => _keepDecompressedText;
+        set => _keepDecompressedText = Set(value);
+    }
 
     /// <summary>The cache the session's reads go through: the one given, the process's when none is and the session has no keyring, none for a cache of 0 bytes.</summary>
     internal SegmentCache? ReadCache => _segmentCache switch

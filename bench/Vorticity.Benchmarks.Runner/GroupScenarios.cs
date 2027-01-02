@@ -35,14 +35,9 @@ namespace Vorticity.Bench.Runner;
 /// </para>
 /// <para>
 /// The plan's switches follow, each after a <c>+</c>: <c>zones</c> (a key its zones prove final
-/// streams at every degree), <c>blocking</c> (no stream), <c>core</c> (the core at every degree),
-/// <c>whole</c> (the core's groups delivered whole), <c>tables</c> (the lanes' tables, the core taken
-/// neither from the first batch nor from the first rows), <c>nofan</c> (the lanes all start at the head
-/// of the queue), <c>numbers</c> (a key of five to eight columns as the numbers of its columns rather
-/// than its tuples), <c>noretire</c> (lanes under pressure write their tables rather than retire into
-/// one), <c>budget=N</c> (the session's memory budget, in MiB, under which the runner prints its peak),
-/// <c>capacity=N</c>, <c>alpha=N</c>, <c>floor=N</c>, <c>table=N</c>, <c>batch=N</c>, <c>window=N</c>, <c>probe=N</c>, <c>bypass=N</c>
-/// (the core's ε, in percent). The degree is the runner's <c>--threads</c>.
+/// streams at every degree), <c>blocking</c> (no stream), <c>numbers</c> (a key of five to eight columns as the numbers of
+/// its columns rather than its tuples), <c>budget=N</c> (the session's memory budget, in MiB, under which the runner prints
+/// its peak), <c>window=N</c>, <c>probe=N</c>. The degree is the runner's <c>--threads</c>.
 /// </para>
 /// </remarks>
 internal static class GroupScenarios
@@ -185,30 +180,11 @@ internal static class GroupScenarios
         {
             "zones" => static plan => plan.ZonesAtEveryDegree = true,
             "blocking" => static plan => plan.Blocking = true,
-            "core" => static plan =>
-            {
-                plan.Core = true;
-                plan.CoreLanes = 1;
-            },
-            "whole" => static plan => plan.CoreParted = false,
-            "tables" => static plan =>
-            {
-                plan.CoreScattered = false;
-                plan.CoreOnNew = false;
-            },
-            "nofan" => static plan => plan.Fan = false,
             "numbers" => static plan => plan.Tuples = false,
-            "capacity" => plan => plan.CoreCapacity = Valued(value, name),
-            "alpha" => plan => plan.CoreAlpha = Valued(value, name),
-            "floor" => plan => plan.CoreFloor = Valued(value, name),
-            "table" => plan => plan.CoreTableGroups = Valued(value, name),
-            "batch" => plan => plan.CoreBatchEntries = Valued(value, name),
             "window" => plan => plan.FoldWindow = Valued(value, name),
             "probe" => plan => plan.ProbeAhead = Valued(value, name),
-            "bypass" => plan => plan.CoreBypass = Valued(value, name) / 100.0,
-            "noretire" => static plan => plan.LanesRetire = false,
             "budget" => Budget(Valued(value, name)),
-            _ => throw new ArgumentException($"No switch named '{name}': zones, blocking, core, whole, tables, nofan, numbers, noretire, budget=N (MiB), capacity=N, alpha=N, floor=N, table=N, batch=N, window=N, probe=N, bypass=N (percent).", nameof(option)),
+            _ => throw new ArgumentException($"No switch named '{name}': zones, blocking, numbers, budget=N (MiB), window=N, probe=N.", nameof(option)),
         };
     }
 
@@ -250,7 +226,7 @@ internal static class GroupScenarios
     /// <summary>The plan of the last group by a scenario ran: its last run says what the engine did.</summary>
     private static AggregationPlan? s_last;
 
-    /// <summary>What the engine did in the last round, on a line: its lanes, its merge and, when it ran, the core.</summary>
+    /// <summary>What the engine did in the last round, on a line: its lanes, its merge and what went to disk.</summary>
     internal static string? Describe()
     {
         if (s_last?.LastRun is not { } run)
@@ -258,21 +234,9 @@ internal static class GroupScenarios
             return null;
         }
 
-        string line = string.Create(
+        return string.Create(
             CultureInfo.InvariantCulture,
-            $"lanes={run.Lanes.Length} merge_parts={run.MergeParts} merge_us={run.MergeTicks * 1_000_000 / System.Diagnostics.Stopwatch.Frequency} state_bytes={run.StateBytes} groups={s_last.LastGroups}");
-        if (run.SpilledRuns > 0)
-        {
-            line += string.Create(
-                CultureInfo.InvariantCulture,
-                $" spilled_runs={run.SpilledRuns} spilled_bytes={run.SpilledBytes} spill_read_bytes={run.SpillReadBytes} first_spill_share={run.FirstSpillShare:F2}");
-        }
-
-        return run.Core is not { } core
-            ? line
-            : line + string.Create(
-                CultureInfo.InvariantCulture,
-                $" core_reason={core.Reason} core_alpha={core.Alpha} core_capacity={core.Capacity} flushes={core.Flushes} flushed_groups={core.FlushedGroups} bypassed_rows={core.BypassedRows} bursts={core.Bursts} pending_peak_bytes={core.PendingPeakBytes} reloaded_bytes={core.ReloadedBytes} tables={core.Tables} splits={core.Splits} batch_bytes={core.BatchBytes}");
+            $"lanes={run.Lanes.Length} merge_parts={run.MergeParts} merge_us={run.MergeTicks * 1_000_000 / System.Diagnostics.Stopwatch.Frequency} state_bytes={run.StateBytes} groups={s_last.LastGroups} spilled_bytes={s_last.LastSpilledBytes}");
     }
 
     /// <summary>The aggregation with the scenario's switches set on its plan.</summary>

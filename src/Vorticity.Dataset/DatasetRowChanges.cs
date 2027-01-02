@@ -10,6 +10,7 @@ using Vorticity.Compute;
 using Vorticity.IO;
 using Vorticity.Indexes;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.RowEncoding;
 using Vorticity.Scanning;
 
@@ -348,8 +349,8 @@ internal static class DatasetRowChanges
         }
 
         // A lane holds the object it rewrites, at most as much as the store takes in one request, a window of its rows
-        // decoded besides; the first is admitted whatever the budget grants.
-        using Aggregating.QueryMemory memory = new Aggregating.QueryMemory(Vorticity.QueryMemoryBudget.JobsOf(dataset.Session));
+        // decoded besides: as many lanes as half the memory holds, one at least.
+        using Work work = QueryMemoryBudget.JobsOf(dataset.Session).Begin(dataset.Session);
         List<PlannedOpen> order = new List<PlannedOpen>(read.Count);
         long largest = 0;
         foreach (int o in read)
@@ -359,17 +360,12 @@ internal static class DatasetRowChanges
         }
 
         long perLane = Math.Min(largest, dataset.Options.StreamedObjectBytes) + Math.Min(largest, File.VortexReadOptions.DefaultVariantSliceBytes);
-        memory.TryGrow(perLane);
-        ObjectOpener? opener = ObjectOpener.Start(dataset, version, memory, null, cancellationToken);
+        ObjectOpener? opener = ObjectOpener.Start(dataset, version, work, null, cancellationToken);
         try
         {
             opener?.Plan(order);
             int most = Math.Min(dataset.Session.Degree, read.Count);
-            int admitted = 1;
-            while (admitted < most && memory.TryGrow(perLane))
-            {
-                admitted++;
-            }
+            int admitted = (int)Math.Clamp(work.Limit / 2 / Math.Max(1, perLane), 1, most);
 
             if (changed is not null)
             {
@@ -377,7 +373,7 @@ internal static class DatasetRowChanges
                 return changes;
             }
 
-            // The caller and lanes of the session's free, as many as the memory admitted at most.
+            // The caller and lanes of the session's free, as many as the memory holds at most.
             await Execution.Lanes.ForAsync(
                 dataset.Session.Lanes, read.Count, admitted,
                 async (i, token) =>

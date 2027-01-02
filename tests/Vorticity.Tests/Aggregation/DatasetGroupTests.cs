@@ -103,13 +103,11 @@ public sealed partial class DatasetGroupTests
     }
 
     [Fact]
-    public async Task TheCoreOnADatasetIsTheSameBitsWhateverItsObjectsDegreeAndCompaction()
+    public async Task AGroupByOfADatasetIsTheSameBitsWhateverItsObjectsDegreeCompactionAndMemory()
     {
-        // Thirty thousand keys over the objects' pieces: the core asked
-        // for, at sizes that make every batch burst and split, and turned to under a budget a fifth of
-        // what the lanes' tables hold, against the lanes' tables; one set of 256 parts for every object
-        // of the query, the same bits whatever the objects, the degree, the rows deleted and the
-        // compaction, and no request to the store the lanes' tables would not make.
+        // Thirty thousand keys over the objects' pieces, with all the memory they take and under the least budget there is:
+        // the same bits whatever the objects, the degree, the rows deleted and the compaction, and as many requests to the
+        // store each time.
         Trade[] rows = Trades();
         string path = await WriteAsync(rows);
         try
@@ -132,18 +130,18 @@ public sealed partial class DatasetGroupTests
                     foreach (int degree in (int[])[1, 4])
                     {
                         // Once to warm what the dataset keeps of its objects, then counted.
-                        expected ??= await KeyedAsync(dataset, degree, Mode.Tables);
-                        Assert.Equal(expected, await KeyedAsync(dataset, degree, Mode.Tables));
+                        expected ??= await KeyedAsync(dataset, degree);
+                        Assert.Equal(expected, await KeyedAsync(dataset, degree));
                         long before = store.Requests;
-                        Assert.Equal(expected, await KeyedAsync(dataset, degree, Mode.Tables));
-                        long tables = store.Requests - before;
-                        foreach (Mode mode in (Mode[])[Mode.Asked, Mode.Pressed])
-                        {
-                            before = store.Requests;
-                            Assert.Equal(expected, await KeyedAsync(dataset, degree, mode));
-                            Assert.Equal(tables, store.Requests - before);
-                        }
+                        Assert.Equal(expected, await KeyedAsync(dataset, degree));
+                        long asked = store.Requests - before;
+                        Assert.Equal(expected, await KeyedAsync(dataset, degree));
+                        Assert.Equal(2 * asked, store.Requests - before);
                     }
+
+                    await using VortexSession pressed = VortexSession.Create(static options => options.MemoryBudget = Budgets.Of(4L << 20));
+                    await using VortexDataset tight = await VortexDataset.OpenAsync(store, new DatasetOptions { Session = pressed }, Ct);
+                    Assert.Equal(expected, await KeyedAsync(tight, degree: 4));
                 }
             }
 
@@ -338,38 +336,13 @@ public sealed partial class DatasetGroupTests
         return rows;
     }
 
-    /// <summary>How a group by holds its groups: the lanes' tables alone, the core asked for, or the lanes turned to it mid-pass as under pressure.</summary>
-    private enum Mode
-    {
-        Tables,
-        Asked,
-        Pressed,
-    }
-
-    /// <summary>Each account's count, its float sum's bits and its highest level, as text, the groups held as <paramref name="mode"/> says.</summary>
-    private static async Task<string> KeyedAsync(VortexDataset dataset, int degree, Mode mode)
+    /// <summary>Each account's count, its float sum's bits and its highest level, as text.</summary>
+    private static async Task<string> KeyedAsync(VortexDataset dataset, int degree)
     {
         Vorticity.Aggregation accounts = dataset.Scan<Trade>().With(new ScanOptions { DegreeOfParallelism = degree, BatchRows = 2_048 })
             .GroupBy(r => r.Account)
             .Select(g => (g.Key, g.Count(), g.Sum(x => x.Price), g.Max(x => x.Level)));
-        AggregationPlan plan = accounts.Plan;
-        switch (mode)
-        {
-            case Mode.Asked:
-                plan.Core = true;
-                plan.CoreLanes = 1;
-                plan.CoreCapacity = 512;
-                plan.CoreFloor = 16;
-                plan.CoreTableGroups = 256;
-                plan.CoreBatchEntries = 64;
-                break;
-            case Mode.Pressed:
-                plan.CoreTurnAt = 2;
-                break;
-        }
-
         List<AccountStats> read = await ListAsync(accounts.As<AccountStats>());
-        Assert.Equal(mode != Mode.Tables, plan.LastRun?.Core is not null);
         return string.Join(";", read.OrderBy(a => a.Account).Select(a => $"{a.Account}={a.Count}/{BitConverter.DoubleToInt64Bits(a.Sum):X}/{a.Highest}"));
     }
 

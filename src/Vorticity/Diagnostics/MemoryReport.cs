@@ -21,10 +21,10 @@ public sealed record MemoryReport
     /// <summary>The limit the process is held to: the collector's, the container's or the one the host set (<see cref="VortexMemory"/>), less a margin.</summary>
     public long LimitBytes { get; init; }
 
-    /// <summary>What the reservations of every question and job may reach now: the limit, less the rest of the process.</summary>
+    /// <summary>What the questions and the jobs may hold now, together: the limit, less the rest of the process.</summary>
     public long CeilingBytes { get; init; }
 
-    /// <summary>What the questions and the jobs reserved, every budget's together.</summary>
+    /// <summary>What the questions and the jobs hold, every budget's together.</summary>
     public long ReservedBytes { get; init; }
 
     /// <summary>The bytes of the blocks in use: rented out of the pool and not given back yet.</summary>
@@ -43,6 +43,7 @@ public sealed record MemoryReport
     /// The parts of the rest, as last read: <c>live</c>, what lives in the heap past the work and the pool;
     /// <c>uncertain</c>, what the heap grew by since the last full collection that the library did not allocate;
     /// <c>pinned_free</c>, the free space between the arrays of the pinned heap, which no collection gives back;
+    /// <c>slabs_free</c>, what the library's slabs hold free, room for its pinned blocks and for no other array;
     /// <c>pending</c>, what the work let go and no collection took yet; <c>container</c>, what the container uses past the
     /// process's heap, or the machine outside one, its other programs included: all of it, of which what the heap's own limit
     /// leaves the container does not count. And <c>reclaimable</c>, what the collector keeps committed and free, no part of
@@ -59,7 +60,7 @@ public sealed record MemoryReport
     /// <summary>The full collections the library asked for since the process started, to give its work the room a collection gives back, or to hand back the heap of a process at rest.</summary>
     public long CollectionsAsked { get; init; }
 
-    /// <summary>The reservations refused to the work since the process started: a query failed, or a job's step gave way.</summary>
+    /// <summary>The times a work asked for more than its memory will ever have since the process started: a query failed, or a compaction ended early.</summary>
     public long Refusals { get; init; }
 
     /// <summary>The dataset handles open.</summary>
@@ -78,7 +79,7 @@ public sealed record MemoryReport
         }
 
         QueryMemoryBudget process = QueryMemoryBudget.Process;
-        Dictionary<string, long> parts = new Dictionary<string, long>(6, System.StringComparer.Ordinal);
+        Dictionary<string, long> parts = new Dictionary<string, long>(7, System.StringComparer.Ordinal);
         foreach ((string part, long bytes) in RestParts())
         {
             parts[part] = bytes;
@@ -108,7 +109,7 @@ public sealed record MemoryReport
         (ProcessHeap.Parts heap, long container) = QueryMemoryBudget.Process.RestParts;
         return
         [
-            ("live", heap.Live), ("uncertain", heap.Uncertain), ("reclaimable", heap.Reclaimable), ("pinned_free", heap.PinnedFree),
+            ("live", heap.Live), ("uncertain", heap.Uncertain), ("reclaimable", heap.Reclaimable), ("pinned_free", heap.PinnedFree), ("slabs_free", heap.SlabsFree),
             ("pending", heap.Pending), ("container", container),
         ];
     }

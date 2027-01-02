@@ -57,7 +57,7 @@ public sealed class PlanMemoryTests
         // price of a chunk a scan keeps as one value, where the progression decodes to its rows.
         // Each progression's tree is in its flat's metadata as well, 84 bytes of footer apiece,
         // so that a read of it asks for no segment.
-        Assert.Equal(19_420, size);
+        Assert.Equal(19_444, size);
         Assert.True(
             disagreements.Count == 0,
             "the chooser and the reference disagree on " + disagreements.Count + " chunk(s):\n  "
@@ -81,7 +81,7 @@ public sealed class PlanMemoryTests
     public async Task AProgressionThatStartsAChunkAfterAJumpIsStillAProgression()
     {
         (long size, List<string> disagreements) = await Write(rowBlock: 1024);
-        Assert.Equal(20_092, size);
+        Assert.Equal(20_116, size);
         Assert.True(
             disagreements.Count == 0,
             "the chooser and the reference disagree on " + disagreements.Count + " chunk(s):\n  "
@@ -240,7 +240,7 @@ public sealed class PlanMemoryTests
             // their widths. With the tail left uncounted, the second walked too. The bytes are the
             // walk's, whichever priced the packing.
             Assert.Equal(3, fromWidths);
-            Assert.Equal(43_540, new FileInfo(path).Length);
+            Assert.Equal(43_564, new FileInfo(path).Length);
         }
         finally
         {

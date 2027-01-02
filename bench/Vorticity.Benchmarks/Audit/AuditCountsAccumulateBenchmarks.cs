@@ -73,7 +73,7 @@ public class AuditCountsAccumulateBenchmarks
     public int Accumulate()
     {
         using ColumnSheetBuilder sheet = new ColumnSheetBuilder();
-        using ColumnCountsBuilder counts = new ColumnCountsBuilder(sheet, _plan, field: 1, QueryMemoryBudget.Process.Account);
+        using ColumnCountsBuilder counts = new ColumnCountsBuilder(sheet, _plan, field: 1, MemoryAccount.Kept);
         using CountedRows counted = new CountedRows();
         counts.Counted = counted;
         for (int b = 0; b < _arenas.Length; b++)

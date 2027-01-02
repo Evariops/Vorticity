@@ -128,15 +128,26 @@ internal sealed class BlockOwner : SegmentOwner
     /// pool parks and rents again would.
     /// </summary>
     /// <exception cref="VortexFormatException"><paramref name="length"/> is negative or <paramref name="alignment"/> out of range.</exception>
-    internal static BlockOwner Apart(int length, int alignment)
+    internal static BlockOwner Apart(int length, int alignment) => Apart(length, alignment, lasts: false);
+
+    /// <summary>
+    /// <see cref="Apart(int, int)"/> for what a cache keeps past the work that read it, its size told by the cache: cut from
+    /// slabs of what is kept alone, or it would hold one of the work's for as long as it is kept.
+    /// </summary>
+    internal static BlockOwner Lasting(int length, int alignment) => Apart(length, alignment, lasts: true);
+
+    private static BlockOwner Apart(int length, int alignment, bool lasts)
     {
         int exponent = CheckLengthAndAlignment(length, alignment);
         if (length <= Slabs.LargestBytes)
         {
             int capacity = Math.Max(Slabs.LeastBytes, (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(length, 1)));
-            if (Slabs.TryTake(capacity) is (Slabs.Slab slab, byte[] slabArray, int start, _))
+            (Slabs.Slab Slab, byte[] Array, int Offset)? piece = lasts ? Slabs.TryTakeLasting(capacity)
+                : Slabs.TryTake(capacity) is (Slabs.Slab slab, byte[] slabArray, int start, _) ? (slab, slabArray, start)
+                : null;
+            if (piece is { } cut)
             {
-                return new BlockOwner(slabArray, start, capacity, length, exponent, pool: null, bucketIndex: -1, slab);
+                return new BlockOwner(cut.Array, cut.Offset, capacity, length, exponent, pool: null, bucketIndex: -1, cut.Slab);
             }
         }
 
@@ -203,6 +214,9 @@ internal sealed class BlockOwner : SegmentOwner
 
     /// <summary>Counts the block's capacity in <paramref name="account"/>, which took it, until the block returns.</summary>
     internal void Charge(MemoryAccount account) => _account = account;
+
+    /// <summary>Whether the block is counted for <paramref name="account"/>.</summary>
+    internal bool IsFor(MemoryAccount account) => ReferenceEquals(_account, account);
 
     /// <summary>
     /// Counts the block with the memory the process keeps from now on (<see cref="MemoryAccount.Kept"/>), for a cache that

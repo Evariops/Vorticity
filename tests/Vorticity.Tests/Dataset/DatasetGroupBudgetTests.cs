@@ -11,24 +11,19 @@ using Xunit;
 
 namespace Vorticity.Tests.Dataset;
 
-[Collection(nameof(CorePressureCollection))]
+[Collection(nameof(MemoryPeaksCollection))]
 [Trait("Category", "RunsAlone")]
 public sealed partial class DatasetGroupBudgetTests
 {
     /// <summary>The groups of the design's defect: a question of 5.7 M groups held 563 MB.</summary>
     private const int Groups = 5_700_000;
 
-    /// <summary>What the core may hold past the ceiling at most, whatever the ceiling: its slabs and a part's table, growing within a batch.</summary>
-    private const long Overdraft = 48L << 20;
-
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     /// <summary>
     /// 5.7 M groups over 6 M rows in twelve objects, by an integer key and a sum, at four lanes, which hold about 1.15 GB
     /// granted all: under a budget of a quarter or a tenth of that, the question gives every byte back, leaves no file in
-    /// the scratch, answers every group as before, and holds within the budget but for an overdraft that does not grow
-    /// with it: the core's slabs and the key table of a part it applies grow within a batch past the ceiling, rather than
-    /// fail the question. Measured on 2026-10-25, 10 to 25 MB past ceilings of 115 and 290 MB; held here to 48 MiB.
+    /// the scratch, answers every group as before, and holds within the budget.
     /// </summary>
     [Theory]
     [InlineData(4)]
@@ -37,21 +32,21 @@ public sealed partial class DatasetGroupBudgetTests
     {
         await using MemoryObjectStore store = new MemoryObjectStore();
         await FillAsync(store);
-        QueryMemoryBudget large = new QueryMemoryBudget(4L << 30);
+        QueryMemoryBudget large = Budgets.Of(4L << 30);
         ((long Groups, long Rows, long Total) expected, _) = await AskAsync(store, large, scratch: null);
         Assert.Equal((Groups, 6_000_000L), (expected.Groups, expected.Rows));
 
         string scratch = TestScratch.Create("vorticity-dataset-groups-");
         try
         {
-            QueryMemoryBudget budget = new QueryMemoryBudget(large.PeakBytes / share);
-            ((long, long, long) answer, Aggregating.AggregationRun? run) = await AskAsync(store, budget, scratch);
+            QueryMemoryBudget budget = Budgets.Of(large.PeakBytes / share);
+            ((long, long, long) answer, long spilled) = await AskAsync(store, budget, scratch);
             Assert.Equal(expected, answer);
             Console.WriteLine(
                 $"DATASET GROUPS: {Groups:N0} groups, {large.PeakBytes:N0} bytes at most granted all; under {budget.CeilingBytes:N0}, {budget.PeakBytes:N0} at most, " +
-                $"{run?.SpilledRuns ?? 0} runs spilled, the core {(run?.Core is { } core ? $"{core.Reason}, {core.SpilledParts} parts spilled" : "not taken")}");
-            Assert.True(run is { SpilledRuns: > 0 } or { Core: not null }, "the budget held nothing back");
-            Assert.True(budget.PeakBytes - budget.CeilingBytes <= Overdraft, $"peak {budget.PeakBytes:N0} of {budget.CeilingBytes:N0}");
+                $"{spilled:N0} bytes written");
+            Assert.True(spilled > 0, "the budget held nothing back");
+            Assert.InRange(budget.PeakBytes, 1, budget.CeilingBytes);
             Assert.Equal(0, budget.ReservedBytes);
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
         }
@@ -82,7 +77,7 @@ public sealed partial class DatasetGroupBudgetTests
     }
 
     /// <summary>The groups, the rows they count and the sum of their sums, asked under <paramref name="budget"/> at four lanes.</summary>
-    private static async Task<((long Groups, long Rows, long Total) Answer, Aggregating.AggregationRun? Run)> AskAsync(
+    private static async Task<((long Groups, long Rows, long Total) Answer, long Spilled)> AskAsync(
         IObjectStore store, QueryMemoryBudget budget, string? scratch)
     {
         await using VortexSession session = VortexSession.Create(options =>
@@ -106,7 +101,7 @@ public sealed partial class DatasetGroupBudgetTests
             total += group.Sum;
         }
 
-        return ((groups, rows, total), grouped.Plan.LastRun);
+        return ((groups, rows, total), grouped.Plan.LastSpilledBytes);
     }
 
     [VortexRecord]

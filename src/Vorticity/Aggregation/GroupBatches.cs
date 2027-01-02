@@ -9,6 +9,7 @@ using Vorticity.Buffers;
 using Vorticity.Compute;
 using Vorticity.Expressions;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.Scanning;
 using Vorticity.Types;
 using Vorticity.Writing;
@@ -91,6 +92,9 @@ internal sealed class AggregationQuery : ResultQuery
 
     /// <summary>The same query over <paramref name="host"/>, a merge of its parts' partials, which applied its filter on the rows.</summary>
     internal AggregationQuery Merged(PartialsHost host) => new AggregationQuery(host, Plan, Nodes, Keys, _typed, Skip, Take, null, Operators);
+
+    /// <summary>The same query, asked of <paramref name="host"/>.</summary>
+    internal AggregationQuery Over(AggregationHost host) => new AggregationQuery(host, Plan, Nodes, Keys, _typed, Skip, Take, RowFilter, Operators);
 
     /// <summary>
     /// The rest of the query's result once a stream delivered its first groups: the same plan and columns over
@@ -264,49 +268,35 @@ internal sealed class AggregationQuery : ResultQuery
 }
 
 /// <summary>
-/// The batches of a grouped query's result: the groups in the order they are delivered, a batch of
-/// them at a time, each column built in the stores a writer fills and viewed by the batch without a
-/// copy. A batch is borrowed, valid until the next is asked for; the stores and the arena are
-/// reused from one to the next, so that a batch allocates nothing once the first has sized them.
+/// The batches of a grouped result that waits for the end of the pass: its groups, a table's or a packet's of them at a time,
+/// their order's when it has one, cut by its window.
 /// </summary>
+/// <remarks>The batch a reader holds goes back to the lane that built it as the reader comes for the next one.</remarks>
 internal sealed class GroupBatches : ResultBatches
 {
-    /// <summary>The groups of a batch, as many as the rows of a scan's batch, unless the scan's options say otherwise.</summary>
+    /// <summary>The rows of a batch, when the scan sets none.</summary>
     internal const int Rows = 65_536;
 
     private readonly AggregationQuery _query;
     private readonly CancellationToken _cancellationToken;
     private readonly int _batchRows;
 
-    // The groups of the result delivered before these, by the stream that gave the rest over.
+    // The rows of the result's stream before these groups, those of the groups a stream gave first.
     private readonly long _before;
-    private AggregationOutcome? _outcome;
-    private Block<int> _groups;
-    private int _count;
-    private int _next;
-    private StructStore? _store;
-    private CanonicalArena? _arena;
+
+    private WorkOwner? _owner;
+    private ResultParts? _parts;
     private RecordBatch? _current;
     private bool _done;
 
-    // The batch in hand is the result's last, and everything but it is given back.
-    private bool _last;
-
-    // A result its core delivers part by part, after the groups the
-    // first outcome holds, which holds the query's memory until the end: the parts left; what builds
-    // their batches; the part in hand and its next batch; the batch delivered, whose store goes back to
-    // the builder once the next is; the groups of the result passed so far, in the window or not; and
-    // the arena a batch cut to the window is cut into.
-    private ResultParts? _parts;
-    private PartBuilder? _builder;
-    private PartResult? _part;
-    private int _slate;
+    // The batch the reader holds, and the one cut out of it by the window; the rows met so far, before the window.
     private PartSlate? _given;
-    private long _position;
     private CanonicalArena? _cut;
+    private long _position;
+    private long _skip;
+    private long _take;
 
-    // A result whose parts are gathered, for the operators past the filters or for the rows their groups chose: the parts'
-    // rows, then the rows as they come.
+    // The rows of every part in the order they are asked for in, when the query orders them or cuts them midway.
     private PartRows? _rows;
     private IAsyncEnumerator<RecordBatch>? _sorted;
 
@@ -317,72 +307,155 @@ internal sealed class GroupBatches : ResultBatches
         _cancellationToken = cancellationToken;
         int asked = query.Host.Spec().Options.BatchRows;
         _batchRows = asked > 0 ? asked : Rows;
+        (_skip, _take) = (query.Skip, query.Take);
     }
 
-    private protected override QueryMemory? Memory => _done || _last ? null : _outcome?.Memory;
+    internal override Work? Work => _done ? null : _owner?.Work;
 
     internal override RecordBatch Built => _current!;
 
-    internal override VortexSession Session => _query.Session;
+    internal override ValueTask<bool> BuildAsync() =>
+        _done ? new ValueTask<bool>(false)
+        : _parts is null ? StartAsync()
+        : _sorted is not null ? NextSortedAsync()
+        : NextPartAsync();
 
-    internal override VortexSchema Schema => _query.Schema;
-
-    internal override int BatchRows => _batchRows;
-
-    internal override CancellationToken CancellationToken => _cancellationToken;
-
-    /// <summary>The next batch: the first runs the query, the others are built from its groups without an await.</summary>
-    internal override ValueTask<bool> BuildAsync()
+    public override ValueTask DisposeAsync()
     {
-        if (_last)
+        ReaderIsDone();
+        return EndAsync();
+    }
+
+    /// <summary>Runs the pass, then gives the first batch.</summary>
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<bool> StartAsync()
+    {
+        long started = Stopwatch.GetTimestamp();
+        PartBuilder builder = new PartBuilder(_query, _batchRows);
+        _owner = new WorkOwner(QueryMemoryBudget.Start(_query.Session));
+        _parts = await _query.Host.RunAsync(_query, builder, _owner.Work, _cancellationToken).ConfigureAwait(false);
+        bool first;
+        if (!_parts.IsWhole && builder.Rows() is { } rows)
         {
-            return new ValueTask<bool>(End());
+            _rows = rows;
+            (_skip, _take) = (0, long.MaxValue);
+            _sorted = await rows.RowsAsync(new PartsRead(_parts, _cancellationToken), _owner.Work, _cancellationToken).ConfigureAwait(false);
+            _query.Plan.LastSortedGroups = rows.Orders ? rows.Sorted : 0;
+            first = await NextSortedAsync().ConfigureAwait(false);
+        }
+        else
+        {
+            if (_parts.IsWhole)
+            {
+                (_skip, _take) = (0, long.MaxValue);
+            }
+
+            first = await NextPartAsync().ConfigureAwait(false);
         }
 
+        _query.Plan.LastFirstBatchTicks = Stopwatch.GetTimestamp() - started;
+        return first;
+    }
+
+    /// <summary>The next batch of the rows in order, past the operators and the window.</summary>
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<bool> NextSortedAsync()
+    {
+        _current?.Dispose();
+        if (!await _sorted!.MoveNextAsync().ConfigureAwait(false))
+        {
+            await EndAsync().ConfigureAwait(false);
+            return false;
+        }
+
+        _cancellationToken.ThrowIfCancellationRequested();
+        RecordBatch batch = _sorted.Current;
+        if (_current is null)
+        {
+            _current = batch.Rebased(_before + _position);
+        }
+        else
+        {
+            _current.RebindRebased(batch, _before + _position);
+        }
+
+        _position += batch.RowCount;
+        return true;
+    }
+
+    /// <summary>The next batch of the parts, cut by the window; none past its end, which stops the lanes that build ahead.</summary>
+    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
+    private async ValueTask<bool> NextPartAsync()
+    {
+        while (_take == long.MaxValue || _position < _skip + _take)
+        {
+            GiveBack();
+            if (await _parts!.NextAsync(_cancellationToken).ConfigureAwait(false) is not { } slate)
+            {
+                break;
+            }
+
+            _given = slate;
+            if (Cut(slate))
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+                return true;
+            }
+        }
+
+        await EndAsync().ConfigureAwait(false);
+        return false;
+    }
+
+    /// <summary>The rows of <paramref name="slate"/> within the window, as the current batch; false when it has none.</summary>
+    private bool Cut(PartSlate slate)
+    {
+        long first = _position;
+        _position += slate.Rows;
+        int from = (int)Math.Clamp(_skip - first, 0, slate.Rows);
+        int until = _take == long.MaxValue ? slate.Rows : (int)Math.Clamp(_skip + _take - first, from, slate.Rows);
+        if (from == until)
+        {
+            return false;
+        }
+
+        long start = _before + first + from - _skip;
+        if (from == 0 && until == slate.Rows)
+        {
+            _current = RecordBatch.Over(slate.Arena, slate.Root, start, _current);
+            return true;
+        }
+
+        // A view of the rows left, over the same values.
+        CanonicalArena cut = _cut ??= new CanonicalArena(64, _owner!.Work.Own.Account);
+        cut.ResetKeepingBlocks();
+        int root = CanonicalSlice.SliceAcross(slate.Arena, cut, slate.Root, from, until - from);
+        _current = RecordBatch.Over(cut, root, start, _current);
+        return true;
+    }
+
+    /// <summary>The batch the reader came back from goes back to its lane.</summary>
+    private void GiveBack()
+    {
+        _current?.Dispose();
+        if (_given is { } given)
+        {
+            _given = null;
+            given.Give();
+        }
+    }
+
+    /// <summary>Ends the query, however far it was read: its lanes, then all it held.</summary>
+    private async ValueTask EndAsync()
+    {
         if (_done)
         {
-            return new ValueTask<bool>(false);
+            return;
         }
 
-        if (_outcome is null)
-        {
-            return RunAsync();
-        }
-
-        if (_sorted is not null)
-        {
-            return NextSortedAsync();
-        }
-
-        if (_part is null && Next())
-        {
-            return new ValueTask<bool>(true);
-        }
-
-        return _parts is null ? new ValueTask<bool>(End()) : NextPartAsync();
-    }
-
-    internal override IDisposable? Leave()
-    {
-        IDisposable? under = _given is { } given ? new LeftBatch(null, given.Store, given.Arena) : (_sorted as ILeavesBatches)?.Leave();
-        LeftBatch left = new LeftBatch(_current, _store, _arena, new LeftBatch(null, null, _cut, under));
-        _given = null;
-        _current = null;
-        _store = null;
-        _arena = null;
-        _cut = null;
-        return left;
-    }
-
-    /// <summary>The result let go: its rows' runs deleted, the core's workers, when it delivers part by part, stopped and awaited first.</summary>
-    private protected override async ValueTask LetGoAsync()
-    {
-        // The workers first: one that waits for memory has the sort write its rows (GiveWayAsync).
-        if (_parts is not null && !_done)
-        {
-            await _parts.StopAsync().ConfigureAwait(false);
-        }
-
+        _done = true;
+        GiveBack();
+        _cut?.Reset();
         _sorted = null;
         if (_rows is not null)
         {
@@ -390,914 +463,63 @@ internal sealed class GroupBatches : ResultBatches
             _rows = null;
         }
 
-        Release();
-    }
-
-    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
-    private async ValueTask<bool> RunAsync()
-    {
-        long started = Stopwatch.GetTimestamp();
-        _builder = new PartBuilder(_query, _batchRows);
-        (_outcome, _groups, _count) = await _query.Host.RunAsync(_query, _builder, _cancellationToken).ConfigureAwait(false);
-        _parts = _outcome.Parts;
-        _position = _count;
-        if (_parts is not null)
+        if (_parts is { } parts)
         {
-            _outcome.Memory?.GivesWay = GiveWayAsync;
+            await parts.StopAsync().ConfigureAwait(false);
         }
 
-        bool first;
-        if (_parts is not null && _builder.Rows() is { } rows)
+        if (_owner is not null)
         {
-            using QueryMemory.Doing running = _outcome.Memory?.Runs() ?? default;
-            _rows = rows;
-            _position = 0;
-            _sorted = await rows.RowsAsync(new PartsRead(_query, _builder, _outcome, _cancellationToken), _outcome.Memory, _cancellationToken).ConfigureAwait(false);
-            _query.Plan.LastSortedGroups = rows.Orders ? rows.Sorted : 0;
-            first = await NextSortedAsync().ConfigureAwait(false);
-        }
-        else
-        {
-            first = Next() || (_parts is not null ? await NextPartAsync().ConfigureAwait(false) : End());
-        }
-
-        _query.Plan.LastFirstBatchTicks = Stopwatch.GetTimestamp() - started;
-        return first;
-    }
-
-    /// <summary>
-    /// What the result can give back while a piece of its query waits for memory (<see cref="QueryMemory.GivesWay"/>): the
-    /// stores its parts were built in, idle until the next, and the rows gathered of them, written to the scratch.
-    /// </summary>
-    private ValueTask GiveWayAsync(CancellationToken cancellationToken)
-    {
-        _builder!.LetIdleGo();
-        return _rows?.GiveWayAsync(cancellationToken) ?? default;
-    }
-
-    /// <summary>The next batch of the gathered rows.</summary>
-    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
-    private async ValueTask<bool> NextSortedAsync()
-    {
-        using QueryMemory.Doing running = _outcome?.Memory?.Runs() ?? default;
-        if (!await _sorted!.MoveNextAsync().ConfigureAwait(false))
-        {
-            _sorted = null;
-            await _rows!.DisposeAsync().ConfigureAwait(false);
-            _rows = null;
-            return End();
-        }
-
-        _cancellationToken.ThrowIfCancellationRequested();
-        RecordBatch batch = _sorted.Current;
-        _current?.Dispose();
-        CanonicalArena cut = _cut ??= new CanonicalArena(64, QueryMemory.AccountOf(_outcome?.Memory));
-        cut.ResetKeepingBlocks();
-        _current = RecordBatch.Over(cut, CanonicalSlice.SliceAcross(batch.Arena, cut, batch.RootIndex, 0, batch.RowCount), _before + _position, _current);
-        _position += batch.RowCount;
-        return true;
-    }
-
-    /// <summary>
-    /// The batches of the parts of a result gathered: the groups its first outcome holds, then each part as it comes, the
-    /// stores of a part back in the pool once its last batch is read. Disposed, it stops the workers that build them.
-    /// </summary>
-    private sealed class PartsRead(AggregationQuery query, PartBuilder builder, AggregationOutcome outcome, CancellationToken cancellationToken)
-        : IAsyncEnumerator<RecordBatch>, ILeavesBatches
-    {
-        private PartResult? _part;
-        private RecordBatch? _current;
-        private int _slate;
-        private long _read;
-        private bool _begun;
-
-        public RecordBatch Current => _current!;
-
-        public IDisposable? Leave()
-        {
-            if (_part is not { } part || _slate == 0)
-            {
-                return null;
-            }
-
-            PartSlate given = part.Slates[--_slate];
-            part.Slates.RemoveAt(_slate);
-            LeftBatch left = new LeftBatch(_current, given.Store, given.Arena);
-            _current = null;
-            return left;
-        }
-
-        public async ValueTask<bool> MoveNextAsync()
-        {
-            while (true)
-            {
-                _current?.Dispose();
-                if (_part is { } part)
-                {
-                    if (_slate < part.Slates.Count)
-                    {
-                        PartSlate slate = part.Slates[_slate++];
-                        _current = RecordBatch.Over(slate.Arena, slate.Root, _read, _current);
-                        _read += slate.Rows;
-                        return true;
-                    }
-
-                    _part = null;
-                    builder.Give(part);
-                }
-
-                if (!_begun)
-                {
-                    _begun = true;
-                    _part = await builder.BuildAsync(outcome, cancellationToken).ConfigureAwait(false);
-                }
-                else if (await outcome.Parts!.NextAsync(cancellationToken).ConfigureAwait(false) is { } next)
-                {
-                    _part = next;
-                    query.Plan.LastGroups += next.Groups;
-                }
-                else
-                {
-                    return false;
-                }
-
-                _slate = 0;
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            _current?.Dispose();
-            _current = null;
-            if (_part is { } part)
-            {
-                _part = null;
-                builder.Give(part);
-            }
-
-            // A window may be full before the last part: the workers left are stopped, what they hold given back to the rows.
-            await outcome.Parts!.StopAsync().ConfigureAwait(false);
+            _query.Plan.Ended(_owner.Work);
+            _owner.Dispose();
         }
     }
 
     /// <summary>
-    /// The next batch of the parts of a result its core delivers part by part, within the result's
-    /// window: those the workers built as they applied them, as they come, those the core spilled built
-    /// once brought back, after.
-    /// </summary>
-    [AsyncMethodBuilder(typeof(Vorticity.Execution.KeptAsyncMethodBuilder<>))]
-    private async ValueTask<bool> NextPartAsync()
-    {
-        using QueryMemory.Doing running = _outcome?.Memory?.Runs() ?? default;
-        while (true)
-        {
-            if (_part is { } part && _slate < part.Slates.Count)
-            {
-                if (Deliver(part.Slates[_slate++]))
-                {
-                    return true;
-                }
-
-                continue;
-            }
-
-            if (_query.Take != long.MaxValue && _position >= _query.Skip + _query.Take)
-            {
-                // The window is full: the workers left are stopped before the memory goes.
-                await _parts!.StopAsync().ConfigureAwait(false);
-                return End();
-            }
-
-            if (await _parts!.NextAsync(_cancellationToken).ConfigureAwait(false) is not { } next)
-            {
-                return End();
-            }
-
-            _part = next;
-            _slate = 0;
-            _query.Plan.LastGroups += next.Groups;
-        }
-    }
-
-    /// <summary>
-    /// The batch of <paramref name="slate"/>, cut to the result's window, as the current one, the store of
-    /// the one before given back; false, the store given back, when the window keeps none of it.
-    /// </summary>
-    private bool Deliver(PartSlate slate)
-    {
-        long first = _position;
-        _position += slate.Rows;
-        int from = (int)Math.Clamp(_query.Skip - first, 0, slate.Rows);
-        int until = _query.Take == long.MaxValue ? slate.Rows : (int)Math.Clamp(_query.Skip + _query.Take - first, from, slate.Rows);
-        if (from == until)
-        {
-            _builder!.Give(slate);
-            return false;
-        }
-
-        _cancellationToken.ThrowIfCancellationRequested();
-        _current?.Dispose();
-        GiveBack();
-        _given = slate;
-        long start = _before + first + from - _query.Skip;
-        if (from == 0 && until == slate.Rows)
-        {
-            _current = RecordBatch.Over(slate.Arena, slate.Root, start, _current);
-            return true;
-        }
-
-        // A batch the window cuts: its records cut into an arena of the result's, over the store's buffers.
-        CanonicalArena cut = _cut ??= new CanonicalArena(64, QueryMemory.AccountOf(_outcome?.Memory));
-        cut.ResetKeepingBlocks();
-        int root = CanonicalSlice.SliceAcross(slate.Arena, cut, slate.Root, from, until - from);
-        _current = RecordBatch.Over(cut, root, start, _current);
-        return true;
-    }
-
-    /// <summary>The store of the batch delivered back to the builder, its batch disposed.</summary>
-    private void GiveBack()
-    {
-        if (_given is { } given)
-        {
-            _given = null;
-            _builder!.Give(given);
-        }
-    }
-
-    /// <summary>The next batch of the groups the first outcome holds, within the result's window; false once it has none left.</summary>
-    private bool Next()
-    {
-        AggregationOutcome outcome = _outcome!;
-        Block<int> order = _groups;
-        if (_next == 0 && _query.Skip > 0)
-        {
-            _next = (int)Math.Min(_query.Skip, _count);
-        }
-
-        long end = _query.Take == long.MaxValue ? _count : Math.Clamp(_query.Skip + _query.Take, 0, _count);
-        if (_next >= end)
-        {
-            return false;
-        }
-
-        _cancellationToken.ThrowIfCancellationRequested();
-        StructStore store = Store();
-        store.Truncate(0);
-        int count = ResultColumn.AppendWithin(
-            _query.Columns, outcome, store, order.AsSpan(_next, (int)Math.Min(_batchRows, end - _next)), outcome.Memory?.BatchBytes ?? long.MaxValue);
-        _current?.Dispose();
-        CanonicalArena arena = _arena!;
-        arena.ResetKeepingBlocks();
-        int root = store.Build(arena, count);
-        _current = RecordBatch.Over(arena, root, _before + _next - _query.Skip, _current);
-        _next += count;
-        if (_next == end && _parts is null)
-        {
-            // A reader may keep its last batch as long as it likes: the groups it was built from go before.
-            _last = true;
-            LetGroupsGo();
-        }
-
-        return true;
-    }
-
-    /// <summary>The end of the result: everything it held given back.</summary>
-    private bool End()
-    {
-        Release();
-        return false;
-    }
-
-    /// <summary>The stores of the result's columns, made once per stream, their blocks counted in the query until it is delivered.</summary>
-    private StructStore Store()
-    {
-        if (_store is not null)
-        {
-            return _store;
-        }
-
-        VortexSessionOptions options = _query.Host.Source.Session.Options;
-        MemoryAccount account = QueryMemory.AccountOf(_outcome?.Memory);
-        DType dtype = VortexTypes.ToDType(_query.Schema, new DTypeArena());
-        _store = (StructStore)ColumnStores.Create(dtype, account, options.Extensions);
-        _arena = new CanonicalArena(ResultNodes(dtype.FieldCount), account);
-        return _store;
-    }
-
-    /// <summary>
-    /// The nodes an arena of a result's batches starts with room for: its struct and twice its columns, a column's and
-    /// its validity's or its views'. A record is a hundred bytes or so, and sixty-four of them were a sixth of what a
-    /// warm group by answered from the synopsis tables of the time allocated; a result of more columns grows its arena once.
+    /// The nodes a batch of <paramref name="columns"/> columns takes in its arena: its root, and for each column its values and
+    /// its validity, a text's node over both.
     /// </summary>
     internal static int ResultNodes(int columns) => Math.Max(4, 1 + (2 * columns));
 
-    private void Release()
+    /// <summary>The batches of the parts one after the other, for the operators past each part's own to read.</summary>
+    private sealed class PartsRead(ResultParts parts, CancellationToken cancellationToken) : IAsyncEnumerator<RecordBatch>
     {
-        _done = true;
-        _outcome?.Memory?.GivesWay = null;
-        _current?.Dispose();
-        GiveBack();
-        if (_part is { } part)
+        private PartSlate? _slate;
+        private RecordBatch? _current;
+        private long _read;
+
+        public RecordBatch Current => _current!;
+
+        public async ValueTask<bool> MoveNextAsync()
         {
-            _part = null;
-            for (int s = _slate; s < part.Slates.Count; s++)
-            {
-                _builder!.Give(part.Slates[s]);
-            }
-        }
-
-        _store?.Release();
-        _arena?.Reset();
-        _cut?.Reset();
-        if (!_last)
-        {
-            LetGroupsGo();
-        }
-    }
-
-    /// <summary>
-    /// What the result's batches are built from given back: the query's memory and its spilled parts, which the outcome holds,
-    /// then the parts' stores, and the scratch of the result's columns.
-    /// </summary>
-    private void LetGroupsGo()
-    {
-        _outcome?.Delivered();
-        _builder?.Release();
-        foreach (ResultColumn column in _query.Columns)
-        {
-            column.Release();
-        }
-    }
-}
-
-/// <summary>
-/// The groups a query delivers, in order, once its pass has run: its operators on groups applied
-/// in the order written to the groups the pass found.
-/// </summary>
-internal static class GroupSelection
-{
-    /// <summary>The groups a filter evaluates at once: their results' columns stay in the cache.</summary>
-    private const int Window = 4_096;
-
-    /// <summary>The first of <paramref name="operators"/> that reads a column of a chosen row; their number when none does.</summary>
-    internal static int ChosenReader(GroupOperator[] operators)
-    {
-        for (int o = 0; o < operators.Length; o++)
-        {
-            bool reads = operators[o] switch
-            {
-                GroupFilter filter => Array.Exists(filter.Fields, field => field.Result is IChosenColumn),
-                GroupOrder order => Array.Exists(order.Keys, key => key.Field.Result is IChosenColumn),
-                _ => false,
-            };
-            if (reads)
-            {
-                return o;
-            }
-        }
-
-        return operators.Length;
-    }
-
-    /// <summary>The first of <paramref name="operators"/> that reads a growth (<see cref="AggregateKind.Increase"/>); their number when none does.</summary>
-    internal static int GrowthReader(GroupOperator[] operators)
-    {
-        for (int o = 0; o < operators.Length; o++)
-        {
-            bool reads = operators[o] switch
-            {
-                GroupFilter filter => Array.Exists(filter.Fields, field => field.Result is IAggregateNode { Kind: AggregateKind.Increase }),
-                GroupOrder order => Array.Exists(order.Keys, key => key.Field.Result is IAggregateNode { Kind: AggregateKind.Increase }),
-                _ => false,
-            };
-            if (reads)
-            {
-                return o;
-            }
-        }
-
-        return operators.Length;
-    }
-
-    /// <summary>
-    /// The groups the query delivers, in order: its operators applied to the groups the pass found,
-    /// and the columns of the chosen rows fetched for the groups left before the first operator that
-    /// reads one, or else for the groups the result delivers. The growths are settled the same way:
-    /// for the groups left before the first operator that reads one, or else for the groups delivered.
-    /// </summary>
-    /// <param name="query">The query, whose operators and window apply.</param>
-    /// <param name="outcome">The pass's groups and states, where the chosen rows' columns go.</param>
-    /// <param name="spec">The pass's scan, which the fetch takes the rows from.</param>
-    /// <param name="cancellationToken">Cancels the operators and the fetch.</param>
-    /// <param name="windowed">
-    /// Whether the result's window falls on these groups: not on a part of a result delivered part by
-    /// part, whose reader cuts the window over every part.
-    /// </param>
-    /// <param name="until">
-    /// The operators applied, the first ones; every one by default. A part of a result sorted in runs
-    /// applies those before the order alone.
-    /// </param>
-    /// <param name="late">Whether the chosen rows are left to be read once every part is gathered (<see cref="PartRows"/>).</param>
-    internal static async ValueTask<(Block<int> Groups, int Count)> ApplyAsync(
-        AggregationQuery query, AggregationOutcome outcome, ScanSpec spec, CancellationToken cancellationToken, bool windowed = true, int? until = null, bool late = false)
-    {
-        int operators = until ?? query.Operators.Length;
-        int degree = query.Session.DegreeOf(spec.Options.DegreeOfParallelism);
-        (Block<int> groups, int count) = (outcome.Order, outcome.Count);
-        int done = 0;
-
-        // The growths settled for the groups the first operator that reads one is given, or else for those delivered.
-        bool growing = query.Plan.Ordered;
-        int grower = growing ? Math.Min(query.GrowthReader, operators) : operators;
-        if (growing && grower < operators)
-        {
-            (groups, count) = await OperatorsAsync(query, outcome, 0, grower, groups, count, degree, cancellationToken).ConfigureAwait(false);
-            await GrowthReads.SettleAsync(outcome, query.Host.Source, spec, query.Host.Counters, new BlockSlice<int>(groups, 0, count), cancellationToken).ConfigureAwait(false);
-            done = grower;
-        }
-
-        bool chosen = !late && query.Plan.Chosen.Length > 0;
-        int reader = chosen ? Math.Clamp(query.ChosenReader, done, operators) : operators;
-        (groups, count) = await OperatorsAsync(query, outcome, done, reader, groups, count, degree, cancellationToken).ConfigureAwait(false);
-        if (growing && grower == operators)
-        {
-            // No operator reads them: the result's window alone, or, before operators that read chosen rows, the groups
-            // those are given.
-            bool all = (chosen && reader < operators) || !windowed;
-            int first = all ? 0 : (int)Math.Min(query.Skip, count);
-            int last = all ? count : (int)Math.Min(count, Saturated(query.Skip, query.Take));
-            await GrowthReads.SettleAsync(outcome, query.Host.Source, spec, query.Host.Counters, new BlockSlice<int>(groups, first, last - first), cancellationToken).ConfigureAwait(false);
-        }
-
-        if (!chosen)
-        {
-            return (groups, count);
-        }
-
-        if (reader < operators)
-        {
-            await ChosenFetch.FetchAsync(outcome, query.Host.Source, spec, query.Host.Counters, new BlockSlice<int>(groups, 0, count), cancellationToken).ConfigureAwait(false);
-            return await OperatorsAsync(query, outcome, reader, operators, groups, count, degree, cancellationToken).ConfigureAwait(false);
-        }
-
-        // No operator reads them: the result's window alone is read.
-        int from = windowed ? (int)Math.Min(query.Skip, count) : 0;
-        int to = windowed ? (int)Math.Min(count, Saturated(query.Skip, query.Take)) : count;
-        await ChosenFetch.FetchAsync(outcome, query.Host.Source, spec, query.Host.Counters, new BlockSlice<int>(groups, from, to - from), cancellationToken).ConfigureAwait(false);
-        return (groups, count);
-    }
-
-    /// <summary>
-    /// Operators <paramref name="start"/> to <paramref name="end"/> of the query, applied in order to the
-    /// first <paramref name="count"/> of <paramref name="groups"/>; a top-k on up to <paramref name="degree"/>
-    /// tasks.
-    /// </summary>
-    private static async ValueTask<(Block<int> Groups, int Count)> OperatorsAsync(
-        AggregationQuery query, AggregationOutcome outcome, int start, int end, Block<int> groups, int count, int degree, CancellationToken cancellationToken)
-    {
-        GroupOperator[] operators = query.Operators;
-        for (int o = start; o < end; o++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            switch (operators[o])
-            {
-                case GroupFilter filter:
-                    (groups, count) = Filter(query, outcome, filter, groups, count, cancellationToken);
-                    outcome.HoldOperated(groups);
-                    break;
-                case GroupOrder order:
-                {
-                    // An order followed by a window ranks only the groups the window can keep; a few of
-                    // many, chunk by chunk at once.
-                    long keep = o + 1 < operators.Length
-                        ? operators[o + 1] is GroupWindow window ? Saturated(window.Skip, window.Take) : long.MaxValue
-                        : Saturated(query.Skip, query.Take);
-                    int chunks = TopChunks(query, outcome, order, count, keep, degree);
-                    query.Plan.LastTopChunks = chunks;
-                    (groups, count) = chunks > 1
-                        ? await TopInChunksAsync(query, outcome, order, groups, count, (int)keep, chunks, cancellationToken).ConfigureAwait(false)
-                        : Order(query, outcome, order, groups, count, keep, cancellationToken);
-                    outcome.HoldOperated(groups);
-                    break;
-                }
-
-                case GroupWindow window:
-                {
-                    int from = (int)Math.Min(window.Skip, count);
-                    int kept = (int)Math.Min(count - from, window.Take);
-                    Block<int> windowed = Lent(outcome.Memory, kept, counted: 0);
-                    groups.AsSpan(from, kept).CopyTo(windowed);
-                    groups = windowed;
-                    count = kept;
-                    outcome.HoldOperated(groups);
-                    break;
-                }
-
-                default:
-                    throw new InvalidOperationException($"An operator on groups of kind {operators[o].GetType().Name} is not known.");
-            }
-        }
-
-        return (groups, count);
-    }
-
-    /// <summary>
-    /// A block of the pool for <paramref name="length"/> groups an operator leaves, a power of two long, as the whole order
-    /// is (<see cref="AggregationEngine.LentOrder"/>): the result holds it until it is delivered
-    /// (<see cref="AggregationOutcome.HoldOperated"/>). An array a question was 4 MB for a million groups ordered. Its
-    /// bytes, its whole length's, are measured under <paramref name="memory"/> beyond the <paramref name="counted"/> the
-    /// caller reserved for it, until the operator after it gives it back or the result is delivered: what the process's
-    /// budget tells its queries' memory by. Measured, not reserved: counted against the query's ceiling, a filter's array
-    /// of the groups in memory took the room a spilled order's sort then asked for, and failed the question.
-    /// </summary>
-    private static Block<int> Lent(QueryMemory? memory, int length, long counted)
-    {
-        if (length == 0)
-        {
-            return default;
-        }
-
-        Block<int> lent = Blocks.Rent<int>(Scratch.Capacity(length, 0));
-        memory?.Measure(((long)lent.Length * sizeof(int)) - counted);
-        return lent;
-    }
-
-    /// <summary>Gives back a block of groups an operator made (<see cref="Order"/>, <see cref="Filter"/>) once read, when no result holds it.</summary>
-    internal static void GiveBack(Block<int> groups) => Blocks.Return(groups);
-
-    /// <summary>
-    /// Gives back the <paramref name="count"/> groups <see cref="Order"/> made, read and not delivered, with what it held of
-    /// them in <paramref name="memory"/> and the block's rounding it measured past them: an operator that orders at every
-    /// batch it closes, or at every prune of a lane's top, let the held part go and left the rounding measured, up to a
-    /// quarter of a megabyte a call, until the query ended.
-    /// </summary>
-    internal static void LetGo(QueryMemory? memory, Block<int> groups, int count)
-    {
-        if (memory is not null)
-        {
-            memory.LetGo((long)count * sizeof(int));
-            if (!groups.IsDefault)
-            {
-                memory.Measure(-(((long)groups.Length - count) * sizeof(int)));
-            }
-        }
-
-        Blocks.Return(groups);
-    }
-
-    private static long Saturated(long skip, long take) => take == long.MaxValue || skip > long.MaxValue - take ? long.MaxValue : skip + take;
-
-    /// <summary>
-    /// The groups a chunk of a top-k ranks at least: fewer, its task costs more than it shares. The plan's
-    /// <see cref="AggregationPlan.TopChunkGroups"/>, fewer only where a test ranks a few groups in chunks.
-    /// </summary>
-    internal const int TopChunk = 65_536;
-
-    /// <summary>
-    /// The chunks a top-k of <paramref name="keep"/> among <paramref name="count"/> groups ranks on tasks
-    /// of their own, up to <paramref name="degree"/>, each of <see cref="TopChunk"/> groups and sixteen
-    /// times its k at least; one, ranking them all at once, when the groups are too few, or when the
-    /// ranking would build a column, which the chunks would share, rather than read the results it
-    /// orders by into arrays and break its ties on the groups' index.
-    /// </summary>
-    private static int TopChunks(AggregationQuery query, AggregationOutcome outcome, GroupOrder order, int count, long keep, int degree)
-    {
-        if (!query.Plan.TopInChunks || keep <= 0 || keep >= count)
-        {
-            return 1;
-        }
-
-        int chunks = (int)Math.Clamp(Math.Min(count / query.Plan.TopChunkGroups, count / (16 * keep)), 1, Math.Max(1, degree));
-        return chunks > 1 && RanksApart(query, outcome, order) ? chunks : 1;
-    }
-
-    /// <summary>
-    /// Whether several rankings of groups by <paramref name="order"/> may run at once: each reads the results it orders by
-    /// into arrays of its own and breaks its ties on the groups' index, and none builds a column, which they would share.
-    /// </summary>
-    internal static bool RanksApart(AggregationQuery query, AggregationOutcome outcome, GroupOrder order)
-    {
-        if (order.Keys.Length == 0 || outcome.Keys is not { } index)
-        {
-            return false;
-        }
-
-        for (int k = 0; k < query.Keys.Length; k++)
-        {
-            if (!index.Orders(k))
+            GiveBack();
+            if (await parts.NextAsync(cancellationToken).ConfigureAwait(false) is not { } slate)
             {
                 return false;
             }
+
+            _slate = slate;
+            _current = RecordBatch.Over(slate.Arena, slate.Root, _read, _current);
+            _read += slate.Rows;
+            return true;
         }
 
-        foreach (OrderKey key in order.Keys)
+        public ValueTask DisposeAsync()
         {
-            if (!key.Field.Column(query.Keys).ReadsOrder)
-            {
-                return false;
-            }
+            GiveBack();
+
+            // Read to the end, or no further: the lanes that build ahead stop.
+            return parts.StopAsync();
         }
 
-        return true;
-    }
-
-    /// <summary>
-    /// The first <paramref name="keep"/> of many groups in the order's order:
-    /// the groups cut into <paramref name="chunks"/>, each chunk's first <paramref name="keep"/> ranked on
-    /// a task of its own, the results it orders by read into arrays the chunk's size, then those
-    /// candidates ranked once. Every group of the first k is among the first k of its chunk, ties broken
-    /// by the key in both: the groups and their order are those of one ranking.
-    /// </summary>
-    private static async ValueTask<(Block<int> Groups, int Count)> TopInChunksAsync(
-        AggregationQuery query, AggregationOutcome outcome, GroupOrder order, Block<int> groups, int count, int keep, int chunks, CancellationToken cancellationToken)
-    {
-        int size = (count + chunks - 1) / chunks;
-        (Block<int> Groups, int Count)[] ranking = new (Block<int> Groups, int Count)[chunks];
-
-        // Each chunk ranked on a lane of the session's, the caller's among them: the chunks are as many as the degree at most.
-        try
+        private void GiveBack()
         {
-            await Execution.Lanes.ForAsync(
-                query.Session.Lanes, chunks, chunks,
-                c =>
-                {
-                    int first = c * size;
-                    ranking[c] = TopOfChunk(query, outcome, order, groups, first, Math.Min(size, count - first), keep, cancellationToken);
-                },
-                cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            foreach ((Block<int> kept, _) in ranking)
+            _current?.Dispose();
+            if (_slate is { } slate)
             {
-                GiveBack(kept);
+                _slate = null;
+                slate.Give();
             }
-
-            throw;
-        }
-
-        int candidates = 0;
-        foreach ((_, int n) in ranking)
-        {
-            candidates += n;
-        }
-
-        Block<int> best = Lent(null, candidates, counted: 0);
-        int at = 0;
-        long rounded = 0;
-        foreach ((Block<int> kept, int n) in ranking)
-        {
-            kept.AsSpan(0, n).CopyTo(best.AsSpan(at));
-            at += n;
-            rounded += (long)(kept.Length - n) * sizeof(int);
-            GiveBack(kept);
-        }
-
-        // Each chunk's ranking held its groups as a result's, and measured its array past them: the last one alone is.
-        outcome.Memory?.LetGo((long)candidates * sizeof(int));
-        outcome.Memory?.Measure(-rounded);
-        try
-        {
-            return Order(query, outcome, order, best, candidates, keep, cancellationToken);
-        }
-        finally
-        {
-            GiveBack(best);
-        }
-    }
-
-    /// <summary>The first <paramref name="keep"/> of a chunk of <paramref name="groups"/>, in order, its groups in a block of the pool while it ranks.</summary>
-    private static (Block<int> Groups, int Count) TopOfChunk(
-        AggregationQuery query, AggregationOutcome outcome, GroupOrder order, Block<int> groups, int first, int length, int keep, CancellationToken cancellationToken)
-    {
-        Block<int> chunk = Blocks.RentOn<int>(outcome.Memory, length);
-        try
-        {
-            groups.AsSpan(first, length).CopyTo(chunk);
-            return Order(query, outcome, order, chunk, length, keep, cancellationToken);
-        }
-        finally
-        {
-            Blocks.Return(outcome.Memory, chunk);
-        }
-    }
-
-    /// <summary>
-    /// The groups in the order's order, the first <paramref name="keep"/> at most. The results it
-    /// reads are read into arrays of the pool when they are numbers, built into columns otherwise;
-    /// the key, which breaks every tie, is read from the groups' index where it orders the keys as
-    /// their column would, built otherwise.
-    /// </summary>
-    /// <remarks>
-    /// A top-k ranks on the order's own columns first: what they put before the k-th group needs no
-    /// tie-break, and the groups tied with it are ranked by the key alone. On a high-cardinality
-    /// text key whose groups share their count, that is every comparison, which would otherwise
-    /// copy a million keys to keep a hundred.
-    /// </remarks>
-    internal static (Block<int> Groups, int Count) Order(
-        AggregationQuery query, AggregationOutcome outcome, GroupOrder order, Block<int> groups, int count, long keep, CancellationToken cancellationToken)
-    {
-        ColumnShape[] keys = query.Keys;
-        GroupKeys? index = outcome.Keys;
-        int width = order.Keys.Length + keys.Length;
-        ReadOnlySpan<int> all = groups.AsSpan(0, count);
-        ColumnOrder?[] ready = new ColumnOrder?[width];
-        QueryMemory? memory = outcome.Memory;
-        Block<int> positions = Blocks.RentOn<int>(memory, count);
-        StructStore? store = null;
-        CanonicalArena? arena = null;
-        try
-        {
-            // Each column of the chain: ordered already, read into the pool or from the index, or
-            // built, at its place in the store.
-            List<ResultColumn> built = [];
-            int[] place = new int[width];
-            for (int i = 0; i < order.Keys.Length; i++)
-            {
-                ResultColumn column = order.Keys[i].Field.Column(keys);
-                ready[i] = column.OrderOf(outcome, all, order.Keys[i].Descending);
-                if (ready[i] is null)
-                {
-                    place[i] = built.Count;
-                    built.Add(column);
-                }
-            }
-
-            bool indexed = index is not null;
-            for (int k = 0; k < keys.Length; k++)
-            {
-                if (index is not null && index.Orders(k))
-                {
-                    ready[order.Keys.Length + k] = ColumnOrder.ForKeys(index, groups, k);
-                    continue;
-                }
-
-                indexed = false;
-                place[order.Keys.Length + k] = built.Count;
-                built.Add(new KeyResultColumn($"$tie{k}", keys[k].Type, k));
-            }
-
-            CanonicalNode structure = default;
-            if (built.Count > 0)
-            {
-                VortexField[] fields = new VortexField[built.Count];
-                for (int i = 0; i < fields.Length; i++)
-                {
-                    fields[i] = new VortexField($"${i}", built[i].Type);
-                }
-
-                VortexSessionOptions options = query.Session.Options;
-                MemoryAccount account = QueryMemory.AccountOf(memory);
-                store = (StructStore)ColumnStores.Create(VortexTypes.ToDType(VortexSchema.Create(fields), new DTypeArena()), account, options.Extensions);
-                arena = new CanonicalArena(GroupBatches.ResultNodes(built.Count), account);
-                for (int c = 0; c < built.Count; c++)
-                {
-                    built[c].Append(outcome, store.Children[c], all);
-                }
-
-                structure = arena.GetNode(store.Build(arena, count));
-            }
-
-            ColumnOrder[] orders = new ColumnOrder[width];
-            for (int c = 0; c < width; c++)
-            {
-                orders[c] = ready[c]
-                    ?? ColumnOrder.For(arena!, structure.GetFieldIndex(place[c]), built[place[c]].Type, c < order.Keys.Length && order.Keys[c].Descending);
-            }
-
-            for (int i = 0; i < count; i++)
-            {
-                positions[i] = i;
-            }
-
-            int kept;
-            if (keep < count && order.Keys.Length > 0)
-            {
-                // The groups the order's columns put before the k-th, ranked by the whole chain;
-                // then, of those tied with it, the first by the key alone.
-                // An order of one column ranks in a loop typed on its values when it holds them.
-                (int before, int tied) = order.Keys.Length == 1
-                    ? orders[0].TopTied(positions, count, (int)keep, memory, cancellationToken)
-                    : GroupSort.TopTied(positions, count, new ChainOrder(orders[..order.Keys.Length]), (int)keep, memory, cancellationToken);
-                positions.AsSpan(0, before).Sort(new ChainOrder(orders));
-                Span<int> ties = positions.AsSpan(before, tied);
-                int need = (int)keep - before;
-                kept = before + (indexed
-                    ? GroupSort.TopK(ties, new IndexOrder(index!, groups, keys.Length), need, memory, cancellationToken)
-                    : GroupSort.TopK(ties, new ChainOrder(orders[order.Keys.Length..]), need, memory, cancellationToken));
-            }
-            else if (keep >= count && GroupSort.TrySortByKeys(positions, count, orders, memory, cancellationToken))
-            {
-                // Every group, each order of the chain keying its positions: sorted by their keys, with no comparison.
-                kept = count;
-            }
-            else
-            {
-                kept = GroupSort.Sort(positions, count, new ChainOrder(orders), keep, memory, cancellationToken);
-            }
-
-            // The groups in their order, the result's until it is delivered: a number each, never refused beside the groups
-            // it already holds, which it could not give back.
-            memory?.HoldOn((long)kept * sizeof(int));
-            Block<int> ordered = Lent(memory, kept, counted: (long)kept * sizeof(int));
-            for (int i = 0; i < kept; i++)
-            {
-                ordered[i] = groups[positions[i]];
-            }
-
-            return (ordered, kept);
-        }
-        finally
-        {
-            // What the chain read into the pool goes back; the orders over the store hold none of it.
-            foreach (ColumnOrder? read in ready)
-            {
-                read?.Release();
-            }
-
-            Blocks.Return(memory, positions);
-            store?.Release();
-            arena?.Reset();
-        }
-    }
-
-    /// <summary>The groups the filter keeps, evaluated on the columns of the results it reads, a window of groups at a time.</summary>
-    internal static (Block<int> Groups, int Count) Filter(
-        AggregationQuery query, AggregationOutcome outcome, GroupFilter filter, Block<int> groups, int count, CancellationToken cancellationToken)
-    {
-        using GroupFilterRun run = new GroupFilterRun(query, filter, outcome.Memory);
-        Block<int> kept = Lent(outcome.Memory, count, counted: 0);
-        groups.AsSpan(0, count).CopyTo(kept);
-        return (kept, run.Keep(outcome, kept, count, cancellationToken));
-    }
-
-    /// <summary>
-    /// A filter on groups and what it reads their results into: the columns, a store, an arena and
-    /// the evaluator, made once for every batch of groups a stream closes.
-    /// </summary>
-    internal sealed class GroupFilterRun : IDisposable
-    {
-        private readonly ResultColumn[] _columns;
-        private readonly StructStore _store;
-        private readonly CanonicalArena _arena;
-        private readonly FilterEvaluator _evaluator;
-        private ScratchBlock<byte> _states;
-
-        internal GroupFilterRun(AggregationQuery query, GroupFilter filter, QueryMemory? memory)
-        {
-            _columns = new ResultColumn[filter.Fields.Length];
-            VortexField[] fields = new VortexField[_columns.Length];
-            for (int i = 0; i < _columns.Length; i++)
-            {
-                _columns[i] = filter.Fields[i].Column(query.Keys);
-                fields[i] = new VortexField(_columns[i].Name, _columns[i].Type);
-            }
-
-            VortexSessionOptions options = query.Session.Options;
-            MemoryAccount account = QueryMemory.AccountOf(memory);
-            _store = (StructStore)ColumnStores.Create(VortexTypes.ToDType(VortexSchema.Create(fields), new DTypeArena()), account, options.Extensions);
-            _arena = new CanonicalArena(GroupBatches.ResultNodes(fields.Length), account);
-            _evaluator = new FilterEvaluator(filter.Predicate);
-        }
-
-        /// <summary>Keeps in place, in their order, the first <paramref name="count"/> of <paramref name="groups"/> the filter keeps; their number.</summary>
-        internal int Keep(AggregationOutcome outcome, Block<int> groups, int count, CancellationToken cancellationToken)
-        {
-            Scratch.Grow(ref _states, Math.Min(Window, Math.Max(count, 1)));
-            int kept = 0;
-            for (int first = 0; first < count; first += Window)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                int n = Math.Min(Window, count - first);
-                ReadOnlySpan<int> window = groups.AsSpan(first, n);
-                _store.Truncate(0);
-                for (int c = 0; c < _columns.Length; c++)
-                {
-                    _columns[c].Append(outcome, _store.Children[c], window);
-                }
-
-                _arena.ResetKeepingBlocks();
-                int root = _store.Build(_arena, n);
-                _evaluator.Evaluate(_arena, root, n, _states.AsSpan(0, n));
-
-                // A group kept moves to the front, never past one not read yet.
-                for (int i = 0; i < n; i++)
-                {
-                    if (_states[i] == Trilean.True)
-                    {
-                        groups[kept++] = groups[first + i];
-                    }
-                }
-            }
-
-            return kept;
-        }
-
-        public void Dispose()
-        {
-            _store.Release();
-            _arena.Reset();
-            Scratch.Return(ref _states);
         }
     }
 }

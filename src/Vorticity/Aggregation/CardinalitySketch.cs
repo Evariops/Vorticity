@@ -188,6 +188,24 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
         }
     }
 
+    /// <inheritdoc/>
+    public bool IsEmpty => IsExact && _exact == 0;
+
+    /// <summary><see cref="Merge"/>: a value met twice counts once, and <paramref name="other"/> keeps what it holds.</summary>
+    public void Drain(CardinalitySketch other) => Merge(other);
+
+    /// <inheritdoc/>
+    /// <remarks>Its array of hashes is kept for the next values.</remarks>
+    public void Clear()
+    {
+        _hashes ??= [];
+        _exact = 0;
+        _table = null;
+        _set = 0;
+        _dense = null;
+        _held = (long)_hashes.Length * sizeof(ulong);
+    }
+
     /// <summary>Merges <paramref name="other"/>: the union of their hashes, or each register's maximum.</summary>
     public void Merge(CardinalitySketch other)
     {
@@ -522,17 +540,6 @@ internal sealed class CardinalitySketch : IGroupSketch<CardinalitySketch>
             default:
                 throw new VortexFormatException($"A distinct sketch of form {bytes[0]}.");
         }
-    }
-
-    /// <summary>Takes the sketch back to no value, its array of hashes kept for the next.</summary>
-    internal void Clear()
-    {
-        _hashes ??= [];
-        _exact = 0;
-        _table = null;
-        _set = 0;
-        _dense = null;
-        _held = (long)_hashes.Length * sizeof(ulong);
     }
 
     /// <summary>Every register's rank into <paramref name="ranks"/>, of <see cref="Registers"/> bytes, the empty ones zero.</summary>

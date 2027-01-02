@@ -2379,11 +2379,12 @@ internal sealed class IndexWriter : IDisposable
             }
         }
 
+        CountsAccount entries = new CountsAccount(_account);
         for (int field = 0; _isTabular && field < _fieldCount; field++)
         {
             if (SheetOf(field) is { } sheet)
             {
-                _builders[field].Add(new ColumnCountsBuilder(sheet, plan, field, _account));
+                _builders[field].Add(new ColumnCountsBuilder(sheet, plan, field, _account) { Entries = entries });
             }
         }
     }
@@ -2515,7 +2516,10 @@ internal sealed class IndexWriter : IDisposable
     }
 
     /// <summary>What a batch's counts read beside their columns, for a file that keeps counts: new, to be held by the batch's writer; null otherwise.</summary>
-    internal CountedRows? NewCountedRows() => _counts is null ? null : new CountedRows();
+    internal CountedRows? NewCountedRows() => _counts is null ? null : new CountedRows(_account);
+
+    /// <summary>What the counted rows of a batch of <paramref name="rows"/> rows take (<see cref="CountsPlan.BytesOf"/>); 0 for a file that keeps no counts.</summary>
+    internal long CountedRowsBytes(int rows) => _counts?.BytesOf(rows) ?? 0;
 
     /// <summary>Whether the file keeps counts, whose batches read counted rows (<see cref="NewCountedRows"/>).</summary>
     internal bool KeepsCounts => _counts is not null;
@@ -2562,6 +2566,84 @@ internal sealed class IndexWriter : IDisposable
                 counts.Attach(rows);
             }
         }
+    }
+
+    /// <summary>
+    /// The share of the data the counts of an object's columns take at most, and their sketches as much: a quarter each. The lightest
+    /// are kept first, which are those of the fewest values.
+    /// </summary>
+    private const int CountsShare = 4;
+
+    /// <summary>The bytes the counts of an object may take whatever its data, and their sketches as much.</summary>
+    private const long LeastCounts = 1L << 20;
+
+    /// <summary>
+    /// Leaves out of an object of <paramref name="dataBytes"/> bytes of data the counts, and the sketches, of the columns whose own
+    /// would pass their share of it (<see cref="CountsShare"/>), once every row is in: a question of those reads the rows.
+    /// </summary>
+    /// <remarks>
+    /// Each value of each column of few values has a sketch of each number: 800,000 rows of 20 texts of a thousand values and 40
+    /// numbers, 77 MB of data, were written with 437 MB of them.
+    /// </remarks>
+    internal void FitCounts(long dataBytes)
+    {
+        if (_counts is not { } plan)
+        {
+            return;
+        }
+
+        plan.SettleWide(end: true);
+        List<(long Weight, int Field, ColumnCountsBuilder Counts)> counted = [];
+        List<(long Weight, int Field, ColumnCountsBuilder Counts)> sketched = [];
+        for (int field = 0; field < _fieldCount; field++)
+        {
+            if (CountsOf(field) is { } counts)
+            {
+                (long own, long sketches) = counts.Weigh();
+                counted.Add((own, field, counts));
+                sketched.Add((sketches, field, counts));
+            }
+        }
+
+        long most = Math.Max(LeastCounts, dataBytes / CountsShare);
+        Fit(sketched, most, keepsCounts: true);
+        Fit(counted, most, keepsCounts: false);
+
+        static void Fit(List<(long Weight, int Field, ColumnCountsBuilder Counts)> columns, long most, bool keepsCounts)
+        {
+            columns.Sort(static (a, b) => a.Weight != b.Weight ? a.Weight.CompareTo(b.Weight) : a.Field.CompareTo(b.Field));
+            long taken = 0;
+            foreach ((long weight, _, ColumnCountsBuilder counts) in columns)
+            {
+                taken += weight;
+                if (taken > most)
+                {
+                    counts.Leave(keepsCounts);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Lets go of the counts of the column whose own hold the most, for a writer that has no room left: a question of it reads the
+    /// rows. False when none holds any. Between two batches.
+    /// </summary>
+    internal bool LetCountsGo()
+    {
+        ColumnCountsBuilder? most = null;
+        foreach (List<IndexBuilder> builders in _builders)
+        {
+            foreach (IndexBuilder builder in builders)
+            {
+                if (builder is ColumnCountsBuilder { HeldBytes: > 0 } counts && counts.HeldBytes > (most?.HeldBytes ?? 0))
+                {
+                    most = counts;
+                }
+            }
+        }
+
+        most?.Leave(counts: false);
+        return most is not null;
     }
 
     /// <summary>

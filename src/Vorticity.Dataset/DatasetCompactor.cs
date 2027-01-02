@@ -11,6 +11,7 @@ using Vorticity.Arrays;
 using Vorticity.Execution;
 using Vorticity.Indexes;
 using Vorticity.Layouts;
+using Vorticity.Paging;
 using Vorticity.RowEncoding;
 using Vorticity.Scanning;
 using Vorticity.Types;
@@ -60,26 +61,10 @@ public sealed record CompactionResult
 
     /// <summary>
     /// The most bytes its blocks held at once, its inputs' and its writer's, under the session's jobs' budget
-    /// (<see cref="VortexSessionOptions.JobMemoryBudget"/>), which they never pass: the ranges of a consolidation side by side
+    /// (<see cref="VortexSessionOptions.JobMemoryBudget"/>): the ranges of a consolidation side by side
     /// together; none for a job that moved its objects whole.
     /// </summary>
     public long MemoryReserved { get; init; }
-
-    /// <summary>Of <see cref="MemoryReserved"/>, the most its inputs' blocks held, and its writer's, each at its own moment.</summary>
-    internal (long Inputs, long Writer) MemoryReservedBy { get; init; }
-
-    /// <summary>
-    /// What the inputs a merge of the job holds open at once were counted to hold together at most
-    /// (<see cref="DatasetCompactor.Peak"/>), at the rows of the batches it read them in; 0 for a job that merged nothing.
-    /// </summary>
-    internal long InputsPlanned { get; init; }
-
-    /// <summary>
-    /// Each scan of an input the job's merges opened: the window it was counted at (<see cref="DatasetCompactor.Window"/>),
-    /// of which what the object holds open, and what its account held at most. What tells a window that counts too little,
-    /// or far too much.
-    /// </summary>
-    internal IReadOnlyList<(long Window, long Open, long Held)> InputWindows { get; init; } = [];
 
     /// <summary>
     /// The times the job began its objects again under a doubled bound, an object having passed its inputs' bytes times the
@@ -116,7 +101,7 @@ public sealed record CompactionResult
     /// </summary>
     internal bool StoppedShort { get; init; }
 
-    /// <summary>What ended its merge short of room, the reservation not granted or the refusal of a block no reserve covers, which names what asked for it; null for a job that ran to its end.</summary>
+    /// <summary>What ended its merge short of room, as the refusal says it; null for a job that ran to its end.</summary>
     internal string? StoppedBy { get; init; }
 
     /// <summary>
@@ -125,31 +110,6 @@ public sealed record CompactionResult
     /// the object sealed; or not, and why, the object dropped. Null for a job that ran to its end.
     /// </summary>
     internal string? StoppedHow { get; init; }
-
-    /// <summary>
-    /// The times an arena of its writers gave back the blocks it keeps from one use to the next, the job not holding what
-    /// its writer held then (<see cref="JobMemory.HoldsWriter"/>); 0 for a job whose writer stayed within its share.
-    /// </summary>
-    internal long WriterArenasGivenBack { get; init; }
-
-    /// <summary>
-    /// The blocks the pool kept that the process's work took while the job ran and the process's limit left its work no
-    /// room for them, and those of them taken past the sixteenth a block may count past
-    /// (<see cref="JobMemory.PoolBlocksPastRoom"/>): refused, when a block the heap held already was asked as new memory.
-    /// </summary>
-    internal (long PastRoom, long PastMargin) PoolBlocksPastRoom { get; init; }
-
-    /// <summary>
-    /// What its writer was counted to hold, which its inputs left it as they reserved (<see cref="JobMemory.WriterPrice"/>):
-    /// what its blocks held may pass the jobs' budget by what its writer held past it, and by no more.
-    /// </summary>
-    internal long WriterCounted { get; init; }
-
-    /// <summary>
-    /// What its parts' reserves did (<see cref="MemoryReserve"/>): the reservations not granted at once, work not started
-    /// ahead among them, the times one had the job give back what it had started ahead, and the bytes reserved.
-    /// </summary>
-    internal (long HeldBack, long MadeRoom, long Raised) Reserves { get; init; }
 
     /// <summary>
     /// The calls its rows reached the writers of its objects in: a block's map each, a run of a block or more cut in maps too,
@@ -227,12 +187,6 @@ public sealed record CompactionResult
     /// (<see cref="Scanning.DecodeAhead"/>): the input it drains decoded on several lanes.
     /// </summary>
     internal long InputWindowsAhead { get; init; }
-
-    /// <summary>
-    /// The units its flows did not start ahead for want of room in its memory (<see cref="JobMemory.HeldBack"/>): windows its
-    /// inputs did not decode ahead, slices its merge did not merge ahead, blocks its writers did not send through at once.
-    /// </summary>
-    internal (int Reads, int Slices, int Flights) AdvancesHeldBack { get; init; }
 
     /// <summary>The inputs its first pass counted from their path directories alone, reading none of their rows (<see cref="Indexes.VariantDirectory.ValueBytes"/>).</summary>
     internal int InputsToldByDirectories { get; init; }
@@ -333,32 +287,16 @@ internal static partial class DatasetCompactor
     /// own memory (<see cref="JobMemory"/>). A merge short of room it cannot go on without ends at the key it reached and
     /// the job commits what it merged, a piece of itself. One that may commit nothing of what it took, an object of a
     /// level past 0 taken in part, or nothing taken yet, ends as <see cref="JobStopped"/> once its objects are gone and its
-    /// blocks given back: the handle keeps what each of its inputs held open as its file said it (<see cref="KeepOpen"/>),
-    /// and its next plan counts them at that.
+    /// blocks given back: the handle keeps what the input that found no room needed (<see cref="KeepOpen"/>), and its next
+    /// plan counts it at that.
     /// </summary>
     private static async ValueTask<JobRun> RewriteAsync(
         VortexDataset dataset, CompactionJob job, JobCommits? commits, bool past, CancellationToken cancellationToken)
     {
-        // What the job holds at least, reserved before it reads anything, while it holds nothing: when another job, a table's
-        // of the same process, holds the memory, it waits for it, and runs at its width, where a block refused at its start
-        // gave it up and the next plan narrowed it. Nothing reserved when nothing under the jobs' budget holds what would
-        // make room: the job starts all the same, and its inputs reserve as they read.
-        QueryMemoryBudget jobs = QueryMemoryBudget.JobsOf(dataset.Session);
-        MemoryGrant? grant = await jobs.ReserveAsync(Math.Min(LeastBytes(dataset, job), JobBudget(dataset)), cancellationToken).ConfigureAwait(false);
-        JobMemory memory;
-        try
-        {
-            memory = new JobMemory(dataset, grant, past);
-        }
-        catch
-        {
-            grant?.Release();
-            throw;
-        }
+        JobMemory memory = new JobMemory(dataset, past);
 
-        // The job's own flow computes, its merge first: it holds a lane of the session's for as long as it runs, taken once
-        // its memory is, so that a job waiting for memory holds no lane. It gives it back while it waits, for the store or
-        // for what it started, and to the questions that wait for one between two runs of its merge. What it starts beside it
+        // The job's own flow computes, its merge first: it holds a lane of the session's for as long as it runs. It gives it
+        // back while it waits, for memory, for the store or for what it started, and to the questions that wait for one between two runs of its merge. What it starts beside it
         // takes a lane free now or runs on this one.
         Execution.LaneBudget lanes = dataset.Session.Lanes;
         Execution.HeldLane lane;
@@ -377,25 +315,16 @@ internal static partial class DatasetCompactor
         {
             return new JobRun(await RewriteUnderAsync(dataset, job, memory, commits, cancellationToken).ConfigureAwait(false), null);
         }
-        catch (Exception failure) when (failure is ReserveExhaustedException or VortexMemoryException && !cancellationToken.IsCancellationRequested)
+        catch (VortexMemoryException failure) when (!cancellationToken.IsCancellationRequested)
         {
-            // Ended short of room with nothing it may commit, a reservation not granted or a block no reserve covers
-            // refused, in its merge or in a pass before it: what its inputs held open, read in their files as it went, is
-            // what the next plan counts them at. The refusal crossed the merge as an exception; the job ends as an outcome.
-            ReserveExhaustedException? stop = failure as ReserveExhaustedException;
-            bool learned = KeepOpen(dataset, memory, stop);
-            (long heldBack, long madeRoom, _) = memory.Reserves;
-
-            // A refusal says itself what its budget, the process and the process's pool held then.
-            string refusal = (stop?.InnerException ?? failure).Message;
-            (long pastRoom, long pastMargin) = memory.PoolBlocksPastRoom;
-            return new JobRun(null, new JobStopped(job, memory.Peak, memory.Jobs.CeilingBytes, failure)
+            // Ended short of room with nothing it may commit, in its merge or in a pass before it: what the input that found
+            // no room needed is what the next plan counts it at. The refusal crossed the merge as an exception; the job ends
+            // as an outcome.
+            return new JobRun(null, new JobStopped(job, memory.Peak, memory.Work.Limit, failure)
             {
-                Learned = learned,
+                Learned = KeepOpen(dataset, memory),
                 Past = past,
-                Reason = string.Create(
-                    System.Globalization.CultureInfo.InvariantCulture,
-                    $"{(stop is { InnerException: null } ? $"a reservation of {stop.Bytes >> 10} KiB not granted" : $"a block no reservation covers refused [{refusal}]")}, inputs {memory.InputsPeak >> 20} MiB, writer {memory.WriterPeak >> 20} MiB, {heldBack} reservations held back, room made {madeRoom} times, {pastRoom} blocks of the pool taken past the process's room and {pastMargin} past its margin{(memory.Slices?.Invoke() is { } slices ? ", " + slices : "")}"),
+                Reason = memory.Slices?.Invoke() is { } slices ? $"{failure.Message} At {slices}." : failure.Message,
             });
         }
         finally
@@ -406,43 +335,20 @@ internal static partial class DatasetCompactor
     }
 
     /// <summary>
-    /// Each scan of an input the job's merges opened, for its result: the window it was counted at, of which what its
-    /// object holds open, and what its account held at most (<see cref="CompactionResult.InputWindows"/>).
+    /// Keeps, for each input whose scan found no room for its next batch, what it holds open when that is more than the handle
+    /// counted it at (<see cref="OpenBytes"/>): what the batch needed in all, less the batches its window counts. The next
+    /// plan counts the object at that (<see cref="VortexDataset.MeasuredOpenBytes"/>), which chooses a job that holds: an
+    /// object whose entry says nothing, written before entries said what a reader holds, is counted at what it needed once a
+    /// job read it.
     /// </summary>
-    private static (long Window, long Open, long Held)[] WindowsOf(VortexDataset dataset, DatasetSchema schema, JobMemory memory)
-    {
-        (ObjectEntry Entry, long Peak, int BatchRows, MemoryReserve? Reserve)[] opened = memory.OpenedInputs();
-        (long, long, long)[] windows = new (long, long, long)[opened.Length];
-        for (int i = 0; i < windows.Length; i++)
-        {
-            (ObjectEntry entry, long peak, int rows, _) = opened[i];
-            windows[i] = (Window(dataset, schema, entry, Math.Max(rows, 1)), OpenBytes(dataset, schema, entry), peak);
-        }
-
-        return windows;
-    }
-
-    /// <summary>
-    /// Keeps, for each input a job opened, what its scan held open when that is more than the handle counted it at
-    /// (<see cref="OpenBytes"/>): what it reserved as it read it in the object's file and took, its account's peak, less
-    /// the batches its window counts; and, for the input whose reservation ended the job short of room,
-    /// <paramref name="stop"/>'s, what it asked for past what it held. The next plan counts the object at that
-    /// (<see cref="VortexDataset.MeasuredOpenBytes"/>), which chooses a job that holds: an object whose entry says nothing,
-    /// written before entries said what a reader holds, is counted at what its file says once a job read it.
-    /// </summary>
-    /// <returns>Whether an input held more than it was counted at.</returns>
-    private static bool KeepOpen(VortexDataset dataset, JobMemory memory, ReserveExhaustedException? stop)
+    /// <returns>Whether an input needed more than it was counted at.</returns>
+    private static bool KeepOpen(VortexDataset dataset, JobMemory memory)
     {
         DatasetSchema schema = dataset.Snapshot.Schema;
         bool learned = false;
-        foreach ((ObjectEntry entry, long peak, int rows, MemoryReserve? reserve) in memory.OpenedInputs())
+        foreach ((ObjectEntry entry, long needed, int rows) in memory.LackedRoom())
         {
-            long open = peak - (BatchesHeld * Math.Min(entry.PhysicalRows, Math.Max(rows, 1)) * DecodedRowBytes(dataset, entry));
-            if (stop is not null && reserve is not null && ReferenceEquals(stop.Reserve, reserve))
-            {
-                open = Math.Max(open, peak + stop.Bytes);
-            }
-
+            long open = needed - (BatchesHeld * Math.Min(entry.PhysicalRows, Math.Max(rows, 1)) * DecodedRowBytes(dataset, entry));
             if (open > OpenBytes(dataset, schema, entry))
             {
                 dataset.LearnOpenBytes(entry.Key, open);
@@ -541,7 +447,7 @@ internal static partial class DatasetCompactor
         using PartitionPostings? postings = merge && indexed && job.Trigger == CompactionTrigger.Consolidation
             ? new PartitionPostings(
                 schema.Identifiers, dataset.UnitBlocksOf(schema.DType, schema.Identifiers), ColumnNames(schema), dataset.Store is SealedObjectStore { Seals: true },
-                QueryMemoryBudget.JobsOf(dataset.Session))
+                memory.Work)
             : null;
 
         // Each object it streams is announced to the store as at most what the job reads, times what a job
@@ -552,9 +458,7 @@ internal static partial class DatasetCompactor
         {
             FirstBytesPerRow = (double)ran.Bytes / Math.Max(ran.Rows, 1),
             RowsByValue = merge ? RowsByValueOf(schema.Cut, ran) : null,
-            Room = memory.WriterRoom,
-            Budget = memory.Writer,
-            Reserve = memory.WriterReserve,
+            Memory = memory.Writer,
             Keys = indexed ? schema.Tree : null,
             Prefix = Math.Min(schema.Layout?.Layout.Prefix ?? 0, schema.Layout?.Components.Count ?? 0),
             Skip = schema.Partitioned ? 1 : 0,
@@ -579,7 +483,6 @@ internal static partial class DatasetCompactor
         int boundRestarts = 0;
         int batchRows = 0;
         long writer = WriterCost(dataset, schema, job, shreddings);
-        memory.WriterPrice = writer;
         Handed? handed = null;
         bool stopped = false;
 
@@ -593,8 +496,8 @@ internal static partial class DatasetCompactor
         Activity? writing = DatasetTelemetry.StartCompactionPass("write");
         try
         {
-            // A job's inputs reserve what they hold as they read it (JobMemory), and its merge ends at a key when a reservation
-            // it cannot go on without is not granted. Its inputs' batches are sized here to what the budget leaves once its
+            // A job's inputs take their memory as they read, and its merge ends at a key when there will never be room for a
+            // batch it cannot go on without (JobMemory). Its inputs' batches are sized here to what the budget leaves once its
             // writer and its open inputs are counted: a choice of rows that has every chance to hold, not what keeps it.
             // A merge of slices' worth is cut in slices of the key, merged side by side on lanes free and taken in order into
             // one stream (SlicedMerge): its batches priced for the slices ahead it may merge, whatever the degree. A piece of
@@ -619,7 +522,6 @@ internal static partial class DatasetCompactor
             (long least, _) = Peak(dataset, schema, ran.Inputs, merge, LeastBatchRows);
             int merges = slices is null ? 1 : (int)Math.Clamp(share / Math.Max(least, 1), 1, 1 + SlicesAheadPriced);
             batchRows = InputBatchRows(dataset, schema, ran, merge, merges, share);
-            memory.InputsPlanned = Peak(dataset, schema, ran.Inputs, merge, batchRows).Bytes;
 
             // A merge of a tiered dataset that ends short of room commits what it took of each input, a piece of itself
             // (StoppedAt): its flow counts what it hands its outputs of each. A leveled exit, whose commit moves its
@@ -632,9 +534,7 @@ internal static partial class DatasetCompactor
                     0, ObjectBound.Of(ran.Bytes, doublings, dataset.Options.BoundOutPerIn), endsBySize: false)
                 {
                     Arrival = Latest(ran),
-                    Budget = memory.Writer,
-                    Reserve = memory.WriterReserve,
-                    Room = memory.WriterRoom,
+                    Memory = memory.Writer,
                 };
                 ObjectStream outputs = OutputsOf(ran, doublings);
                 try
@@ -650,7 +550,7 @@ internal static partial class DatasetCompactor
                     rows = merge
                         ? await MergeAsync(
                             dataset, schema, ran, outputs, late, lateOutputs, batchRows, meter, memory, cancellationToken,
-                            slices is null ? piece?.Ranges : null, 0, piece?.Emitted, writer, slices, sliceCount, handed).ConfigureAwait(false)
+                            slices is null ? piece?.Ranges : null, 0, piece?.Emitted, slices, sliceCount, handed).ConfigureAwait(false)
                         : await ConcatenateAsync(dataset, schema, ran, outputs, memory, cancellationToken).ConfigureAwait(false);
                     if (handed is { Stop: { } stop })
                     {
@@ -659,7 +559,7 @@ internal static partial class DatasetCompactor
                         // objects hold, each ended where its key did. What it took of an object of a level past 0 in
                         // part, or nothing it may commit, leaves the job nothing to commit: its objects go, and the
                         // handle's next plan counts its inputs at what their files said as they were read.
-                        long[]? took = handed.Clean && Commits(ran, handed.Rows) ? handed.Rows : null;
+                        long[]? took = handed.Clean && Commits(ran, handed.Rows, outputs.Written.Count + 1) ? handed.Rows : null;
                         if (took is not null)
                         {
                             await outputs.FinishAsync(cancellationToken).ConfigureAwait(false);
@@ -667,7 +567,7 @@ internal static partial class DatasetCompactor
                         else
                         {
                             await outputs.AbandonAsync().ConfigureAwait(false);
-                            took = Commits(ran, handed.AtRoll) ? handed.AtRoll : null;
+                            took = Commits(ran, handed.AtRoll, outputs.Written.Count) ? handed.AtRoll : null;
                         }
 
                         if (took is null)
@@ -760,15 +660,14 @@ internal static partial class DatasetCompactor
         }
 
         // What the job read of its inputs as it went, which the handle's next plan counts them at: what a decoded row
-        // weighs, the bytes a second it reads and writes, and, for a job ended short of room, what each object it opened
-        // held open, those it leaves in the dataset with a part of their rows taken. A job that ran to its end keeps none:
-        // what an input the merge drained held at most counts the batches it decoded ahead, which a plan must not.
+        // weighs, the bytes a second it reads and writes, and, for a job ended short of room, what the object that found none
+        // needed.
         long reserved = memory.Peak;
         dataset.LearnDecodedRowBytes(meter.BytesPerRow);
         dataset.LearnJobRate(ran.Bytes, dataset.Options.TimeProvider.GetUtcNow() - started);
-        if (handed?.Stop is { } shortOf)
+        if (handed?.Stop is not null)
         {
-            KeepOpen(dataset, memory, shortOf);
+            KeepOpen(dataset, memory);
         }
 
         // A piece takes out the objects of level 1 it read and those of level 0 it emptied, and puts back at level 0 those it
@@ -1022,9 +921,6 @@ internal static partial class DatasetCompactor
             BytesIn = ran.Bytes,
             BytesOut = bytesOut,
             MemoryReserved = reserved,
-            MemoryReservedBy = (memory.InputsPeak, memory.WriterPeak),
-            InputsPlanned = memory.InputsPlanned,
-            InputWindows = WindowsOf(dataset, schema, memory),
             BoundRestarts = boundRestarts,
             RangesAtOnce = atOnce,
             ScratchBytes = scratch,
@@ -1033,10 +929,6 @@ internal static partial class DatasetCompactor
             StoppedShort = stopped,
             StoppedBy = handed?.Stop?.Message,
             StoppedHow = handed?.Stop is null ? null : handed.Why,
-            WriterArenasGivenBack = memory.ArenasGivenBack,
-            PoolBlocksPastRoom = memory.PoolBlocksPastRoom,
-            WriterCounted = memory.WriterPrice,
-            Reserves = memory.Reserves,
             WriterBatches = batches,
             WriterBatchesAcross = across,
             WriterBatchesFlown = flown,
@@ -1055,7 +947,6 @@ internal static partial class DatasetCompactor
             MergeSlices = slicesCut,
             MergeSlicesAhead = slicesAhead,
             InputWindowsAhead = windowsAhead,
-            AdvancesHeldBack = memory.HeldBack,
             InputsToldByDirectories = memory.InputsToldByDirectories,
             CensusParts = memory.CensusParts,
         };
@@ -1331,7 +1222,7 @@ internal static partial class DatasetCompactor
             }
 
             // Reset in the finally below whatever happens: the job's inputs' account.
-            CanonicalArena arena = new CanonicalArena(64, memory.InputsAccount);
+            CanonicalArena arena = new CanonicalArena(64, memory.MergeAccount);
             try
             {
                 DType type = schema.DType.GetField(field);
@@ -1429,10 +1320,10 @@ internal static partial class DatasetCompactor
     /// </summary>
     private static IAsyncEnumerable<RecordBatch> RowsOfAsync(
         ObjectLease lease, ObjectEntry entry, DatasetSchema schema, CancellationToken cancellationToken, int[]? fields = null, RowRange? rows = null,
-        int batchRows = 0, Buffers.MemoryAccount? account = null, int prefetch = 0, Scanning.BatchHandover? handover = null,
+        int batchRows = 0, Work? work = null, int prefetch = 0, Scanning.BatchHandover? handover = null,
         (string Column, VariantTake Take)[]? takes = null)
     {
-        // A job's input reads and decodes under the job's inputs' account (JobMemory), which never passes the jobs' budget.
+        // A job's input reads and decodes in the job's work (JobMemory).
         // Its batches hold its rows at most: an input of 1 924 rows in a merge of batches of 16 384 held 566 KB, a batch's
         // worth of each column, where its job priced it at its rows.
         batchRows = batchRows > 0 ? (int)Math.Clamp(rows?.Length ?? entry.PhysicalRows, 1, batchRows) : batchRows;
@@ -1443,7 +1334,7 @@ internal static partial class DatasetCompactor
         // asks ahead decode on lanes free now beside it, and on its own flow when none is.
         ObjectColumns? columns = schema.ColumnsOf(file.DType, entry.Key);
         ObjectReadPlan? read = columns?.Read(null, projection);
-        ScanBuilder scan = Ranged(Batched(file.ScanBuilder().WithAccount(account).WithPrefetch(prefetch).WithConsumerLane(), batchRows), rows);
+        ScanBuilder scan = Ranged(Batched(file.ScanBuilder().WithWork(work).WithPrefetch(prefetch).WithConsumerLane(), batchRows), rows);
         if (read is { } plan)
         {
             scan.ProjectMask(plan.Shape.Source).WithEncodings(false, false);
@@ -1614,7 +1505,7 @@ internal static partial class DatasetCompactor
             ObjectLease lease = await memory.RentAsync(input.Entry, cancellationToken).ConfigureAwait(false);
             await using (lease.ConfigureAwait(false))
             {
-                await foreach (RecordBatch batch in RowsOfAsync(lease, input.Entry, schema, cancellationToken, account: memory.InputsAccount)
+                await foreach (RecordBatch batch in RowsOfAsync(lease, input.Entry, schema, cancellationToken, work: memory.Work)
                     .WithCancellation(cancellationToken).ConfigureAwait(false))
                 {
                     await Execution.HeldLane.GiveWayAsync(cancellationToken).ConfigureAwait(false);
@@ -1646,7 +1537,6 @@ internal static partial class DatasetCompactor
         KeyRanges? ranges = null,
         int range = 0,
         long[]? emitted = null,
-        long writer = 0,
         KeyRanges? slices = null,
         int sliceCount = 0,
         Handed? handed = null)
@@ -1666,51 +1556,29 @@ internal static partial class DatasetCompactor
         Writing.RunLedger ledger = new Writing.RunLedger { Takes = takes is null ? null : [.. takes.Select(static held => held.Take)] };
         List<KeyOrderedMerge> made = [];
 
-        // What the inputs a merge of the job holds open at once were counted to hold, at these batches: what a slice is
-        // admitted at, and what the work ahead leaves the inputs still to open.
+        // What the inputs a merge of the job holds open at once were counted to hold, at these batches: the room there is to
+        // be for a slice to start ahead.
         long planned = Peak(dataset, schema, job.Inputs, merged: true, batchRows).Bytes;
 
-        // The windows the inputs the merge reads decode ahead past their own, on the session's lanes but the merge's: a
-        // window is admitted while the inputs' share holds it past what the inputs still to open may take, and what the
-        // jobs' budget leaves the job, less it, still holds what the writer was priced at past what it holds now
-        // (JobMemory.AdmitsRead). The batches stay those of the inputs' splits, so the bytes written are the same.
+        // The windows the inputs the merge reads decode ahead past their own, on the session's lanes but the merge's, while
+        // there is room for them. The batches stay those of the inputs' splits, so the bytes written are the same.
         int lanes = dataset.Session.Lanes.Lanes - 1;
-        memory.WriterPrice = Math.Max(memory.WriterPrice, writer);
-        Scanning.DecodeAhead? ahead = lanes <= 0 ? null : new Scanning.DecodeAhead(lanes, memory.AdmitsRead);
+        Scanning.DecodeAhead? ahead = lanes <= 0 ? null : new Scanning.DecodeAhead(lanes, memory.HasRoomFor);
         SlicedMerge? sliced = null;
-        KeyOrderedMerge MergeOf(int slice, Action<KeyOrderedMerge.Window>? retiring, Buffers.MemoryAccount? account)
+        KeyOrderedMerge MergeOf(int slice, Action<KeyOrderedMerge.Window>? retiring)
         {
             // A slice counts what it takes of each input apart, slices merging at once (KeyOrderedMerge.Emitted).
             long[]? counts = sliceEmitted is null ? emitted : sliceEmitted[slice] = new long[emitted!.Length];
 
-            // The merge the job's flow drives, the only one or the slice taken in its turn, has the writers let go of the
-            // inputs it is done with before it opens one that would not hold beside them: what it holds with that input
-            // passes what its inputs open at once were counted to hold. A slice merged ahead does not drive the writers.
-            Buffers.CountedAccount? counted = account as Buffers.CountedAccount;
-            async ValueTask LetGoAsync(ObjectEntry next)
-            {
-                if ((counted?.Held ?? memory.Inputs.ReservedBytes) + Window(dataset, schema, next, batchRows) <= planned)
-                {
-                    return;
-                }
-
-                await outputs.LetGoOfInputsAsync(cancellationToken).ConfigureAwait(false);
-                if (lateOutputs is not null)
-                {
-                    await lateOutputs.LetGoOfInputsAsync(cancellationToken).ConfigureAwait(false);
-                }
-            }
-
-            // What an input of the merge asks when its reserve does not hold what it cannot go on without: the job gives back
-            // what it started ahead. The merge the job's flow drives asks it there; a slice merged ahead asks through its
+            // What an input of the merge asks when it lacks room for what it cannot go on without: the job gives back what it
+            // started ahead. The merge the job's flow drives asks it there; a slice merged ahead asks through its
             // runs, and is answered once the flow takes it and comes to them (SlicedMerge.AskRoomAsync).
             Func<int, ValueTask<bool>> makeRoom = retiring is null
                 ? memory.MakeRoomAsync
                 : level => sliced!.AskRoomAsync(slice, level);
             KeyOrderedMerge one = InputsMerged(
                 dataset, schema, job, batchRows, cancellationToken, ranges: slices ?? ranges, range: slices is null ? range : slice, meter: meter,
-                memory: memory, emitted: counts, ledger: ledger, retiring: retiring, ahead: ahead, account: account, takes: takes,
-                letGo: retiring is null ? LetGoAsync : null, makeRoom: makeRoom);
+                memory: memory, emitted: counts, ledger: ledger, retiring: retiring, ahead: ahead, takes: takes, makeRoom: makeRoom);
             lock (made)
             {
                 made.Add(one);
@@ -1719,18 +1587,15 @@ internal static partial class DatasetCompactor
             return one;
         }
 
-        // A slice merges ahead on a lane of its own while the room left holds its inputs open at once at their windows, or
-        // what the slice taken held at its first run when more, past what the writer may take (JobMemory.AdmitsMerge);
-        // otherwise the job's flow merges it in its turn, the same runs.
+        // A slice merges ahead on a lane of its own while there is room for its inputs open at once at their windows; otherwise
+        // the job's flow merges it in its turn, the same runs.
         sliced = slices is null
             ? null
             : new SlicedMerge(sliceCount, MergeOf, ledger, dataset.Session.Lanes, cancellationToken)
             {
                 MostAhead = SlicesAheadPriced,
-                Price = planned,
-                SliceInputs = slices.MostInputs,
-                Inputs = memory.InputsAccount,
-                Admits = memory.AdmitsMerge,
+                HasRoom = () => memory.HasRoomFor(planned),
+                IsShort = () => memory.IsShort,
                 MakeRoom = memory.MakeRoomAsync,
                 OwnRuns = async () =>
                 {
@@ -1741,10 +1606,10 @@ internal static partial class DatasetCompactor
                     }
                 },
             };
-        IMergedRuns merge = sliced is null ? MergeOf(0, null, null) : sliced;
+        IMergedRuns merge = sliced is null ? MergeOf(0, null) : sliced;
         memory.Slices = sliced is null ? null : sliced.Report;
 
-        // What the job gives back when a reservation it cannot go on without is not granted, a level at a time, its
+        // What the job gives back when an input lacks room for what it cannot go on without, a level at a time, its
         // writers' part then the merge's own: at 0, the writers copy the runs they keep of the inputs and the merge lets
         // go of the windows and the inputs done; at 1, the blocks in flight on the writers' lines land; at 2, the slices
         // merged ahead are given up and the batches decoded ahead given back; at 3, the writers end their group of rows,
@@ -1793,8 +1658,6 @@ internal static partial class DatasetCompactor
         // the slices merged ahead and the batches decoded ahead.
         memory.GiveBackAhead = () => merge.GiveBackAsync(2);
 
-        // What the work started ahead holds, which the inputs still to open are not counted to have taken yet.
-        memory.AheadHeld = () => (ahead?.Bytes ?? 0) + (sliced?.AheadHeld ?? 0);
         ValueCut? values = schema.Cut;
         long rows = 0;
         outputs.Ledger = ledger;
@@ -1818,7 +1681,7 @@ internal static partial class DatasetCompactor
                         await lateOutputs.LetGoOfInputsAsync(cancellationToken).ConfigureAwait(false);
                     }
                 }
-                catch (ReserveExhaustedException stop) when (handed is not null)
+                catch (VortexMemoryException stop) when (handed is not null && !cancellationToken.IsCancellationRequested)
                 {
                     // Short of room it cannot go on without, everything started ahead given back: the merge ends at the
                     // key it reached, every run it gave handed to the writers. Whether the object being written ends on a
@@ -1826,7 +1689,7 @@ internal static partial class DatasetCompactor
                     // whose next batch found no room, read in its file once they are gone (NextKeyAsync). The writers
                     // then copy what they keep of the inputs, which go with the merge, and stay whole for the job to
                     // seal or drop the object.
-                    StopVerdict verdict = outputs.HoldsRows ? merge.Stopped(stop, outputs.EndsBelow) : StopVerdict.Whole("no object was being written");
+                    StopVerdict verdict = outputs.HoldsRows ? merge.Stopped(outputs.EndsBelow) : StopVerdict.Whole("no object was being written");
                     handed.Clean = verdict.Clean;
                     handed.Why = verdict.Why;
                     handed.ToRead = verdict.NextOf is null ? null : verdict;
@@ -1837,19 +1700,6 @@ internal static partial class DatasetCompactor
                     {
                         rows += taken;
                     }
-                }
-                catch (VortexMemoryException refused) when (handed is not null && !cancellationToken.IsCancellationRequested)
-                {
-                    // A block no reserve covers was refused, the job's budget full: a merge's keys, a writer's arenas. The
-                    // merge ends there too, but nothing says the object being written is whole: the writers read the
-                    // inputs' batches no more once their rows in flight are through, and the job commits the objects it
-                    // had sealed, each ended where its key did.
-                    await outputs.SettleAsync().ConfigureAwait(false);
-                    handed.Clean = false;
-                    handed.Why = "a block no reservation covers was refused";
-                    handed.ToRead = null;
-                    handed.Stop = new ReserveExhaustedException(refused.ShortOfRoom, refused);
-                    rows = 0;
                 }
                 catch
                 {
@@ -2102,10 +1952,8 @@ internal static partial class DatasetCompactor
     /// merge holds the rows of range <paramref name="range"/> alone: each input its keys meet reads the rows the range
     /// names of it, and leaves out those outside the range. With <paramref name="only"/>, it holds that input's rows alone,
     /// their keys beside them. Each input reads batches of <paramref name="batchRows"/>, which <paramref name="meter"/>
-    /// counts when given, and decodes <see cref="InputPrefetch"/> of them ahead of the merge, under an account of its own
-    /// that counts in <paramref name="account"/>, a slice's, or in the job's inputs' when none is given: what each input
-    /// holds is measured apart (<see cref="JobMemory.OpenInput"/>). <paramref name="letGo"/> is what the merge calls before
-    /// it opens an input beside inputs done whose windows the writers still read (<see cref="KeyOrderedMerge.LetGo"/>).
+    /// counts when given, and decodes <see cref="InputPrefetch"/> of them ahead of the merge. <paramref name="makeRoom"/> is
+    /// what an input that lacks room for its next batch asks of the job (<see cref="KeyOrderedMerge.MakeRoom"/>).
     /// </remarks>
     private static KeyOrderedMerge InputsMerged(
         VortexDataset dataset,
@@ -2123,12 +1971,9 @@ internal static partial class DatasetCompactor
         Writing.RunLedger? ledger = null,
         Action<KeyOrderedMerge.Window>? retiring = null,
         Scanning.DecodeAhead? ahead = null,
-        Buffers.MemoryAccount? account = null,
         (string Column, VariantTake Take)[]? takes = null,
-        Func<ObjectEntry, ValueTask>? letGo = null,
         Func<int, ValueTask<bool>>? makeRoom = null)
     {
-        account ??= memory?.InputsAccount;
         List<(ReadOnlyMemory<byte> Key, MergeObject Object)> inputs = new(job.Inputs.Count);
         Dictionary<string, RowRange>? rows = ranges is null ? null : new Dictionary<string, RowRange>(StringComparer.Ordinal);
         for (int i = 0; i < job.Inputs.Count; i++)
@@ -2163,32 +2008,24 @@ internal static partial class DatasetCompactor
             // another's put its rows first or not depending on where its batch ended, and the batches' rows follow what the
             // job measured, so the same rows compacted twice wrote objects whose rows of one key came in another order.
             rankedTies: true,
-            // An input's batches, of the rows the job counted from its inputs' entries, under an account of the input's own.
-            // Under a ledger, its scan hands its batches over, their keys encoded by their decode.
+            // An input's batches, of the rows the job counted from its inputs' entries. Under a ledger, its scan hands its
+            // batches over, their keys encoded by their decode.
             (lease, entry, handover) =>
             {
-                // Its scan reserves what it is about to hold before it takes it, a chunk's segments, what a read of the chunk
-                // decodes whole, a batch, when it hands its batches over: a step of such a scan can be run again. A first
-                // pass's scan counts what it holds and reserves nothing.
-                Buffers.MemoryAccount? own = account;
-                if (memory is not null && account is not null)
-                {
-                    (own, MemoryReserve? reserve) = memory.OpenInput(entry, account, batchRows, handover is null ? null : makeRoom);
-                    if (handover is not null)
-                    {
-                        handover.Reserve = reserve;
-                    }
-                }
-
-                // What a batch of its scan is reserved at before one was measured: its rows at what its entry says a row
-                // weighs decoded, its key encoded beside it; nothing for an object whose entry says nothing, whose first
-                // batch takes what the budget holds.
+                // What a window of its scan is taken for ahead before one was measured: its rows at what its entry says a row
+                // weighs decoded, its key encoded beside it; nothing for an object whose entry says nothing.
                 if (handover is not null && batchRows > 0 && entry is { DecodedBytes: > 0, PhysicalRows: > 0 })
                 {
                     handover.WindowBytes = Math.Min(entry.PhysicalRows, batchRows) * (DecodedRowBytes(dataset, entry) + entry.LastKey.Length);
                 }
+
+                if (handover is not null)
+                {
+                    memory?.Opened(entry, handover, batchRows);
+                }
+
                 IAsyncEnumerable<RecordBatch> batches = RowsOfAsync(
-                    lease, entry, schema, cancellationToken, fields, rows?[entry.Key], batchRows, own, InputPrefetch, handover, takes);
+                    lease, entry, schema, cancellationToken, fields, rows?[entry.Key], batchRows, memory?.Work, InputPrefetch, handover, takes);
                 return meter is null ? batches : MeteredAsync(batches, meter, cancellationToken);
             },
             opened: null,
@@ -2196,13 +2033,15 @@ internal static partial class DatasetCompactor
             ranges?.Low(range) ?? default,
             ranges?.High(range) ?? default)
         {
-            Account = account ?? QueryMemoryBudget.JobsOf(dataset.Session).Account,
+            Account = memory?.MergeAccount ?? Buffers.MemoryAccount.Kept,
+            Work = memory?.Work,
+            MakeRoom = makeRoom,
+            GoesPast = memory?.Past ?? false,
             Rent = memory is null ? null : memory.RentAsync,
             Emitted = emitted,
             Ledger = ledger,
             Retiring = retiring,
             Ahead = ledger is null ? null : ahead,
-            LetGo = letGo,
         };
     }
 
@@ -2220,7 +2059,7 @@ internal static partial class DatasetCompactor
         internal long[]? AtRoll { get; private set; }
 
         /// <summary>What ended the merge short of room; null for a merge that ran to its end.</summary>
-        internal ReserveExhaustedException? Stop { get; set; }
+        internal VortexMemoryException? Stop { get; set; }
 
         /// <summary>Whether, ended short of room, the merge's outputs end on a whole key (<see cref="IMergedRuns.Stopped"/>, <see cref="NextKeyAsync"/>).</summary>
         internal bool Clean { get; set; }
@@ -2277,7 +2116,7 @@ internal static partial class DatasetCompactor
             {
                 IAsyncEnumerable<RecordBatch> left = RowsOfAsync(
                     lease, entry, schema, cancellationToken, columns, RowRange.FromLength(row, entry.PhysicalRows - row), LeastBatchRows,
-                    memory.InputsAccount);
+                    memory.Work);
                 await foreach (RecordBatch batch in left.WithCancellation(cancellationToken).ConfigureAwait(false))
                 {
                     if (batch.RowCount == 0)
@@ -2303,13 +2142,32 @@ internal static partial class DatasetCompactor
     /// Whether a job ended short of room may commit what it took of its inputs, <paramref name="took"/> rows of each: it
     /// took rows, some of level 0 when it reads some; each object of a level past 0 whole or not at all, a level's objects
     /// being disjoint by key; and it took part of no input that carries the counts of rows a delete marked, which the marks
-    /// of a part taken would leave behind (<see cref="PieceCommit"/>).
+    /// of a part taken would leave behind (<see cref="PieceCommit"/>). One whose objects stay in level 0 leaves fewer of them
+    /// there: it took more of its inputs whole than the <paramref name="outputs"/> it wrote.
     /// </summary>
-    private static bool Commits(CompactionJob job, long[]? took)
+    /// <remarks>
+    /// A merge of a size class that took the first rows of an input alone had cut it in two, which the next merged back, and the
+    /// next cut again: a consolidation of a table of 600 columns under 64 MiB never ended.
+    /// </remarks>
+    private static bool Commits(CompactionJob job, long[]? took, int outputs)
     {
         if (took is null)
         {
             return false;
+        }
+
+        if (job.ToLevel == 0)
+        {
+            int gone = 0;
+            for (int i = 0; i < job.Inputs.Count; i++)
+            {
+                gone += took[i] == job.Inputs[i].Entry.Rows ? 1 : 0;
+            }
+
+            if (gone <= outputs)
+            {
+                return false;
+            }
         }
 
         long ofLevelZero = 0;
@@ -2399,8 +2257,8 @@ internal static partial class DatasetCompactor
         ValueCount? pending = null;
         Lock gate = new Lock();
 
-        // As many lanes as the room the jobs' budget leaves holds what a lane holds as it counts an input: the input open,
-        // its batch at what the handle's last job measured, and a slice of a wide shredding. Their blocks are the job's.
+        // As many lanes as half the job's memory has the room for, at what a lane holds as it counts an input: the input open,
+        // its batch at what the handle's last job measured, and a slice of a wide shredding.
         int censusRows = CensusRows(dataset, job);
         long perLane = File.VortexReadOptions.DefaultVariantSliceBytes;
         foreach (CompactionInput input in job.Inputs)
@@ -2409,7 +2267,7 @@ internal static partial class DatasetCompactor
         }
 
         int most = Math.Min(dataset.Session.Degree, parts.Count);
-        int admitted = (int)Math.Clamp(memory.Room / perLane, 1, most);
+        int admitted = (int)Math.Clamp(memory.Work.Limit / 2 / perLane, 1, most);
 
         // The job's own lane, and beside it the lanes of the session's that are free now (LaneBudget), as many as the room
         // admits: the job holds the session's degree with its writers' helpers and every other job's, where the census took
@@ -2427,9 +2285,8 @@ internal static partial class DatasetCompactor
                 }
                 catch (VortexMemoryException) when (!token.IsCancellationRequested)
                 {
-                    // Refused a block by the process beside the inputs the other lanes hold: counted again alone once they
-                    // are done, rather than the job failed (raph, 2026-11-16: short of memory, a work waits). The blocks
-                    // the count held went back as it unwound.
+                    // No room beside the inputs the other lanes hold: counted again alone once they are done, rather than the
+                    // job failed. The blocks the count held went back as it unwound.
                     lock (gate)
                     {
                         refused.Add(part);
@@ -2690,7 +2547,7 @@ internal static partial class DatasetCompactor
         private const int Most = 32;
 
         // Kept as memory the registry of kept memory asks back, their blocks given back to the pool as they go: those no job
-        // took since its last turn, and all of them when a reservation needs the room.
+        // took since its last turn, and all of them when the work needs the room.
         private static readonly Vorticity.Buffers.KeptObjects<PathCensus> Kept =
             new Vorticity.Buffers.KeptObjects<PathCensus>("censuses", Most, bytesEach: 0, static census => census.Release());
 
@@ -2788,7 +2645,7 @@ internal static partial class DatasetCompactor
                         // In batches of the rows its lane was priced at (CensusRows): read at the scan's own size, a lane of
                         // log records held a window of their attributes rebuilt, and the census of a tier merge of 23 inputs was
                         // refused at 671 MiB of 672, twice, before a job of 5 ran (2026-11-16).
-                        await foreach (RecordBatch batch in RowsOfAsync(lease, held.Entry, schema, cancellationToken, variants, rows ?? piece?.RowsOf(input, 0), CensusRows(dataset, job), memory.InputsAccount)
+                        await foreach (RecordBatch batch in RowsOfAsync(lease, held.Entry, schema, cancellationToken, variants, rows ?? piece?.RowsOf(input, 0), CensusRows(dataset, job), memory.Work)
                             .WithCancellation(cancellationToken).ConfigureAwait(false))
                         {
                             for (int v = 0; v < variants.Length; v++)
@@ -3569,24 +3426,8 @@ internal static partial class DatasetCompactor
         /// </summary>
         internal PartitionPostings? Postings { get; init; }
 
-        /// <summary>
-        /// The budget each object's writer and sink rent under: the job's writer's (<see cref="JobMemory.Writer"/>), which never
-        /// passes the jobs' budget; null for the jobs' budget itself.
-        /// </summary>
-        internal QueryMemoryBudget? Budget { get; init; }
-
-        /// <summary>
-        /// What each object's writer reserves in before it takes a copy whose size it counted (<see cref="JobMemory.WriterReserve"/>);
-        /// null for a writer that reserves nothing.
-        /// </summary>
-        internal MemoryReserve? Reserve { get; init; }
-
-        /// <summary>
-        /// What the job tells each object's writer of its memory (<see cref="JobMemory.WriterRoom"/>): whether it admits a
-        /// block more in flight, a chunk more in emission, a leaf more laid out, and whether it holds what the writer
-        /// holds; null for a writer on its own.
-        /// </summary>
-        internal Writing.WriteRoom? Room { get; init; }
+        /// <summary>What each object's writer and sink take their memory as a part of, the job's writer's; null for a work an object.</summary>
+        internal WriterMemory? Memory { get; init; }
 
         /// <summary>
         /// Whether the last row written lies strictly below <paramref name="key"/>: what tells a merge ended short of room
@@ -3608,6 +3449,7 @@ internal static partial class DatasetCompactor
             if (_output is { } output)
             {
                 await output.Writer.LandAsync().ConfigureAwait(false);
+                output.Writer.LetIdleGo();
                 await output.Writer.EmissionsEndAsync().ConfigureAwait(false);
             }
         }
@@ -3797,8 +3639,8 @@ internal static partial class DatasetCompactor
             ValueShredding? shredding = Shreddings is { } shreddings ? shreddings[Math.Clamp(_value, 0, shreddings.Count - 1)] : null;
             output = _dataset.StartObjectUnder(
                 _schema, _inKeyOrder, _rowBound, contents: Keys is not null, synopses: Keys is not null, shredded: shredding?.Shredded,
-                variantChunks: shredding?.VariantChunks, byteBound: _byteBound, countsPaths: shredding is not null, postings: Postings, budget: Budget,
-                room: Room, reserve: Reserve);
+                variantChunks: shredding?.VariantChunks, byteBound: _byteBound, countsPaths: shredding is not null, postings: Postings,
+                memory: Memory);
             _output = output;
             output.Writer.Ledger = Ledger;
             output.Writer.FlightDepth = FlightDepthOf(output.Writer.BlockRows);

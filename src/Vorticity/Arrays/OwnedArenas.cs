@@ -12,7 +12,7 @@ namespace Vorticity.Arrays;
 /// </summary>
 internal static class OwnedArenas
 {
-    // Kept as memory the registry asks back: those no batch took since its last turn go, and all of them when a reservation
+    // Kept as memory the registry asks back: those no batch took since its last turn go, and all of them when the work
     // needs room. Their bytes are the arrays each grew, which no reading tells: counted for nothing, seen in the rest.
     private static readonly KeptObjects<CanonicalArena> Kept = new KeptObjects<CanonicalArena>("arenas", Math.Max(16, 4 * Environment.ProcessorCount), bytesEach: 0);
 
