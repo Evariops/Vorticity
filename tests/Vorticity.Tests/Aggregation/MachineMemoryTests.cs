@@ -89,6 +89,22 @@ public sealed class MachineMemoryTests
     }
 
     /// <summary>
+    /// The other programs of a machine nearly full leave a slab for small blocks no room, which then take arrays of their own; a block
+    /// that has nothing else to come from is refused for what the heap holds alone.
+    /// </summary>
+    [Fact]
+    public void ABlockOfMoreThanHalfASlabIsRefusedForItsHeapAlone()
+    {
+        const long Mib = 1L << 20;
+        long slab = Slabs.SpanBytes;
+        Assert.True(QueryMemoryBudget.SlabFits(2 * slab, slab, limit: 448 * Mib, held: 48 * Mib, heap: 100 * Mib, beside: 2 * Gib));
+        Assert.False(QueryMemoryBudget.SlabFits(2 * slab, slab, limit: 448 * Mib, held: 48 * Mib, heap: 400 * Mib, beside: 0));
+        Assert.False(QueryMemoryBudget.SlabFits(slab, Mib, limit: 448 * Mib, held: 48 * Mib, heap: 100 * Mib, beside: 2 * Gib));
+        Assert.True(QueryMemoryBudget.SlabFits(slab, Mib, limit: 448 * Mib, held: 48 * Mib, heap: 100 * Mib, beside: 0));
+        Assert.False(QueryMemoryBudget.SlabFits(slab, Mib, limit: 4 * slab, held: 0, heap: 0, beside: 0));
+    }
+
+    /// <summary>
     /// Memory the library knows nothing of, as another program's, leaves its work that much less at the next reading. Another
     /// program that ends between two readings gives back more than the test takes: it takes it several times, and one is enough.
     /// </summary>

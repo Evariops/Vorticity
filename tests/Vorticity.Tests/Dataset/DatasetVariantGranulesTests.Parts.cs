@@ -215,15 +215,30 @@ public sealed partial class DatasetVariantGranulesTests
         Call[] expected = [.. calls.Where(static c => c.Code >= 500)];
         await using VortexDataset dataset = await VortexDataset.OpenAsync(store, new DatasetOptions { ContentsObjectBytes = 0, SheetObjectBytes = 0 }, Ct);
 
-        // Each pass goes on once a lane is made, or after a while: no lane is made after the last.
+        // One pass at a time waits for a lane to be made, the first one aside: a scan makes more lanes once its first batch is
+        // delivered, and makes none while every pass waits. No lane is made after the last: the wait is short once one was seen.
         int beside = 0;
+        int passes = 0;
+        int waiting = 0;
         TaskCompletionSource made = new TaskCompletionSource();
         BatchAsyncEnumerator.LaneMade = () => Interlocked.Exchange(ref made, new TaskCompletionSource()).SetResult();
         BatchAsyncEnumerator.FilterPassHeld = () =>
         {
-            if (Volatile.Read(ref made).Task.Wait(20, Ct))
+            if (Interlocked.Increment(ref passes) == 1 || Interlocked.CompareExchange(ref waiting, 1, 0) != 0)
             {
-                Interlocked.Increment(ref beside);
+                return;
+            }
+
+            try
+            {
+                if (Volatile.Read(ref made).Task.Wait(Volatile.Read(ref beside) == 0 ? 1_000 : 20, Ct))
+                {
+                    Interlocked.Increment(ref beside);
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref waiting, 0);
             }
         };
         try

@@ -82,12 +82,23 @@ internal sealed partial class AggregationPartition
             return;
         }
 
-        if (Shared?.Together is { } together && TryCut(batch, together))
+        if (Shared?.Together is { } together)
         {
-            await together.FoldAsync(_cut!, batch.Arena, cancellationToken).ConfigureAwait(false);
-            return;
+            // Within a step: its keys say where each row goes, and another question may have the table laid out.
+            bool isCut;
+            using (Step step = await _space.StepAsync(cancellationToken))
+            {
+                isCut = TryCut(batch, together);
+            }
+
+            if (isCut)
+            {
+                await together.FoldAsync(_cut!, batch.Arena, cancellationToken).ConfigureAwait(false);
+                return;
+            }
         }
 
+        bool goesInPackets = false;
         int refused = 0;
         long reached = 0;
         for (bool isDone = false; !isDone;)
@@ -97,6 +108,12 @@ internal sealed partial class AggregationPartition
             if (isDone)
             {
                 FoldMore();
+                goesInPackets = !_plan.KeepsFrequent && GoesInPackets();
+                if (goesInPackets)
+                {
+                    _rowsInPackets = _rowsFolded;
+                }
+
                 continue;
             }
 
@@ -129,14 +146,24 @@ internal sealed partial class AggregationPartition
             return;
         }
 
-        if (GoesInPackets())
+        if (goesInPackets)
         {
-            _rowsInPackets = _rowsFolded;
-            _writer ??= new PacketWriter(this);
-            _writer.Keeps = true;
-            await EmptyAsync(cancellationToken).ConfigureAwait(false);
-            _writer.Keeps = false;
+            await GoInPacketsAsync(cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>The table goes to its packets, short of nothing, and leaves open what it wrote last of each, which its next groups fill (<see cref="PacketWriter.Keeps"/>).</summary>
+    internal async ValueTask GoInPacketsAsync(CancellationToken cancellationToken)
+    {
+        Workspace space = _space!;
+        using (Step step = await space.StepAsync(cancellationToken))
+        {
+            WriterIn(in step).Keeps = true;
+        }
+
+        await EmptyAsync(cancellationToken).ConfigureAwait(false);
+        using Step after = await space.StepAsync(cancellationToken);
+        WriterIn(in after).Keeps = false;
     }
 
     /// <summary>
@@ -150,8 +177,14 @@ internal sealed partial class AggregationPartition
     /// </remarks>
     private void ForgetRare()
     {
-        AggregateSlot<long> slot = (AggregateSlot<long>)Slots[0];
+        // The table may have gone to disk while the lane waited for its turn: what it holds since is no more than it keeps.
         int groups = Known;
+        if (groups <= AggregationPlan.FrequentGroups)
+        {
+            return;
+        }
+
+        AggregateSlot<long> slot = (AggregateSlot<long>)Slots[0];
         ScratchBlock<long> counts = default;
         ScratchBlock<int> kept = default;
         try
@@ -190,9 +223,14 @@ internal sealed partial class AggregationPartition
         }
     }
 
-    /// <summary>The count at place <paramref name="rank"/> of <paramref name="counts"/>, the largest first; they are left in another order.</summary>
-    private static long RankedAt(Span<long> counts, int rank)
+    /// <summary>The count at place <paramref name="rank"/> of <paramref name="counts"/>, the largest first; 0 when there are no more than that. They are left in another order.</summary>
+    internal static long RankedAt(Span<long> counts, int rank)
     {
+        if (counts.Length <= rank)
+        {
+            return 0;
+        }
+
         // Most are of a few rows: counted by their value.
         Span<int> small = stackalloc int[256];
         small.Clear();
@@ -297,7 +335,7 @@ internal sealed partial class AggregationPartition
     private const double ManyValues = 200_000;
 
     /// <summary>
-    /// Whether the table goes to its packets now, short of nothing: it is about to outgrow a core's cache, and its key has many more
+    /// Whether the table goes to its packets now, short of nothing, asked within a step: it is about to outgrow a core's cache, and its key has many more
     /// values than it met. A row then costs what it does in a small table, and its group the write of an entry side by side with
     /// those of its packet, where a table of all the lane's groups misses the caches at every row, and once more as each packet
     /// reads it: 1.5 million texts met in 20 million rows took sixteen lanes 180 ms so, and 252 in one table a lane.

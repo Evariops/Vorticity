@@ -41,6 +41,101 @@ public sealed partial class HeapWithoutRoomTests
         Assert.Contains("ENDED", said, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// A process held to a small limit, as in a small container: its questions go to disk and answer, on every lane it is given, where
+    /// the tables filled the heap to its last region and the runtime ended the process. Whatever the processor's cache, by which the
+    /// collector sets what the <paramref name="youngest"/> objects take before it runs: 48 MiB here.
+    /// </summary>
+    [Theory]
+    [InlineData("200m", "4", null)]
+    [InlineData("320m", "4", null)]
+    [InlineData("320m", "4", "0x3000000")]
+    public async Task AProcessHeldToASmallLimitAnswers(string limit, string lanes, string? youngest)
+    {
+        ProcessStartInfo start = HostProcess.Alone(typeof(HeapWithoutRoomTests), nameof(AGroupByOfManyTextsAnswersWithinTheLimit));
+        start.Environment["DOTNET_gcServer"] = "0";
+        start.Environment[VortexMemory.LimitVariable] = limit;
+        start.Environment[Child] = lanes;
+        if (youngest is not null)
+        {
+            start.Environment["DOTNET_GCgen0size"] = youngest;
+        }
+
+        using Process process = Process.Start(start)!;
+        Task<string> output = process.StandardOutput.ReadToEndAsync(Ct);
+        Task<string> errors = process.StandardError.ReadToEndAsync(Ct);
+        await process.WaitForExitAsync(Ct).WaitAsync(TimeSpan.FromMinutes(2), Ct);
+        string said = await output + await errors;
+        Assert.True(process.ExitCode == 0, said);
+        Assert.Contains("ENDED", said, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AGroupByOfManyTextsAnswersWithinTheLimit()
+    {
+        SkipUnlessChild();
+        const int Count = 4_000_000;
+        string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"vorticity-heap-{Guid.NewGuid():N}.vortex");
+        try
+        {
+            int lanes = int.Parse(Environment.GetEnvironmentVariable(Child)!, System.Globalization.CultureInfo.InvariantCulture);
+            await using VortexSession session = VortexSession.Create(options => options.MaxDegreeOfParallelism = lanes);
+            await using (VortexFileWriter writer = session.CreateWriter<Named>(path))
+            {
+                Named[] rows = new Named[50_000];
+                for (int from = 0; from < Count; from += rows.Length)
+                {
+                    for (int i = 0; i < rows.Length; i++)
+                    {
+                        // Every other row's text is met twice.
+                        int row = from + i;
+                        rows[i] = new Named($"session-{(row % 2 == 0 ? row : row / 4) * 2_654_435_761L % 1_000_000_007:x8}-{row % 2}", row);
+                    }
+
+                    await writer.WriteAsync<Named>(rows, Ct);
+                }
+
+                await writer.CompleteAsync(Ct);
+            }
+
+            await using VortexFile file = await session.OpenAsync(path, cancellationToken: Ct);
+            for (int question = 0; question < 2; question++)
+            {
+                (long sum, long groups) = (0, 0);
+                await foreach (Named group in file.Scan<Named>().GroupBy(r => r.Name).Select(g => (g.Key, g.Sum(r => r.Value))).As<Named>().ToRecordsAsync(Ct))
+                {
+                    sum += group.Value;
+                    groups++;
+                }
+
+                Assert.Equal(((long)Count * (Count - 1) / 2, 3_000_000), (sum, groups));
+                Assert.Equal(3_000_000, await file.Scan<Named>().CountDistinctAsync(r => r.Name, cancellationToken: Ct));
+            }
+
+            Console.WriteLine("ENDED");
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [VortexRecord]
+    public partial record struct Named(string Name, long Value);
+
+    /// <summary>A collector that may commit little leaves out of use what it takes before it runs, more than an eighth of it.</summary>
+    [Theory]
+    [InlineData(1024, 32, 896)]
+    [InlineData(256, 32, 224)]
+    [InlineData(150, 32, 118)]
+    [InlineData(150, 8, 131)]
+    [InlineData(240, 64, 176)]
+    public void ASmallHeapKeepsRoomForItsSmallObjects(int collector, int working, int expected)
+    {
+        long left = QueryMemoryBudget.WorkLimit((long)collector * Mib, (long)working * Mib);
+        Assert.Equal(expected, left / Mib);
+    }
+
     [Fact]
     public void WhatThePoolKeepsGoesFirst()
     {

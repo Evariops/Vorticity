@@ -236,6 +236,62 @@ public sealed class MemoryEngineTests : IDisposable
     }
 
     /// <summary>
+    /// What the process holds beside the questions fills all it has, for a moment or for good: a question goes on all the same, as
+    /// far as the least budget would let it, and no further, its own budget never passed.
+    /// </summary>
+    [Fact]
+    public async Task A_question_goes_on_under_a_ceiling_that_fell_as_far_as_the_least_budget_goes()
+    {
+        const long Least = QueryMemoryBudget.LeastBytes;
+        MovingCeiling process = new MovingCeiling(8 * Least);
+        MemoryEngine engine = new MemoryEngine(process);
+        MemoryCeiling budget = new MemoryCeiling(2 * Least, process);
+        using Work host = engine.Begin();
+        using Room fills = host.OpenRoom();
+        Assert.True(fills.Owing.TryTake(4 * Least));
+        using Work.Visit away = host.AtCaller();
+        using Work asks = engine.Begin(budget, new PageFileOptions(_directory));
+        process.Set(4 * Least);
+
+        using Workspace grows = asks.Open(new TotalsByKey.Nothing());
+        int pages = (int)(Least / asks.PageBytes);
+        _ = await RentAsync(grows, pages).WaitAsync(TimeSpan.FromSeconds(30), Token);
+        Assert.Equal(Least, budget.Taken);
+    }
+
+    /// <summary>
+    /// Nobody can go on, and pages set aside lie in memory still: they go to the disk before anyone is told that there will never be
+    /// room for what it asks.
+    /// </summary>
+    [Fact]
+    public async Task What_was_set_aside_is_written_before_anyone_does_with_less()
+    {
+        MemoryEngine engine = new MemoryEngine(new MovingCeiling(QueryMemoryBudget.LeastBytes));
+        int page = engine.PageBytes;
+        using Work other = engine.Begin();
+        using Room fills = other.OpenRoom();
+        Assert.True(fills.Owing.TryTake(50 * page));
+        using Work.Visit away = other.AtCaller();
+        using Work work = engine.Begin(new PageFileOptions(_directory));
+        KeptPages state = new KeptPages(work, work.NewSpool());
+        state.Pages.AddRange(await RentAsync(state.Space, 8));
+        await state.Space.EmptyAsync(Token);
+        Assert.Equal(0, engine.State.Written);
+
+        // Ten pages more that cannot go leave the states fewer than they begin with.
+        bool fits = await new OtherLane().RunAsync(async () =>
+        {
+            using Room room = work.OpenRoom();
+            return room.Account.TryTake(10 * page) || await room.FitAsync(Token);
+        });
+
+        Assert.True(fits, "A batch was cut, or its question failed, beside pages that could be written.");
+        Assert.True(engine.State.Written > 0, "No page was written.");
+        Assert.True(engine.State.Peak <= engine.Ceiling, $"{engine.State.Peak:N0} bytes held.");
+        state.Space.Dispose();
+    }
+
+    /// <summary>
     /// Past half of the memory, a younger work's state waits for an older one's lanes to end; not when none of them computes: the
     /// older work may be waiting for the younger, whose question is a part of its own.
     /// </summary>
@@ -761,6 +817,18 @@ public sealed class MemoryEngineTests : IDisposable
         }
 
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+    }
+
+    /// <summary>The ceiling of a process, which what else fills its memory lowers.</summary>
+    private sealed class MovingCeiling(long limit) : MemoryCeiling(0)
+    {
+        private long _limit = limit;
+
+        internal override long Limit => _limit;
+
+        internal override bool Falls => true;
+
+        internal void Set(long limit) => _limit = limit;
     }
 
     /// <summary>A state that is a list of full pages, and gives them all to a spool, or back for good without one, as a cache would.</summary>

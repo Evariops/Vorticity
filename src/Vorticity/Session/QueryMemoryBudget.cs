@@ -282,7 +282,7 @@ public sealed class QueryMemoryBudget
         (ProcessHeap.Parts heap, long container) = RestParts;
         return string.Create(
             System.Globalization.CultureInfo.InvariantCulture,
-            $"{RestBytes:N0}: {heap.Live:N0} live, {heap.Uncertain:N0} grown since the last full collection, {heap.PinnedFree:N0} free between the arrays of the pinned heap, which no collection gives back, {heap.Pending:N0} let go and not yet collected, and {container:N0} its container or its machine uses past the process's heap, other programs included; {heap.Reclaimable:N0} the collector keeps committed and free, which the next blocks take");
+            $"{RestBytes:N0}: {heap.Live:N0} live, {heap.Uncertain:N0} grown since the last full collection, {heap.PinnedFree:N0} free between the arrays of the pinned heap, which no collection gives back, {heap.SlabsFree:N0} free in the slabs, {heap.Pending:N0} let go and not yet collected, and {container:N0} its container or its machine uses past the process's heap, other programs included; {heap.Reclaimable:N0} the collector keeps committed and free, which the next blocks take");
     }
 
     /// <summary>What the process has of its container or its machine, read again on the budget's timer: the memory, and the cores.</summary>
@@ -328,16 +328,39 @@ public sealed class QueryMemoryBudget
     /// </remarks>
     internal static long BesideHeap(long used, long committed, long resident) => Math.Max(0, used - Math.Min(committed, resident));
 
+    /// <summary>The slabs a process's limit is to have room for, for one to be made.</summary>
+    private const int LeastSlabs = 8;
+
     /// <summary>
     /// Whether the process has room for a new slab of <paramref name="span"/> bytes, of which <paramref name="piece"/> are
     /// counted, beside all its work holds and what the slabs hold free. Asked under the gate that makes slabs one at a time,
-    /// before the slab is made.
+    /// before the slab is made. None under a limit of fewer than <see cref="LeastSlabs"/>, whose blocks take arrays of their own: a
+    /// slab for a few megabytes of blocks took a fifth of a heap held to 150 MiB, and left the runtime's own objects no room.
     /// </summary>
     internal static bool SlabRoom(long span, long piece)
     {
         QueryMemoryBudget process = Process;
         process._heap!.Observe();
-        return process.ReservedBytes + process.RestBytes + Slabs.FreeBytes + span - piece <= ProcessLimit();
+        return SlabFits(span, piece, HeapLimit(), process.ReservedBytes, process._heap.Read().Rest, process.BesideBytes);
+    }
+
+    /// <summary>
+    /// <see cref="SlabRoom"/> under <paramref name="limit"/>, the work holding <paramref name="held"/> bytes, the heap
+    /// <paramref name="heap"/> past that, and what is beside it <paramref name="beside"/>.
+    /// </summary>
+    /// <remarks>
+    /// A block of more than half a slab is a piece of one of twice its size, or refused, for good when its work cannot do with less:
+    /// the heap's own limit alone tells then. What is used beside the heap has lowered what the work may hold already; weighed here
+    /// again, the other programs of a machine nearly full had a writer refused 32 MiB in a heap a quarter full.
+    /// </remarks>
+    internal static bool SlabFits(long span, long piece, long limit, long held, long heap, long beside)
+    {
+        if (piece > Slabs.SpanBytes / 2)
+        {
+            return held + heap + span - piece <= limit;
+        }
+
+        return span <= limit / LeastSlabs && held + heap + beside + span - piece <= limit;
     }
 
     /// <summary>
@@ -385,16 +408,20 @@ public sealed class QueryMemoryBudget
     }
 
     /// <summary>Whether the heap passes the process's limit with the blocks about to be allocated.</summary>
-    private bool PassesLimit() => _heap!.InUse + ProcessHeap.Coming > ProcessLimit();
+    private bool PassesLimit() => _heap!.InUse + ProcessHeap.Coming > HeapLimit();
 
     /// <summary>
-    /// Whether the blocks about to be allocated may bring what the collector holds committed within a sixteenth of its limit,
-    /// where a collection may take it back from.
+    /// Whether the blocks about to be allocated may bring what the collector holds committed within a sixteenth of its limit, or
+    /// what it takes before it runs by itself, where a collection may take it back from.
     /// </summary>
+    /// <remarks>
+    /// A large region it emptied stays committed, and serves no small object: 118 MiB in use of 150 were 147 committed, and an object
+    /// of a few bytes ended the process. The larger the processor's cache, the later the collector would have run by itself.
+    /// </remarks>
     private bool NearsHeapLimit()
     {
         long limit = VortexMemory.CollectorBytes;
-        return _heap!.MostCommitted > limit - (limit / 16) && _heap.Spared + _heap.AllocatedSince >= limit / 16;
+        return _heap!.MostCommitted > limit - Math.Max(limit / 16, Math.Min(limit / 2, Regions.WorkingBytes)) && _heap.Spared + _heap.AllocatedSince >= limit / 16;
     }
 
     /// <summary>
@@ -423,7 +450,7 @@ public sealed class QueryMemoryBudget
     private void LetPoolsGo()
     {
         _heap!.HoldToHeap();
-        long limit = ProcessLimit();
+        long limit = HeapLimit();
         long worth = limit / 16;
         long over = _heap.InUse + ProcessHeap.Coming - limit - _heap.Read().Pending;
         if (over > 0)
@@ -452,13 +479,18 @@ public sealed class QueryMemoryBudget
 
     /// <summary>
     /// What the process's limit leaves the work past the rest of its memory: the library's blocks are managed, so the
-    /// collector counts them with the rest of its heap. A sixteenth of the limit at least, 4 MiB: whatever else fills the
+    /// collector counts them with the rest of its heap. A sixteenth of the limit at least: whatever else fills the
     /// heap, one work at a time gets on.
     /// </summary>
+    /// <remarks>
+    /// Within what the collector can use of its regions too (<see cref="HeapLimit"/>), beside the rest of the heap alone: what the
+    /// process holds outside it takes none of them.
+    /// </remarks>
     private long Available()
     {
         long limit = ProcessLimit();
-        return Math.Max(limit / 16, limit - RestBytes);
+        long heap = _heap!.Read().Rest;
+        return Math.Max(limit / 16, Math.Min(limit - BesideBytes, HeapLimit()) - heap);
     }
 
     /// <summary>
@@ -615,8 +647,30 @@ public sealed class QueryMemoryBudget
             limit = Math.Min(limit, container.Limit - (container.Limit / ContainerMarginShare));
         }
 
-        return Math.Max(limit, 64L << 20);
+        return Math.Max(limit, Math.Min(LeastLimit, collector / 2));
     }
+
+    /// <summary>The least the process's limit leaves the work and the rest, where the collector has twice as much.</summary>
+    private const long LeastLimit = 64L << 20;
+
+    /// <summary>What the process's heap may have in use: the process's limit, and what its collector can use of its regions (<see cref="WorkLimit"/>).</summary>
+    private static long HeapLimit()
+    {
+        long collector = VortexMemory.CollectorBytes;
+        return Math.Min(ProcessLimit(), Math.Max(collector / 2, WorkLimit(collector, Regions.WorkingBytes)));
+    }
+
+    /// <summary>
+    /// What a collector that may commit <paramref name="collector"/> bytes leaves in use, <paramref name="working"/> of which it takes
+    /// past that before it collects (<see cref="Regions.WorkingBytes"/>): all but those, or but an eighth.
+    /// </summary>
+    /// <remarks>
+    /// It commits by regions, one an age of small objects at least, and what the large arrays leave free in theirs serves no small
+    /// object. With an eighth alone, a heap held to 150 MiB had 131 in use and 147 committed, and refused an object of a few bytes,
+    /// which nothing recovers from. Nor with a region alone where the processor's cache is large: 208 MiB in use of 240, and 48 the
+    /// collector would let the youngest objects take before it ran.
+    /// </remarks>
+    internal static long WorkLimit(long collector, long working) => collector - Math.Max(collector / 8, working);
 
     /// <summary>
     /// The process's ceiling: what its limit leaves past the rest of its memory. Read again once a millisecond at most, since
@@ -626,6 +680,8 @@ public sealed class QueryMemoryBudget
     {
         private long _read;
         private long _at = -1;
+
+        internal override bool Falls => true;
 
         internal override long Limit
         {
@@ -653,6 +709,8 @@ public sealed class QueryMemoryBudget
     /// <summary>One in <paramref name="share"/> of the process's limit, as it stands.</summary>
     private sealed class ShareCeiling(int share, MemoryCeiling process) : MemoryCeiling(0, process)
     {
+        internal override bool Falls => true;
+
         internal override long Limit => ProcessLimit() / share;
     }
 }

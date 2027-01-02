@@ -2379,11 +2379,12 @@ internal sealed class IndexWriter : IDisposable
             }
         }
 
+        CountsAccount entries = new CountsAccount(_account);
         for (int field = 0; _isTabular && field < _fieldCount; field++)
         {
             if (SheetOf(field) is { } sheet)
             {
-                _builders[field].Add(new ColumnCountsBuilder(sheet, plan, field, _account));
+                _builders[field].Add(new ColumnCountsBuilder(sheet, plan, field, _account) { Entries = entries });
             }
         }
     }
@@ -2515,7 +2516,10 @@ internal sealed class IndexWriter : IDisposable
     }
 
     /// <summary>What a batch's counts read beside their columns, for a file that keeps counts: new, to be held by the batch's writer; null otherwise.</summary>
-    internal CountedRows? NewCountedRows() => _counts is null ? null : new CountedRows();
+    internal CountedRows? NewCountedRows() => _counts is null ? null : new CountedRows(_account);
+
+    /// <summary>What the counted rows of a batch of <paramref name="rows"/> rows take (<see cref="CountsPlan.BytesOf"/>); 0 for a file that keeps no counts.</summary>
+    internal long CountedRowsBytes(int rows) => _counts?.BytesOf(rows) ?? 0;
 
     /// <summary>Whether the file keeps counts, whose batches read counted rows (<see cref="NewCountedRows"/>).</summary>
     internal bool KeepsCounts => _counts is not null;
@@ -2618,6 +2622,28 @@ internal sealed class IndexWriter : IDisposable
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Lets go of the counts of the column whose own hold the most, for a writer that has no room left: a question of it reads the
+    /// rows. False when none holds any. Between two batches.
+    /// </summary>
+    internal bool LetCountsGo()
+    {
+        ColumnCountsBuilder? most = null;
+        foreach (List<IndexBuilder> builders in _builders)
+        {
+            foreach (IndexBuilder builder in builders)
+            {
+                if (builder is ColumnCountsBuilder { HeldBytes: > 0 } counts && counts.HeldBytes > (most?.HeldBytes ?? 0))
+                {
+                    most = counts;
+                }
+            }
+        }
+
+        most?.Leave(counts: false);
+        return most is not null;
     }
 
     /// <summary>

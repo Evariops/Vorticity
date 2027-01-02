@@ -310,6 +310,9 @@ internal sealed class GranuleStatsBuilder : IndexBuilder
     // piece at a time, where a table grown to the largest batch met stayed for the process's life.
     private static readonly int[] s_zeros = new int[8_192];
 
+    /// <summary>The floats split at once for a measure no counts carry: 10 KiB of them on the stack.</summary>
+    private const int SplitsAtOnce = 256;
+
     /// <summary>Gives <paramref name="block"/> back to the pool, once.</summary>
     private static void Give<T>(ref Block<T> block)
         where T : unmanaged
@@ -333,12 +336,21 @@ internal sealed class GranuleStatsBuilder : IndexBuilder
         ref long state = ref MemoryMarshal.GetArrayDataReference(_state);
         if (kind == MeasureKind.Float)
         {
-            for (int at = 0; at < count; at += s_zeros.Length)
+            // Split already for the columns whose counts carry the measure; here, a few at a time, when none does.
+            bool isSplit = measure.Splits.Length >= start + count;
+            Span<IndexedSum.Split> few = isSplit ? default : stackalloc IndexedSum.Split[SplitsAtOnce];
+            int most = isSplit ? s_zeros.Length : SplitsAtOnce;
+            for (int at = 0; at < count; at += most)
             {
-                int piece = Math.Min(s_zeros.Length, count - at);
-                ColumnCountsBuilder.FoldFloats(
-                    ref state, s_zeros.AsSpan(0, piece), measure.Splits.AsSpan(start + at, piece), measure.Floats.AsSpan(start + at, piece),
-                    valid.IsEmpty ? default : valid.Slice(at, piece));
+                int piece = Math.Min(most, count - at);
+                ReadOnlySpan<double> floats = measure.Floats.AsSpan(start + at, piece);
+                ReadOnlySpan<IndexedSum.Split> splits = isSplit ? measure.Splits.AsSpan(start + at, piece) : few[..piece];
+                if (!isSplit)
+                {
+                    CountsPlan.Split(floats, few[..piece]);
+                }
+
+                ColumnCountsBuilder.FoldFloats(ref state, s_zeros.AsSpan(0, piece), splits, floats, valid.IsEmpty ? default : valid.Slice(at, piece));
             }
         }
         else

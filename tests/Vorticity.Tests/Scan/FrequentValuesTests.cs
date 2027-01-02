@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Vorticity.Aggregating;
+using Vorticity.Buffers;
 using Vorticity.Parquet;
 using Xunit;
 
@@ -51,6 +53,46 @@ public sealed partial class FrequentValuesTests
         Check(e => e.Kind, 3, await scan().MostFrequentAsync(e => e.Kind, 3, Ct));
         Check(e => e.Kind, 100, await scan().MostFrequentAsync(e => e.Kind, 100, Ct));
         Check(e => e.Text, 10, await scan().Where(e => e.Kind == 2).MostFrequentAsync(e => e.Text, 10, Ct), e => e.Kind == 2);
+    }
+
+    /// <summary>
+    /// Questions at once under a budget too small for their tables, which go to disk at any time: while a lane waits for its turn to
+    /// forget its rarest values, too, and its table then holds fewer than it keeps.
+    /// </summary>
+    [Fact]
+    public async Task QuestionsThatShareTooLittleMemoryAnswerAlike()
+    {
+        await using VortexSession session = VortexSession.Create(options =>
+        {
+            options.MaxDegreeOfParallelism = 4;
+            options.MemoryBudget = Budgets.Of(8L << 20);
+        });
+        await using VortexFile file = await session.OpenAsync((await s_files.Value).Vortex, cancellationToken: Ct);
+        for (int seed = 1; seed <= 3; seed++)
+        {
+            using InjectedRefusals refusals = InjectedRefusals.Arm(oneIn: 1 + (seed * 2), seed);
+            Task<FrequentValues<string?>>[] asked = [.. Enumerable.Range(0, 4).Select(_ => Task.Run(async () => await file.Scan<Event>().MostFrequentAsync(e => e.Text, 10, Ct), Ct))];
+            foreach (FrequentValues<string?> found in await Task.WhenAll(asked))
+            {
+                Check(e => e.Text, 10, found);
+            }
+        }
+    }
+
+    /// <summary>The count at a place, against a sort: of few rows, of many, as many large ones as the place or more, and fewer counts than it.</summary>
+    [Fact]
+    public void TheCountAtAPlaceIsThatOfASort()
+    {
+        Random random = new Random(7);
+        foreach (int length in (int[])[0, 1, 99, 100, 101, 5_000])
+        {
+            foreach (int most in (int[])[1, 3, 200, 100_000])
+            {
+                long[] counts = [.. Enumerable.Range(0, length).Select(_ => 1L + random.Next(most))];
+                long expected = length > 100 ? counts.OrderDescending().ElementAt(100) : 0;
+                Assert.Equal(expected, AggregationPartition.RankedAt(counts, rank: 100));
+            }
+        }
     }
 
     /// <summary>A column whose values are all rare tells none of them, and how many rows one may have; so does an empty scan.</summary>
