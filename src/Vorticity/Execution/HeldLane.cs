@@ -47,7 +47,6 @@ internal sealed class HeldLane
     private const int Waits = 2;
 
     private readonly LaneBudget _lanes;
-    private long _entered;
     private long _since;
     private int _state;
     private volatile bool _standsAside;
@@ -190,7 +189,7 @@ internal sealed class HeldLane
     {
         if (Interlocked.Exchange(ref _state, Out) == Holds)
         {
-            _lanes.Exit(_entered);
+            _lanes.Exit(Entered);
             Paging.MemoryEngine.LaneLeft();
         }
     }
@@ -221,7 +220,7 @@ internal sealed class HeldLane
     {
         if (Interlocked.CompareExchange(ref _state, Waits, Holds) == Holds)
         {
-            _lanes.Exit(_entered);
+            _lanes.Exit(Entered);
             if (!isForMemory)
             {
                 Paging.MemoryEngine.LaneLeft();
@@ -237,8 +236,7 @@ internal sealed class HeldLane
     {
         if (Interlocked.CompareExchange(ref _state, Holds, Waits) == Waits)
         {
-            _entered = _lanes.Retake();
-            _since = Stopwatch.GetTimestamp();
+            Since(_lanes.Retake());
         }
 
         _resumes = false;
@@ -330,10 +328,15 @@ internal sealed class HeldLane
 
     private void Took(long entered)
     {
-        _entered = entered;
-        _since = Stopwatch.GetTimestamp();
+        Since(entered);
         Volatile.Write(ref _state, Holds);
     }
+
+    /// <summary>When the lane held was taken, for <see cref="LaneBudget.Exit"/>: 0 unless the budget times its lanes.</summary>
+    private long Entered => _lanes.TimesHolds ? _since : 0;
+
+    /// <summary>The flow computes from <paramref name="entered"/> on, when the budget times its lanes, from now on otherwise.</summary>
+    private void Since(long entered) => _since = entered != 0 ? entered : Stopwatch.GetTimestamp();
 
     /// <summary>A wait of a flow without its lane (<see cref="While(Task)"/>), ended once disposed.</summary>
     internal readonly struct Wait : IDisposable
